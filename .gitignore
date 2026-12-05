@@ -6,6 +6,7 @@ dist-ssr/
 # Tauri / Rust
 src-tauri/target/
 src-tauri/gen/
+app/
 
 # Local user data & cover cache (never commit personal data)
 data/

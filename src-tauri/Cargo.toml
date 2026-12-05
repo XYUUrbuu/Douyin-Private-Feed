@@ -10,6 +10,12 @@ name = "douyin_private_feed_lib"
 # 仅 Windows 桌面端使用 rlib，避免 GNU 工具链构建无用的 cdylib 时触发 PE 65535 导出符号上限
 crate-type = ["rlib"]
 
+[features]
+# `tauri dev` 会自动传 `--no-default-features` 连接 localhost:1420；
+# `tauri build` / `cargo build --release` 启用 custom-protocol 将 dist/ 前端静态资源完整内嵌进单个 .exe
+default = ["custom-protocol"]
+custom-protocol = ["tauri/custom-protocol"]
+
 [build-dependencies]
 tauri-build = { version = "2", features = [] }
 
