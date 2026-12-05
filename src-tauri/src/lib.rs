@@ -32,6 +32,15 @@ pub struct VideoItem {
     pub note: Option<String>,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CategoryItem {
+    pub id: String,
+    pub name: String,
+    pub color: String,
+    pub video_ids: Vec<String>,
+    pub created_at: String,
+}
+
 #[derive(Debug, Clone, Serialize)]
 pub struct DataPaths {
     pub data_dir: String,
@@ -251,6 +260,35 @@ fn save_videos(app: AppHandle, videos: Vec<VideoItem>) -> Result<(), String> {
     fs::rename(&tmp_file, &videos_file).map_err(|e| {
         let _ = fs::remove_file(&tmp_file);
         format!("保存 videos.json 失败: {e}")
+    })?;
+    Ok(())
+}
+
+#[tauri::command]
+fn load_categories(app: AppHandle) -> Result<Vec<CategoryItem>, String> {
+    let (data_dir, _, _, _) = ensure_app_dirs(&app)?;
+    let categories_file = data_dir.join("categories.json");
+    if !categories_file.exists() {
+        return Ok(Vec::new());
+    }
+    let content = fs::read_to_string(&categories_file)
+        .map_err(|e| format!("读取 categories.json 失败: {e}"))?;
+    let categories: Vec<CategoryItem> = serde_json::from_str(&content)
+        .map_err(|e| format!("解析 categories.json 失败: {e}"))?;
+    Ok(categories)
+}
+
+#[tauri::command]
+fn save_categories(app: AppHandle, categories: Vec<CategoryItem>) -> Result<(), String> {
+    let (data_dir, _, _, _) = ensure_app_dirs(&app)?;
+    let categories_file = data_dir.join("categories.json");
+    let content = serde_json::to_string_pretty(&categories)
+        .map_err(|e| format!("序列化分类列表失败: {e}"))?;
+    let tmp_file = data_dir.join("categories.json.tmp");
+    fs::write(&tmp_file, content).map_err(|e| format!("写入临时分类文件失败: {e}"))?;
+    fs::rename(&tmp_file, &categories_file).map_err(|e| {
+        let _ = fs::remove_file(&tmp_file);
+        format!("保存 categories.json 失败: {e}")
     })?;
     Ok(())
 }
@@ -692,6 +730,8 @@ pub fn run() {
             get_data_paths,
             load_videos,
             save_videos,
+            load_categories,
+            save_categories,
             open_douyin_login_window,
             open_douyin_private_page,
             extract_videos_from_login_window,

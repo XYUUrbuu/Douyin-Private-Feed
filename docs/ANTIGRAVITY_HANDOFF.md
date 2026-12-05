@@ -91,6 +91,8 @@ Douyin-Private-Feed/
 | :--- | :--- | :--- | :--- |
 | `load_videos` | 无 | `Vec<VideoItem>` | 从 `app_data_dir/videos.json` 读取全部视频索引 |
 | `save_videos` | `videos: Vec<VideoItem>` | `()` | 保存完整视频列表到本地 JSON |
+| `load_categories` | 无 | `Vec<CategoryItem>` | 从 `app_data_dir/categories.json` 读取自定义分类分组 |
+| `save_categories` | `categories: Vec<CategoryItem>` | `()` | 保存自定义分类分组及其包含的 `video_ids` 到本地 JSON |
 | `get_data_paths` | 无 | `{ data_dir, videos_file, covers_dir, webview_profile_dir }` | 获取本地数据与持久化 Cookie 目录路径 |
 | `open_douyin_login_window` | 无 | `()` | 打开带持久化 `data_directory` 的抖音官网登录窗口 |
 | `open_video_window` | `aweme_id: String, title: String` | `()` | 使用同一持久化登录态打开单条私密视频独立播放窗口（复用已打开窗口） |
@@ -140,3 +142,4 @@ Douyin-Private-Feed/
 - **2026-12-04 | Gemini**：完成 M0 初始化，创建仓库并推送 Tauri v2 + React + Tailwind 双视图骨架、Rust 持久化数据与登录窗口命令、以及本文档。下一步请反重力在 Windows 本地拉取代码，执行 `npm install && npm run tauri dev` 验证 M1。
 - **2026-12-05 | Antigravity**：完成 M1 Windows 本地验证（`feat/m1-windows-verify`）。采用免 Visual Studio 的 Rust `stable-x86_64-pc-windows-gnu` + MinGW 工具链跑通全流程；补齐 `src-tauri/icons/` 默认应用图标、将 `Cargo.toml` 改为桌面 `rlib` 修复 GNU 链接溢出；修复 `open_douyin_login_window` / `open_video_window` 同步命令在 Windows WebView2 下的 COM/STA 白屏死锁问题（改为 `async fn` 并支持复用播放窗口）；修复 `extractAwemeId` 混合文本解析并增加 Toast 提示；实测内置抖音窗口正常渲染且持久化 `douyin_webview_profile`，用户已完成扫码登录验证。下一步推进 M2 与 M3。
 - **2026-12-05 | Antigravity**：完成 M2（`feat/m2-private-sync`）与 M3（`feat/m3-embedded-feed`）并均已合并至 `main`。M2 实现抖音私密页自动切「私密作品 🔒」子标签、DOM + React Fiber + 被动滚动缓存提取（严格排除喜欢/推荐流）、`reqwest` 并发本地封面缓存与 `assetProtocol` 本地加载，真机实测首屏 61/61 条私密作品 100% 精准入库且本地封面仅占 1.48 MB；M3 基于 Tauri v2 `Window::add_child` 实现主界面 9:16 原生子 WebView 内嵌纯净播放、页面净化、`on_document_title_changed` 零延迟回传滚轮/快捷键/播完事件、单条循环与自动连播、以及右侧快捷打标签与备注。下一步进入 M4（记住上次位置、标签/失效条目批量管理、Windows 安装包打包）。
+- **2026-12-05 | Antigravity**：新增自定义分类分组功能（`feat/categories-manager`）并更新独立 Release 正式版与桌面快捷方式。支持新建/重命名/换色/删除分组、`categories.json` 本地持久化、可视化封面网格批量编辑组内视频（含搜索与全部/组内/未归组筛选）、画廊顶部分类栏与专属分组上下刷队列、单卡悬停快捷归组及播放页右侧边看边归组；实测全部 218 条作品及分类持久化正常。
