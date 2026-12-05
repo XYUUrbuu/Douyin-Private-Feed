@@ -32,7 +32,7 @@ export interface DataPaths {
   webview_profile_dir: string;
 }
 
-/** 从抖音分享文案或链接中提取 19 位数字视频 ID */
+/** 从抖音分享文案或链接中提取 15-22 位数字视频 ID */
 export function extractAwemeId(input: string): string | null {
   const trimmed = input.trim();
   if (/^\d{15,22}$/.test(trimmed)) {
@@ -41,7 +41,8 @@ export function extractAwemeId(input: string): string | null {
   const match =
     trimmed.match(/video\/(\d{15,22})/) ||
     trimmed.match(/modal_id=(\d{15,22})/) ||
-    trimmed.match(/note\/(\d{15,22})/);
+    trimmed.match(/note\/(\d{15,22})/) ||
+    trimmed.match(/(?:^|\s)(\d{15,22})(?:\s|$)/);
   return match ? match[1] : null;
 }
 

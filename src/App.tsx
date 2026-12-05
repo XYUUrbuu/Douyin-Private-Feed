@@ -24,8 +24,22 @@ export default function App() {
   const [sortMode, setSortMode] = useState<SortMode>("newest");
   const [shuffleSeed, setShuffleSeed] = useState(0);
 
-  // 弹窗状态
+  // 弹窗与提示状态
   const [isImportOpen, setIsImportOpen] = useState(false);
+  const [toast, setToast] = useState<{
+    message: string;
+    type: "info" | "error";
+  } | null>(null);
+
+  const showToast = (message: string, type: "info" | "error" = "info") => {
+    setToast({ message, type });
+  };
+
+  useEffect(() => {
+    if (!toast) return;
+    const timer = window.setTimeout(() => setToast(null), 4000);
+    return () => window.clearTimeout(timer);
+  }, [toast]);
 
   // 启动时从本地 JSON 加载作品库；为空时先展示示例数据方便预览
   useEffect(() => {
@@ -114,11 +128,27 @@ export default function App() {
     const uniqueNew = newItems.filter((item) => !existingIds.has(item.aweme_id));
     const merged = [...uniqueNew, ...base];
     persistVideos(merged, false);
+    showToast(
+      uniqueNew.length > 0
+        ? `已导入 ${uniqueNew.length} 条作品并保存到本地`
+        : "所选作品已存在于作品库中"
+    );
   };
 
   const handleSelectVideo = (index: number) => {
     setCurrentIndex(index);
     setViewMode("feed");
+  };
+
+  const handleOpenLoginWindow = () => {
+    openDouyinLoginWindow()
+      .then(() =>
+        showToast("已打开内置抖音登录窗口，登录态将持久化保存")
+      )
+      .catch((err) => {
+        console.error("Failed to open login window:", err);
+        showToast(`打开登录窗口失败: ${String(err)}`, "error");
+      });
   };
 
   const handleOpenPlayerWindow = (video: VideoItem) => {
@@ -129,9 +159,10 @@ export default function App() {
         : v
     );
     persistVideos(next, isDemoMode);
-    openVideoWindow(video.aweme_id, video.title).catch((err) =>
-      console.error("Failed to open video window:", err)
-    );
+    openVideoWindow(video.aweme_id, video.title).catch((err) => {
+      console.error("Failed to open video window:", err);
+      showToast(`打开播放窗口失败: ${String(err)}`, "error");
+    });
   };
 
   return (
@@ -152,11 +183,7 @@ export default function App() {
           onSelectVideo={handleSelectVideo}
           onToggleFavorite={handleToggleFavorite}
           onOpenImport={() => setIsImportOpen(true)}
-          onOpenLogin={() =>
-            openDouyinLoginWindow().catch((err) =>
-              console.error("Failed to open login window:", err)
-            )
-          }
+          onOpenLogin={handleOpenLoginWindow}
           onStartFeed={() => handleSelectVideo(0)}
         />
       ) : (
@@ -175,6 +202,20 @@ export default function App() {
         onClose={() => setIsImportOpen(false)}
         onImport={handleImportVideos}
       />
+
+      {toast && (
+        <div className="pointer-events-none fixed bottom-5 left-1/2 z-50 -translate-x-1/2">
+          <div
+            className={`rounded-full px-4 py-2 text-xs font-medium shadow-xl backdrop-blur-md ${
+              toast.type === "error"
+                ? "border border-rose-500/40 bg-rose-950/90 text-rose-100"
+                : "border border-white/15 bg-dy-card/95 text-dy-text"
+            }`}
+          >
+            {toast.message}
+          </div>
+        </div>
+      )}
     </div>
   );
 }

@@ -7,7 +7,8 @@ edition = "2021"
 
 [lib]
 name = "douyin_private_feed_lib"
-crate-type = ["staticlib", "cdylib", "rlib"]
+# 仅 Windows 桌面端使用 rlib，避免 GNU 工具链构建无用的 cdylib 时触发 PE 65535 导出符号上限
+crate-type = ["rlib"]
 
 [build-dependencies]
 tauri-build = { version = "2", features = [] }
