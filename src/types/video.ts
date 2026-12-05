@@ -25,6 +25,99 @@ export type ViewMode = "gallery" | "feed";
 
 export type SortMode = "newest" | "oldest" | "views" | "shuffle";
 
+export type CategoryColorKey =
+  | "rose"
+  | "sky"
+  | "emerald"
+  | "amber"
+  | "violet"
+  | "pink"
+  | "teal"
+  | "orange";
+
+export interface CategoryItem {
+  id: string;
+  name: string;
+  color: CategoryColorKey | string;
+  video_ids: string[];
+  created_at: string;
+}
+
+/** null = 全部，UNCATEGORIZED_ID = 仅看未归入任何分组的作品，其余为具体 category.id */
+export const UNCATEGORIZED_ID = "__uncategorized__";
+
+export const CATEGORY_COLOR_PRESETS: Array<{
+  key: CategoryColorKey;
+  label: string;
+  dot: string;
+  pillActive: string;
+  badge: string;
+}> = [
+  {
+    key: "rose",
+    label: "玫红",
+    dot: "bg-rose-500",
+    pillActive: "bg-rose-500/20 text-rose-200 ring-1 ring-rose-500/60",
+    badge: "bg-rose-500/80 text-white",
+  },
+  {
+    key: "sky",
+    label: "天蓝",
+    dot: "bg-sky-400",
+    pillActive: "bg-sky-500/20 text-sky-200 ring-1 ring-sky-400/60",
+    badge: "bg-sky-500/80 text-white",
+  },
+  {
+    key: "emerald",
+    label: "翠绿",
+    dot: "bg-emerald-400",
+    pillActive: "bg-emerald-500/20 text-emerald-200 ring-1 ring-emerald-400/60",
+    badge: "bg-emerald-500/80 text-white",
+  },
+  {
+    key: "amber",
+    label: "琥珀",
+    dot: "bg-amber-400",
+    pillActive: "bg-amber-500/20 text-amber-200 ring-1 ring-amber-400/60",
+    badge: "bg-amber-500/80 text-white",
+  },
+  {
+    key: "violet",
+    label: "紫罗兰",
+    dot: "bg-violet-400",
+    pillActive: "bg-violet-500/20 text-violet-200 ring-1 ring-violet-400/60",
+    badge: "bg-violet-500/80 text-white",
+  },
+  {
+    key: "pink",
+    label: "樱粉",
+    dot: "bg-pink-400",
+    pillActive: "bg-pink-500/20 text-pink-200 ring-1 ring-pink-400/60",
+    badge: "bg-pink-500/80 text-white",
+  },
+  {
+    key: "teal",
+    label: "青绿",
+    dot: "bg-teal-400",
+    pillActive: "bg-teal-500/20 text-teal-200 ring-1 ring-teal-400/60",
+    badge: "bg-teal-500/80 text-white",
+  },
+  {
+    key: "orange",
+    label: "橘橙",
+    dot: "bg-orange-400",
+    pillActive: "bg-orange-500/20 text-orange-200 ring-1 ring-orange-400/60",
+    badge: "bg-orange-500/80 text-white",
+  },
+];
+
+export function getCategoryColorStyle(color?: string) {
+  return (
+    CATEGORY_COLOR_PRESETS.find((c) => c.key === color) ||
+    CATEGORY_COLOR_PRESETS[0]
+  );
+}
+
 export interface DataPaths {
   data_dir: string;
   videos_file: string;

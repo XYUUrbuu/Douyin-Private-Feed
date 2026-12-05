@@ -1,10 +1,12 @@
 import React, { useCallback, useEffect, useRef, useState } from "react";
 import {
   ArrowLeft,
+  Check,
   ChevronDown,
   ChevronUp,
   Copy,
   ExternalLink,
+  Folder,
   Heart,
   Loader2,
   Pause,
@@ -28,16 +30,24 @@ import {
   toggleFeedPlayerPlay,
   updateFeedPlayerBounds,
 } from "../lib/tauriBridge";
-import { getDouyinVideoUrl, VideoItem } from "../types/video";
+import {
+  CategoryItem,
+  getCategoryColorStyle,
+  getDouyinVideoUrl,
+  VideoItem,
+} from "../types/video";
 
 interface FeedViewProps {
   videos: VideoItem[];
+  categories: CategoryItem[];
   allTags: string[];
   currentIndex: number;
   isObstructed: boolean;
   onChangeIndex: (nextIndex: number) => void;
   onBackToGallery: () => void;
   onToggleFavorite: (awemeId: string) => void;
+  onToggleVideoInCategory: (awemeId: string, categoryId: string) => void;
+  onOpenCategoryManager: (categoryId?: string | null) => void;
   onUpdateVideo: (
     awemeId: string,
     patch: Partial<Pick<VideoItem, "tags" | "note" | "badge">>
@@ -49,12 +59,15 @@ interface FeedViewProps {
 
 export const FeedView: React.FC<FeedViewProps> = ({
   videos,
+  categories,
   allTags,
   currentIndex,
   isObstructed,
   onChangeIndex,
   onBackToGallery,
   onToggleFavorite,
+  onToggleVideoInCategory,
+  onOpenCategoryManager,
   onUpdateVideo,
   onRecordView,
   onOpenPlayerWindow,
@@ -606,6 +619,60 @@ export const FeedView: React.FC<FeedViewProps> = ({
             <span>ID: {currentVideo.aweme_id}</span>
             <Copy className="h-3 w-3" />
           </button>
+
+          {/* 所属分类（边看边一键归组） */}
+          <div className="mt-4 border-t border-white/10 pt-3.5">
+            <div className="mb-2 flex items-center justify-between">
+              <span className="flex items-center gap-1.5 text-xs font-medium text-dy-text">
+                <Folder className="h-3.5 w-3.5 text-dy-accent" />
+                所属分类
+              </span>
+              <button
+                type="button"
+                onClick={() => onOpenCategoryManager(null)}
+                className="text-[11px] text-dy-muted hover:text-dy-accent"
+              >
+                管理
+              </button>
+            </div>
+            {categories.length === 0 ? (
+              <button
+                type="button"
+                onClick={() => onOpenCategoryManager(null)}
+                className="inline-flex items-center gap-1 rounded-full border border-dashed border-white/15 px-2.5 py-1 text-[11px] text-dy-muted hover:border-dy-accent/60 hover:text-dy-text"
+              >
+                <Plus className="h-3 w-3" />
+                新建分类分组
+              </button>
+            ) : (
+              <div className="flex flex-wrap gap-1.5">
+                {categories.map((cat) => {
+                  const included = cat.video_ids.includes(
+                    currentVideo.aweme_id
+                  );
+                  const style = getCategoryColorStyle(cat.color);
+                  return (
+                    <button
+                      key={cat.id}
+                      type="button"
+                      onClick={() =>
+                        onToggleVideoInCategory(currentVideo.aweme_id, cat.id)
+                      }
+                      className={`inline-flex items-center gap-1 rounded-full px-2.5 py-0.5 text-[11px] transition ${
+                        included
+                          ? `${style.pillActive} font-medium`
+                          : "bg-dy-bg/70 text-dy-muted hover:text-dy-text"
+                      }`}
+                    >
+                      <span className={`h-1.5 w-1.5 rounded-full ${style.dot}`} />
+                      <span>{cat.name}</span>
+                      {included && <Check className="h-3 w-3" />}
+                    </button>
+                  );
+                })}
+              </div>
+            )}
+          </div>
 
           {/* 快捷打标签 */}
           <div className="mt-5 border-t border-white/10 pt-4">

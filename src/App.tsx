@@ -2,20 +2,33 @@ import React, { useEffect, useMemo, useRef, useState } from "react";
 import { GalleryView } from "./components/GalleryView";
 import { FeedView } from "./components/FeedView";
 import { ImportModal } from "./components/ImportModal";
+import { CategoryModal } from "./components/CategoryModal";
 import { MOCK_VIDEOS } from "./data/mockVideos";
 import {
   downloadCoversBatch,
   getDataPaths,
   listenCoverProgress,
+  loadCategories,
   loadVideos,
   openDouyinLoginWindow,
   openVideoWindow,
+  saveCategories,
   saveVideos,
 } from "./lib/tauriBridge";
-import { CoverTask, DataPaths, SortMode, VideoItem, ViewMode } from "./types/video";
+import {
+  CategoryColorKey,
+  CategoryItem,
+  CoverTask,
+  DataPaths,
+  SortMode,
+  UNCATEGORIZED_ID,
+  VideoItem,
+  ViewMode,
+} from "./types/video";
 
 export default function App() {
   const [videos, setVideos] = useState<VideoItem[]>([]);
+  const [categories, setCategories] = useState<CategoryItem[]>([]);
   const [isDemoMode, setIsDemoMode] = useState(true);
   const [dataPaths, setDataPaths] = useState<DataPaths | null>(null);
   const [viewMode, setViewMode] = useState<ViewMode>("gallery");
@@ -23,6 +36,9 @@ export default function App() {
 
   // 筛选与排序状态
   const [searchQuery, setSearchQuery] = useState("");
+  const [selectedCategoryId, setSelectedCategoryId] = useState<string | null>(
+    null
+  );
   const [selectedTag, setSelectedTag] = useState<string | null>(null);
   const [onlyFavorites, setOnlyFavorites] = useState(false);
   const [sortMode, setSortMode] = useState<SortMode>("newest");
@@ -30,6 +46,10 @@ export default function App() {
 
   // 弹窗、封面缓存进度与提示状态
   const [isImportOpen, setIsImportOpen] = useState(false);
+  const [isCategoryModalOpen, setIsCategoryModalOpen] = useState(false);
+  const [categoryModalInitialId, setCategoryModalInitialId] = useState<
+    string | null
+  >(null);
   const [coverSyncProgress, setCoverSyncProgress] = useState<{
     completed: number;
     total: number;
@@ -42,6 +62,9 @@ export default function App() {
   const videosRef = useRef<VideoItem[]>(videos);
   videosRef.current = videos;
 
+  const categoriesRef = useRef<CategoryItem[]>(categories);
+  categoriesRef.current = categories;
+
   const showToast = (message: string, type: "info" | "error" = "info") => {
     setToast({ message, type });
   };
@@ -52,7 +75,7 @@ export default function App() {
     return () => window.clearTimeout(timer);
   }, [toast]);
 
-  // 启动时读取数据路径与本地 JSON 作品库
+  // 启动时读取数据路径、本地 JSON 作品库与分类分组
   useEffect(() => {
     getDataPaths()
       .then((paths) => setDataPaths(paths))
@@ -72,6 +95,10 @@ export default function App() {
         setVideos(MOCK_VIDEOS);
         setIsDemoMode(true);
       });
+
+    loadCategories()
+      .then((loaded) => setCategories(loaded))
+      .catch(() => setCategories([]));
   }, []);
 
   // 监听封面批量缓存进度
@@ -98,6 +125,14 @@ export default function App() {
     }
   };
 
+  const persistCategories = (next: CategoryItem[]) => {
+    setCategories(next);
+    saveCategories(next).catch((err) => {
+      console.error("Failed to persist categories:", err);
+      showToast(`保存分类分组失败: ${String(err)}`, "error");
+    });
+  };
+
   const existingIdSet = useMemo(
     () => new Set(isDemoMode ? [] : videos.map((v) => v.aweme_id)),
     [videos, isDemoMode]
@@ -114,10 +149,34 @@ export default function App() {
     return videos.filter((v) => v.cover_url && !v.cover_local).length;
   }, [videos, isDemoMode]);
 
+  const categorizedIdSet = useMemo(() => {
+    const set = new Set<string>();
+    categories.forEach((c) => c.video_ids.forEach((id) => set.add(id)));
+    return set;
+  }, [categories]);
+
+  const uncategorizedCount = useMemo(
+    () => videos.filter((v) => !categorizedIdSet.has(v.aweme_id)).length,
+    [videos, categorizedIdSet]
+  );
+
+  const selectedCategoryVideoSet = useMemo(() => {
+    if (!selectedCategoryId || selectedCategoryId === UNCATEGORIZED_ID) {
+      return null;
+    }
+    const cat = categories.find((c) => c.id === selectedCategoryId);
+    return cat ? new Set(cat.video_ids) : null;
+  }, [categories, selectedCategoryId]);
+
   const filteredVideos = useMemo(() => {
     const q = searchQuery.trim().toLowerCase();
     const list = videos.filter((v) => {
       if (onlyFavorites && !v.is_favorite) return false;
+      if (selectedCategoryId === UNCATEGORIZED_ID) {
+        if (categorizedIdSet.has(v.aweme_id)) return false;
+      } else if (selectedCategoryVideoSet) {
+        if (!selectedCategoryVideoSet.has(v.aweme_id)) return false;
+      }
       if (selectedTag && !v.tags.includes(selectedTag)) return false;
       if (q) {
         const matchTitle = v.title.toLowerCase().includes(q);
@@ -143,7 +202,92 @@ export default function App() {
       }
     }
     return sorted;
-  }, [videos, searchQuery, selectedTag, onlyFavorites, sortMode, shuffleSeed]);
+  }, [
+    videos,
+    searchQuery,
+    selectedCategoryId,
+    selectedCategoryVideoSet,
+    categorizedIdSet,
+    selectedTag,
+    onlyFavorites,
+    sortMode,
+    shuffleSeed,
+  ]);
+
+  // 分类 CRUD
+  const handleCreateCategory = (
+    name: string,
+    color: CategoryColorKey
+  ): CategoryItem | null => {
+    const trimmed = name.trim();
+    if (!trimmed) return null;
+    if (categoriesRef.current.some((c) => c.name === trimmed)) {
+      showToast(`分类「${trimmed}」已存在`, "error");
+      return null;
+    }
+    const created: CategoryItem = {
+      id: `cat_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
+      name: trimmed,
+      color,
+      video_ids: [],
+      created_at: new Date().toISOString(),
+    };
+    persistCategories([...categoriesRef.current, created]);
+    showToast(`已创建分类「${trimmed}」`);
+    return created;
+  };
+
+  const handleRenameCategory = (
+    categoryId: string,
+    name: string,
+    color: CategoryColorKey
+  ) => {
+    const trimmed = name.trim();
+    if (!trimmed) return;
+    const next = categoriesRef.current.map((c) =>
+      c.id === categoryId ? { ...c, name: trimmed, color } : c
+    );
+    persistCategories(next);
+  };
+
+  const handleDeleteCategory = (categoryId: string) => {
+    const target = categoriesRef.current.find((c) => c.id === categoryId);
+    const next = categoriesRef.current.filter((c) => c.id !== categoryId);
+    persistCategories(next);
+    if (selectedCategoryId === categoryId) {
+      setSelectedCategoryId(null);
+    }
+    if (target) {
+      showToast(`已删除分类「${target.name}」（原视频不受影响）`);
+    }
+  };
+
+  const handleSetCategoryVideos = (categoryId: string, videoIds: string[]) => {
+    const unique = Array.from(new Set(videoIds));
+    const next = categoriesRef.current.map((c) =>
+      c.id === categoryId ? { ...c, video_ids: unique } : c
+    );
+    persistCategories(next);
+  };
+
+  const handleToggleVideoInCategory = (awemeId: string, categoryId: string) => {
+    const next = categoriesRef.current.map((c) => {
+      if (c.id !== categoryId) return c;
+      const exists = c.video_ids.includes(awemeId);
+      return {
+        ...c,
+        video_ids: exists
+          ? c.video_ids.filter((id) => id !== awemeId)
+          : [...c.video_ids, awemeId],
+      };
+    });
+    persistCategories(next);
+  };
+
+  const handleOpenCategoryManager = (categoryId: string | null = null) => {
+    setCategoryModalInitialId(categoryId);
+    setIsCategoryModalOpen(true);
+  };
 
   const runCoverCache = async (sourceVideos: VideoItem[]) => {
     const tasks: CoverTask[] = sourceVideos
@@ -221,7 +365,6 @@ export default function App() {
     for (const incoming of newItems) {
       const existing = byId.get(incoming.aweme_id);
       if (existing) {
-        // 已存在的作品保留用户的收藏/标签/观看次数/备注，但补全最新封面与更完整标题
         const nextCoverUrl = incoming.cover_url || existing.cover_url;
         const nextTitle =
           existing.title.startsWith("私密作品 ") && incoming.title
@@ -290,6 +433,10 @@ export default function App() {
       {viewMode === "gallery" ? (
         <GalleryView
           videos={filteredVideos}
+          totalVideoCount={videos.length}
+          uncategorizedCount={uncategorizedCount}
+          categories={categories}
+          selectedCategoryId={selectedCategoryId}
           allTags={allTags}
           dataDir={dataPaths?.data_dir}
           searchQuery={searchQuery}
@@ -300,11 +447,14 @@ export default function App() {
           missingCoverCount={missingCoverCount}
           coverSyncProgress={coverSyncProgress}
           onSearchChange={setSearchQuery}
+          onSelectCategory={setSelectedCategoryId}
           onSelectTag={setSelectedTag}
           onToggleOnlyFavorites={() => setOnlyFavorites((v) => !v)}
           onSortChange={handleSortChange}
           onSelectVideo={handleSelectVideo}
           onToggleFavorite={handleToggleFavorite}
+          onToggleVideoInCategory={handleToggleVideoInCategory}
+          onOpenCategoryManager={handleOpenCategoryManager}
           onOpenImport={() => setIsImportOpen(true)}
           onOpenLogin={handleOpenLoginWindow}
           onStartFeed={() => handleSelectVideo(0)}
@@ -313,15 +463,18 @@ export default function App() {
       ) : (
         <FeedView
           videos={filteredVideos}
+          categories={categories}
           allTags={allTags}
           currentIndex={Math.min(
             currentIndex,
             Math.max(0, filteredVideos.length - 1)
           )}
-          isObstructed={isImportOpen}
+          isObstructed={isImportOpen || isCategoryModalOpen}
           onChangeIndex={setCurrentIndex}
           onBackToGallery={() => setViewMode("gallery")}
           onToggleFavorite={(id) => handleToggleFavorite(id)}
+          onToggleVideoInCategory={handleToggleVideoInCategory}
+          onOpenCategoryManager={handleOpenCategoryManager}
           onUpdateVideo={handleUpdateVideo}
           onRecordView={handleRecordView}
           onOpenPlayerWindow={handleOpenPlayerWindow}
@@ -334,6 +487,19 @@ export default function App() {
         existingIds={existingIdSet}
         onClose={() => setIsImportOpen(false)}
         onImport={handleImportVideos}
+      />
+
+      <CategoryModal
+        isOpen={isCategoryModalOpen}
+        initialCategoryId={categoryModalInitialId}
+        categories={categories}
+        videos={videos}
+        dataDir={dataPaths?.data_dir}
+        onClose={() => setIsCategoryModalOpen(false)}
+        onCreateCategory={handleCreateCategory}
+        onRenameCategory={handleRenameCategory}
+        onDeleteCategory={handleDeleteCategory}
+        onSetCategoryVideos={handleSetCategoryVideos}
       />
 
       {toast && (

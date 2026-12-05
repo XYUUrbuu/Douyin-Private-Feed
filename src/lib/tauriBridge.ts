@@ -1,6 +1,7 @@
 import { convertFileSrc, invoke } from "@tauri-apps/api/core";
 import { listen, UnlistenFn } from "@tauri-apps/api/event";
 import {
+  CategoryItem,
   CoverBatchResult,
   CoverProgressEvent,
   CoverTask,
@@ -10,6 +11,7 @@ import {
 } from "../types/video";
 
 const LOCAL_STORAGE_KEY = "douyin_private_feed_videos_v1";
+const LOCAL_CATEGORIES_KEY = "douyin_private_feed_categories_v1";
 
 /** 检测当前是否运行在 Tauri 桌面环境中（而非普通浏览器 npm run dev） */
 export function isTauriRuntime(): boolean {
@@ -49,6 +51,29 @@ export async function saveVideos(videos: VideoItem[]): Promise<void> {
     return;
   }
   localStorage.setItem(LOCAL_STORAGE_KEY, JSON.stringify(videos));
+}
+
+export async function loadCategories(): Promise<CategoryItem[]> {
+  if (isTauriRuntime()) {
+    return await invoke<CategoryItem[]>("load_categories");
+  }
+  const raw = localStorage.getItem(LOCAL_CATEGORIES_KEY);
+  if (!raw) return [];
+  try {
+    return JSON.parse(raw) as CategoryItem[];
+  } catch {
+    return [];
+  }
+}
+
+export async function saveCategories(
+  categories: CategoryItem[]
+): Promise<void> {
+  if (isTauriRuntime()) {
+    await invoke("save_categories", { categories });
+    return;
+  }
+  localStorage.setItem(LOCAL_CATEGORIES_KEY, JSON.stringify(categories));
 }
 
 export async function getDataPaths(): Promise<DataPaths | null> {
