@@ -464,7 +464,14 @@ export default function App() {
         <FeedView
           videos={filteredVideos}
           categories={categories}
+          activeCategoryName={
+            selectedCategoryId === UNCATEGORIZED_ID
+              ? "未分类"
+              : categories.find((c) => c.id === selectedCategoryId)?.name ||
+                null
+          }
           allTags={allTags}
+          dataDir={dataPaths?.data_dir}
           currentIndex={Math.min(
             currentIndex,
             Math.max(0, filteredVideos.length - 1)
@@ -475,6 +482,7 @@ export default function App() {
           onToggleFavorite={(id) => handleToggleFavorite(id)}
           onToggleVideoInCategory={handleToggleVideoInCategory}
           onOpenCategoryManager={handleOpenCategoryManager}
+          onOpenLogin={handleOpenLoginWindow}
           onUpdateVideo={handleUpdateVideo}
           onRecordView={handleRecordView}
           onOpenPlayerWindow={handleOpenPlayerWindow}

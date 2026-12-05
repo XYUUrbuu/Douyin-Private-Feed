@@ -1,10 +1,13 @@
+mod media_proxy;
 mod scripts;
 
+use media_proxy::MediaProxyState;
 use serde::{Deserialize, Serialize};
+use std::collections::HashMap;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use tauri::{
     webview::{Color, NewWindowResponse},
     AppHandle, Emitter, LogicalPosition, LogicalSize, Manager, State, Url, WebviewBuilder,
@@ -122,6 +125,52 @@ impl Default for EmbedPlayerState {
         })))
     }
 }
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct ResolvedMediaRaw {
+    aweme_id: String,
+    media_type: String,
+    video_urls: Vec<String>,
+    image_urls: Vec<String>,
+    audio_urls: Vec<String>,
+    width: u32,
+    height: u32,
+    duration_ms: u64,
+    title: String,
+    cover_url: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct ResolvedMediaResponse {
+    pub aweme_id: String,
+    pub media_type: String,
+    pub stream_url: Option<String>,
+    pub image_urls: Vec<String>,
+    pub audio_url: Option<String>,
+    pub width: u32,
+    pub height: u32,
+    pub duration_ms: u64,
+    pub title: String,
+    pub cover_url: Option<String>,
+}
+
+struct ResolverState {
+    cache: Arc<Mutex<HashMap<String, (ResolvedMediaRaw, Instant)>>>,
+    waiters: Arc<Mutex<HashMap<String, tokio::sync::oneshot::Sender<()>>>>,
+    nav_lock: Arc<tokio::sync::Mutex<()>>,
+}
+
+impl Default for ResolverState {
+    fn default() -> Self {
+        Self {
+            cache: Arc::new(Mutex::new(HashMap::new())),
+            waiters: Arc::new(Mutex::new(HashMap::new())),
+            nav_lock: Arc::new(tokio::sync::Mutex::new(())),
+        }
+    }
+}
+
+const RESOLVER_CACHE_TTL: Duration = Duration::from_secs(25 * 60);
 
 fn ensure_app_dirs(app: &AppHandle) -> Result<(PathBuf, PathBuf, PathBuf, PathBuf), String> {
     let data_dir = app
@@ -722,10 +771,301 @@ async fn reload_feed_player(
     Ok(())
 }
 
+async fn eval_get_resolved(
+    app: &AppHandle,
+    clean_id: &str,
+) -> Result<Option<ResolvedMediaRaw>, String> {
+    let webview = match app.get_webview("douyin-resolver") {
+        Some(w) => w,
+        None => return Ok(None),
+    };
+
+    let (tx, rx) = tokio::sync::oneshot::channel::<String>();
+    let tx_holder = Mutex::new(Some(tx));
+    let js = format!(
+        "(function(){{ try {{ var d = window.__DPF_GET_RESOLVED__ && window.__DPF_GET_RESOLVED__('{}'); return d ? JSON.stringify(d) : 'null'; }} catch(e){{ return 'null'; }} }})()",
+        clean_id
+    );
+
+    webview
+        .eval_with_callback(&js, move |raw| {
+            if let Ok(mut guard) = tx_holder.lock() {
+                if let Some(sender) = guard.take() {
+                    let _ = sender.send(raw);
+                }
+            }
+        })
+        .map_err(|e| format!("读取解析结果失败: {e}"))?;
+
+    let raw = match tokio::time::timeout(Duration::from_secs(3), rx).await {
+        Ok(Ok(s)) => s,
+        _ => return Ok(None),
+    };
+
+    let val: serde_json::Value = match serde_json::from_str(&raw) {
+        Ok(v) => v,
+        Err(_) => return Ok(None),
+    };
+
+    match val {
+        serde_json::Value::Null => Ok(None),
+        serde_json::Value::String(inner) => {
+            if inner == "null" || inner.is_empty() {
+                Ok(None)
+            } else {
+                Ok(serde_json::from_str::<ResolvedMediaRaw>(&inner).ok())
+            }
+        }
+        other => Ok(serde_json::from_value::<ResolvedMediaRaw>(other).ok()),
+    }
+}
+
+async fn resolve_raw_media(
+    app: &AppHandle,
+    resolver: &ResolverState,
+    clean_id: &str,
+    force_refresh: bool,
+) -> Result<ResolvedMediaRaw, String> {
+    if !force_refresh {
+        if let Ok(guard) = resolver.cache.lock() {
+            if let Some((cached, ts)) = guard.get(clean_id) {
+                if ts.elapsed() < RESOLVER_CACHE_TTL {
+                    return Ok(cached.clone());
+                }
+            }
+        }
+    }
+
+    let _nav_guard = resolver.nav_lock.lock().await;
+
+    // 拿到串行锁后再复查一次缓存，避免重复解析
+    if !force_refresh {
+        if let Ok(guard) = resolver.cache.lock() {
+            if let Some((cached, ts)) = guard.get(clean_id) {
+                if ts.elapsed() < RESOLVER_CACHE_TTL {
+                    return Ok(cached.clone());
+                }
+            }
+        }
+    }
+
+    let (_, _, _, profile_dir) = ensure_app_dirs(app)?;
+    let url = Url::parse(&format!("https://www.douyin.com/video/{}", clean_id))
+        .map_err(|e| e.to_string())?;
+
+    let (tx, mut rx) = tokio::sync::oneshot::channel::<()>();
+    if let Ok(mut w) = resolver.waiters.lock() {
+        w.insert(clean_id.to_string(), tx);
+    }
+
+    if let Some(existing) = app.get_webview_window("douyin-resolver") {
+        // 先清空旧缓存中该 ID（强制刷新时）
+        if force_refresh {
+            let _ = existing.eval(&format!(
+                "try{{ if(window.__DPF_RESOLVED_MAP__) delete window.__DPF_RESOLVED_MAP__['{}']; }}catch(_){{}}",
+                clean_id
+            ));
+        }
+        existing
+            .navigate(url)
+            .map_err(|e| format!("后台解析器导航失败: {e}"))?;
+    } else {
+        let waiters_clone = Arc::clone(&resolver.waiters);
+        WebviewWindowBuilder::new(app, "douyin-resolver", WebviewUrl::External(url))
+            .title("dpf-resolver")
+            .inner_size(480.0, 720.0)
+            .visible(false)
+            .skip_taskbar(true)
+            .data_directory(profile_dir)
+            .additional_browser_args(DOUYIN_WEBVIEW_ARGS)
+            .initialization_script(scripts::DOUYIN_RESOLVER_INIT_SCRIPT)
+            .on_new_window(|_, _| NewWindowResponse::Deny)
+            .on_document_title_changed(move |_win, title| {
+                if let Some(rest) = title.strip_prefix("__DPF_RES__:") {
+                    if let Some(id) = rest.split(':').next() {
+                        if let Ok(mut map) = waiters_clone.lock() {
+                            if let Some(sender) = map.remove(id) {
+                                let _ = sender.send(());
+                            }
+                        }
+                    }
+                }
+            })
+            .build()
+            .map_err(|e| format!("创建后台解析器失败: {e}"))?;
+    }
+
+    let deadline = Instant::now() + Duration::from_secs(12);
+    let mut found: Option<ResolvedMediaRaw> = None;
+
+    while Instant::now() < deadline {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        let step = remaining.min(Duration::from_millis(450));
+
+        let (signaled, rx_completed) = match tokio::time::timeout(step, &mut rx).await {
+            Ok(Ok(())) => (true, true),
+            Ok(Err(_)) => (false, true),
+            Err(_) => (false, false),
+        };
+
+        if rx_completed {
+            let (_tx2, rx2) = tokio::sync::oneshot::channel();
+            rx = rx2;
+        }
+
+        if let Ok(Some(data)) = eval_get_resolved(app, clean_id).await {
+            found = Some(data);
+            break;
+        }
+
+        if signaled {
+            tokio::time::sleep(Duration::from_millis(80)).await;
+            if let Ok(Some(data)) = eval_get_resolved(app, clean_id).await {
+                found = Some(data);
+                break;
+            }
+        }
+    }
+
+    if let Ok(mut w) = resolver.waiters.lock() {
+        w.remove(clean_id);
+    }
+
+    let resolved = found.ok_or_else(|| {
+        "未能解析到该私密作品的视频流（可能抖音登录态已过期，请点击右上角「登录抖音」重新扫码，或点击「独立窗口」查看）".to_string()
+    })?;
+
+    if let Ok(mut guard) = resolver.cache.lock() {
+        guard.insert(clean_id.to_string(), (resolved.clone(), Instant::now()));
+    }
+
+    Ok(resolved)
+}
+
+fn collect_douyin_cookie_header(app: &AppHandle) -> Option<String> {
+    let webview = app
+        .get_webview("douyin-resolver")
+        .or_else(|| app.get_webview("douyin-login"))?;
+
+    let mut pairs: HashMap<String, String> = HashMap::new();
+    for raw_url in [
+        "https://www.douyin.com/",
+        "https://video-web-cn.douyin.com/",
+    ] {
+        if let Ok(u) = Url::parse(raw_url) {
+            if let Ok(cookies) = webview.cookies_for_url(u) {
+                for c in cookies {
+                    pairs.insert(c.name().to_string(), c.value().to_string());
+                }
+            }
+        }
+    }
+
+    if pairs.is_empty() {
+        return None;
+    }
+
+    let joined = pairs
+        .into_iter()
+        .map(|(k, v)| format!("{k}={v}"))
+        .collect::<Vec<_>>()
+        .join("; ");
+    Some(joined)
+}
+
+async fn wrap_with_proxy(
+    app: &AppHandle,
+    proxy: &MediaProxyState,
+    raw: ResolvedMediaRaw,
+) -> Result<ResolvedMediaResponse, String> {
+    let cookie_header = collect_douyin_cookie_header(app);
+
+    let stream_url = if !raw.video_urls.is_empty() {
+        Some(
+            proxy
+                .register(raw.video_urls, "video/mp4", cookie_header.clone())
+                .await?,
+        )
+    } else {
+        None
+    };
+
+    let mut proxied_images = Vec::with_capacity(raw.image_urls.len());
+    for img_url in raw.image_urls {
+        proxied_images.push(
+            proxy
+                .register(vec![img_url], "image/jpeg", cookie_header.clone())
+                .await?,
+        );
+    }
+
+    let audio_url = if !raw.audio_urls.is_empty() {
+        Some(
+            proxy
+                .register(raw.audio_urls, "audio/mpeg", cookie_header)
+                .await?,
+        )
+    } else {
+        None
+    };
+
+    Ok(ResolvedMediaResponse {
+        aweme_id: raw.aweme_id,
+        media_type: raw.media_type,
+        stream_url,
+        image_urls: proxied_images,
+        audio_url,
+        width: raw.width,
+        height: raw.height,
+        duration_ms: raw.duration_ms,
+        title: raw.title,
+        cover_url: raw.cover_url,
+    })
+}
+
+/// 解析私密作品的真实视频流/图文地址，并通过本地零落盘 Range 代理返回可直接给原生 <video> 播放的 URL
+#[tauri::command]
+async fn resolve_video_media(
+    app: AppHandle,
+    resolver: State<'_, ResolverState>,
+    proxy: State<'_, MediaProxyState>,
+    aweme_id: String,
+    force_refresh: Option<bool>,
+) -> Result<ResolvedMediaResponse, String> {
+    let clean_id = sanitize_aweme_id(&aweme_id)?;
+    let raw = resolve_raw_media(&app, &resolver, &clean_id, force_refresh.unwrap_or(false)).await?;
+    wrap_with_proxy(&app, &proxy, raw).await
+}
+
+/// 在后台静默预解析下一条视频，让用户上下切换时秒开无等待
+#[tauri::command]
+async fn prefetch_video_media(
+    app: AppHandle,
+    resolver: State<'_, ResolverState>,
+    aweme_id: String,
+) -> Result<(), String> {
+    let clean_id = sanitize_aweme_id(&aweme_id)?;
+    let _ = resolve_raw_media(&app, &resolver, &clean_id, false).await;
+    Ok(())
+}
+
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     tauri::Builder::default()
         .manage(EmbedPlayerState::default())
+        .manage(ResolverState::default())
+        .manage(MediaProxyState::new())
+        .on_window_event(|window, event| {
+            // 关闭主窗口时确保连同隐藏的后台解析器一并退出，避免残留后台进程
+            if window.label() == "main"
+                && matches!(
+                    event,
+                    tauri::WindowEvent::CloseRequested { .. } | tauri::WindowEvent::Destroyed
+                )
+            {
+                window.app_handle().exit(0);
+            }
+        })
         .invoke_handler(tauri::generate_handler![
             get_data_paths,
             load_videos,
@@ -744,7 +1084,9 @@ pub fn run() {
             hide_feed_player,
             set_feed_player_options,
             toggle_feed_player_play,
-            reload_feed_player
+            reload_feed_player,
+            resolve_video_media,
+            prefetch_video_media
         ])
         .run(tauri::generate_context!())
         .expect("error while running tauri application");

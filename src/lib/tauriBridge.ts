@@ -225,3 +225,34 @@ export async function listenFeedPlayerEvent(
     handler(e.payload);
   });
 }
+
+export interface ResolvedMedia {
+  aweme_id: string;
+  media_type: "video" | "images" | string;
+  stream_url?: string | null;
+  image_urls: string[];
+  audio_url?: string | null;
+  width: number;
+  height: number;
+  duration_ms: number;
+  title: string;
+  cover_url?: string | null;
+}
+
+export async function resolveVideoMedia(
+  awemeId: string,
+  forceRefresh = false
+): Promise<ResolvedMedia> {
+  if (!isTauriRuntime()) {
+    throw new Error("原生视频流解析仅在桌面客户端中可用");
+  }
+  return await invoke<ResolvedMedia>("resolve_video_media", {
+    awemeId,
+    forceRefresh,
+  });
+}
+
+export async function prefetchVideoMedia(awemeId: string): Promise<void> {
+  if (!isTauriRuntime()) return;
+  await invoke("prefetch_video_media", { awemeId });
+}
