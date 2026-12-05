@@ -1,4 +1,4 @@
-# Douyin Private Feed（抖音私密作品桌面播放器）
+# Douyin Private Feed（抖音作品桌面播放器）
 
 一款基于 **Windows + Tauri v2 + React + TypeScript + Tailwind CSS** 的个人桌面短视频播放器，专为管理与浏览你自己的 **200+ 条抖音私密作品**而设计。
 
