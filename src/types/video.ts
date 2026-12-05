@@ -173,72 +173,134 @@ export function getVideoCategoryBadges(
   return badges;
 }
 
-export const CATEGORY_COLOR_PRESETS: Array<{
+export interface CategoryColorPreset {
   key: CategoryColorKey;
   label: string;
+  hex: string;
   dot: string;
+  dotGlow: string;
   pillActive: string;
+  subPillActive: string;
+  treeActive: string;
   badge: string;
-}> = [
+}
+
+export const CATEGORY_COLOR_PRESETS: CategoryColorPreset[] = [
   {
     key: "rose",
     label: "玫红",
+    hex: "#F43F5E",
     dot: "bg-rose-500",
-    pillActive: "bg-rose-500/20 text-rose-200 ring-1 ring-rose-500/60",
+    dotGlow: "shadow-[0_0_8px_rgba(244,63,94,0.85)]",
+    pillActive:
+      "bg-gradient-to-r from-rose-500/25 via-rose-500/15 to-pink-500/10 text-rose-50 ring-1 ring-rose-400/55 shadow-[0_0_18px_-4px_rgba(244,63,94,0.55)]",
+    subPillActive:
+      "bg-gradient-to-r from-rose-500/30 to-rose-400/15 text-rose-50 ring-1 ring-rose-400/60 shadow-[0_0_14px_-3px_rgba(244,63,94,0.5)]",
+    treeActive:
+      "bg-gradient-to-r from-rose-500/20 via-rose-500/10 to-transparent text-white ring-1 ring-rose-400/40",
     badge: "bg-rose-500/80 text-white",
   },
   {
     key: "sky",
     label: "天蓝",
+    hex: "#38BDF8",
     dot: "bg-sky-400",
-    pillActive: "bg-sky-500/20 text-sky-200 ring-1 ring-sky-400/60",
+    dotGlow: "shadow-[0_0_8px_rgba(56,189,248,0.85)]",
+    pillActive:
+      "bg-gradient-to-r from-sky-500/25 via-sky-500/15 to-cyan-500/10 text-sky-50 ring-1 ring-sky-400/55 shadow-[0_0_18px_-4px_rgba(56,189,248,0.55)]",
+    subPillActive:
+      "bg-gradient-to-r from-sky-500/30 to-sky-400/15 text-sky-50 ring-1 ring-sky-400/60 shadow-[0_0_14px_-3px_rgba(56,189,248,0.5)]",
+    treeActive:
+      "bg-gradient-to-r from-sky-500/20 via-sky-500/10 to-transparent text-white ring-1 ring-sky-400/40",
     badge: "bg-sky-500/80 text-white",
   },
   {
     key: "emerald",
     label: "翠绿",
+    hex: "#34D399",
     dot: "bg-emerald-400",
-    pillActive: "bg-emerald-500/20 text-emerald-200 ring-1 ring-emerald-400/60",
+    dotGlow: "shadow-[0_0_8px_rgba(52,211,153,0.85)]",
+    pillActive:
+      "bg-gradient-to-r from-emerald-500/25 via-emerald-500/15 to-teal-500/10 text-emerald-50 ring-1 ring-emerald-400/55 shadow-[0_0_18px_-4px_rgba(52,211,153,0.5)]",
+    subPillActive:
+      "bg-gradient-to-r from-emerald-500/30 to-emerald-400/15 text-emerald-50 ring-1 ring-emerald-400/60 shadow-[0_0_14px_-3px_rgba(52,211,153,0.45)]",
+    treeActive:
+      "bg-gradient-to-r from-emerald-500/20 via-emerald-500/10 to-transparent text-white ring-1 ring-emerald-400/40",
     badge: "bg-emerald-500/80 text-white",
   },
   {
     key: "amber",
     label: "琥珀",
+    hex: "#FBBF24",
     dot: "bg-amber-400",
-    pillActive: "bg-amber-500/20 text-amber-200 ring-1 ring-amber-400/60",
+    dotGlow: "shadow-[0_0_8px_rgba(251,191,36,0.85)]",
+    pillActive:
+      "bg-gradient-to-r from-amber-500/25 via-amber-500/15 to-yellow-500/10 text-amber-50 ring-1 ring-amber-400/55 shadow-[0_0_18px_-4px_rgba(251,191,36,0.48)]",
+    subPillActive:
+      "bg-gradient-to-r from-amber-500/30 to-amber-400/15 text-amber-50 ring-1 ring-amber-400/60 shadow-[0_0_14px_-3px_rgba(251,191,36,0.45)]",
+    treeActive:
+      "bg-gradient-to-r from-amber-500/20 via-amber-500/10 to-transparent text-white ring-1 ring-amber-400/40",
     badge: "bg-amber-500/80 text-white",
   },
   {
     key: "violet",
     label: "紫罗兰",
+    hex: "#A78BFA",
     dot: "bg-violet-400",
-    pillActive: "bg-violet-500/20 text-violet-200 ring-1 ring-violet-400/60",
+    dotGlow: "shadow-[0_0_8px_rgba(167,139,250,0.85)]",
+    pillActive:
+      "bg-gradient-to-r from-violet-500/25 via-violet-500/15 to-purple-500/10 text-violet-50 ring-1 ring-violet-400/55 shadow-[0_0_18px_-4px_rgba(167,139,250,0.55)]",
+    subPillActive:
+      "bg-gradient-to-r from-violet-500/30 to-violet-400/15 text-violet-50 ring-1 ring-violet-400/60 shadow-[0_0_14px_-3px_rgba(167,139,250,0.5)]",
+    treeActive:
+      "bg-gradient-to-r from-violet-500/20 via-violet-500/10 to-transparent text-white ring-1 ring-violet-400/40",
     badge: "bg-violet-500/80 text-white",
   },
   {
     key: "pink",
     label: "樱粉",
+    hex: "#F472B6",
     dot: "bg-pink-400",
-    pillActive: "bg-pink-500/20 text-pink-200 ring-1 ring-pink-400/60",
+    dotGlow: "shadow-[0_0_8px_rgba(244,114,182,0.85)]",
+    pillActive:
+      "bg-gradient-to-r from-pink-500/25 via-pink-500/15 to-fuchsia-500/10 text-pink-50 ring-1 ring-pink-400/55 shadow-[0_0_18px_-4px_rgba(244,114,182,0.55)]",
+    subPillActive:
+      "bg-gradient-to-r from-pink-500/30 to-pink-400/15 text-pink-50 ring-1 ring-pink-400/60 shadow-[0_0_14px_-3px_rgba(244,114,182,0.5)]",
+    treeActive:
+      "bg-gradient-to-r from-pink-500/20 via-pink-500/10 to-transparent text-white ring-1 ring-pink-400/40",
     badge: "bg-pink-500/80 text-white",
   },
   {
     key: "teal",
     label: "青绿",
+    hex: "#2DD4BF",
     dot: "bg-teal-400",
-    pillActive: "bg-teal-500/20 text-teal-200 ring-1 ring-teal-400/60",
+    dotGlow: "shadow-[0_0_8px_rgba(45,212,191,0.85)]",
+    pillActive:
+      "bg-gradient-to-r from-teal-500/25 via-teal-500/15 to-cyan-500/10 text-teal-50 ring-1 ring-teal-400/55 shadow-[0_0_18px_-4px_rgba(45,212,191,0.5)]",
+    subPillActive:
+      "bg-gradient-to-r from-teal-500/30 to-teal-400/15 text-teal-50 ring-1 ring-teal-400/60 shadow-[0_0_14px_-3px_rgba(45,212,191,0.45)]",
+    treeActive:
+      "bg-gradient-to-r from-teal-500/20 via-teal-500/10 to-transparent text-white ring-1 ring-teal-400/40",
     badge: "bg-teal-500/80 text-white",
   },
   {
     key: "orange",
     label: "橘橙",
+    hex: "#FB923C",
     dot: "bg-orange-400",
-    pillActive: "bg-orange-500/20 text-orange-200 ring-1 ring-orange-400/60",
+    dotGlow: "shadow-[0_0_8px_rgba(251,146,60,0.85)]",
+    pillActive:
+      "bg-gradient-to-r from-orange-500/25 via-orange-500/15 to-amber-500/10 text-orange-50 ring-1 ring-orange-400/55 shadow-[0_0_18px_-4px_rgba(251,146,60,0.5)]",
+    subPillActive:
+      "bg-gradient-to-r from-orange-500/30 to-orange-400/15 text-orange-50 ring-1 ring-orange-400/60 shadow-[0_0_14px_-3px_rgba(251,146,60,0.45)]",
+    treeActive:
+      "bg-gradient-to-r from-orange-500/20 via-orange-500/10 to-transparent text-white ring-1 ring-orange-400/40",
     badge: "bg-orange-500/80 text-white",
   },
 ];
 
-export function getCategoryColorStyle(color?: string) {
+export function getCategoryColorStyle(color?: string): CategoryColorPreset {
   return (
     CATEGORY_COLOR_PRESETS.find((c) => c.key === color) ||
     CATEGORY_COLOR_PRESETS[0]
