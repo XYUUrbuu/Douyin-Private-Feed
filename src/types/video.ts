@@ -41,10 +41,137 @@ export interface CategoryItem {
   color: CategoryColorKey | string;
   video_ids: string[];
   created_at: string;
+  /** 父分类 ID：null / undefined 表示一级分类；有值表示二级子分类（最多支持两级） */
+  parent_id?: string | null;
 }
 
-/** null = 全部，UNCATEGORIZED_ID = 仅看未归入任何分组的作品，其余为具体 category.id */
+/** null = 全部，UNCATEGORIZED_ID = 仅看未归入任何分组的作品，其余为具体 category.id 或一级分类下的未细分 */
 export const UNCATEGORIZED_ID = "__uncategorized__";
+export const SUB_UNCATEGORIZED_PREFIX = "__sub_uncat__:";
+
+export function makeSubUncategorizedId(parentId: string): string {
+  return `${SUB_UNCATEGORIZED_PREFIX}${parentId}`;
+}
+
+export function parseSubUncategorizedParentId(id: string | null): string | null {
+  if (!id || !id.startsWith(SUB_UNCATEGORIZED_PREFIX)) return null;
+  return id.slice(SUB_UNCATEGORIZED_PREFIX.length) || null;
+}
+
+export function isRootCategory(cat: CategoryItem): boolean {
+  return !cat.parent_id;
+}
+
+export function getRootCategories(categories: CategoryItem[]): CategoryItem[] {
+  return categories.filter((c) => !c.parent_id);
+}
+
+export function getChildCategories(
+  categories: CategoryItem[],
+  parentId: string
+): CategoryItem[] {
+  return categories.filter((c) => c.parent_id === parentId);
+}
+
+/** 计算分类的有效视频集合：一级分类包含自身及所有二级子分类视频并集；二级分类为自身 */
+export function getEffectiveCategoryVideoSet(
+  categories: CategoryItem[],
+  categoryId: string,
+  validVideoIds?: Set<string>
+): Set<string> {
+  const target = categories.find((c) => c.id === categoryId);
+  const result = new Set<string>();
+  if (!target) return result;
+  const addIds = (ids: string[]) => {
+    for (const id of ids) {
+      if (!validVideoIds || validVideoIds.has(id)) {
+        result.add(id);
+      }
+    }
+  };
+  addIds(target.video_ids);
+  if (!target.parent_id) {
+    for (const child of categories) {
+      if (child.parent_id === target.id) {
+        addIds(child.video_ids);
+      }
+    }
+  }
+  return result;
+}
+
+/** 获取某个一级分类下、尚未归入任何二级子分类的视频集合 */
+export function getDirectOnlyCategoryVideoSet(
+  categories: CategoryItem[],
+  parentId: string,
+  validVideoIds?: Set<string>
+): Set<string> {
+  const parent = categories.find((c) => c.id === parentId && !c.parent_id);
+  const result = new Set<string>();
+  if (!parent) return result;
+  const childVideoSet = new Set<string>();
+  for (const child of categories) {
+    if (child.parent_id === parentId) {
+      for (const id of child.video_ids) childVideoSet.add(id);
+    }
+  }
+  for (const id of parent.video_ids) {
+    if ((!validVideoIds || validVideoIds.has(id)) && !childVideoSet.has(id)) {
+      result.add(id);
+    }
+  }
+  return result;
+}
+
+/** 获取分类完整路径显示名（一级：`漫画`；二级：`漫画 / 热血`；未细分：`漫画 / 未细分`） */
+export function getCategoryDisplayName(
+  categories: CategoryItem[],
+  categoryId: string
+): string {
+  if (categoryId === UNCATEGORIZED_ID) return "未分类";
+  const subParentId = parseSubUncategorizedParentId(categoryId);
+  if (subParentId) {
+    const parent = categories.find((c) => c.id === subParentId);
+    return parent ? `${parent.name} / 未细分` : "未细分";
+  }
+  const cat = categories.find((c) => c.id === categoryId);
+  if (!cat) return "";
+  if (cat.parent_id) {
+    const parent = categories.find((c) => c.id === cat.parent_id);
+    return parent ? `${parent.name} / ${cat.name}` : cat.name;
+  }
+  return cat.name;
+}
+
+/** 构造单条视频的去重分类徽章（同时属于父分类与子分类时合并展示为 `父 / 子`） */
+export function getVideoCategoryBadges(
+  categories: CategoryItem[],
+  awemeId: string
+): Array<{ id: string; label: string; color: string }> {
+  const roots = getRootCategories(categories);
+  const badges: Array<{ id: string; label: string; color: string }> = [];
+  for (const root of roots) {
+    const matchedChildren = categories.filter(
+      (c) => c.parent_id === root.id && c.video_ids.includes(awemeId)
+    );
+    if (matchedChildren.length > 0) {
+      for (const child of matchedChildren) {
+        badges.push({
+          id: child.id,
+          label: `${root.name} / ${child.name}`,
+          color: child.color,
+        });
+      }
+    } else if (root.video_ids.includes(awemeId)) {
+      badges.push({
+        id: root.id,
+        label: root.name,
+        color: root.color,
+      });
+    }
+  }
+  return badges;
+}
 
 export const CATEGORY_COLOR_PRESETS: Array<{
   key: CategoryColorKey;

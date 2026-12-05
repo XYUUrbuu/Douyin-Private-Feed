@@ -21,6 +21,11 @@ import {
   CategoryItem,
   CoverTask,
   DataPaths,
+  getCategoryDisplayName,
+  getDirectOnlyCategoryVideoSet,
+  getEffectiveCategoryVideoSet,
+  makeSubUncategorizedId,
+  parseSubUncategorizedParentId,
   SortMode,
   UNCATEGORIZED_ID,
   VideoItem,
@@ -41,7 +46,6 @@ export default function App() {
     null
   );
   const [selectedTag, setSelectedTag] = useState<string | null>(null);
-  const [onlyFavorites, setOnlyFavorites] = useState(false);
   const [sortMode, setSortMode] = useState<SortMode>("newest");
   const [shuffleSeed, setShuffleSeed] = useState(0);
 
@@ -51,6 +55,8 @@ export default function App() {
   const [categoryModalInitialId, setCategoryModalInitialId] = useState<
     string | null
   >(null);
+  const [categoryModalCreateParentId, setCategoryModalCreateParentId] =
+    useState<string | null>(null);
   const [coverSyncProgress, setCoverSyncProgress] = useState<{
     completed: number;
     total: number;
@@ -172,14 +178,19 @@ export default function App() {
     if (!selectedCategoryId || selectedCategoryId === UNCATEGORIZED_ID) {
       return null;
     }
-    const cat = categories.find((c) => c.id === selectedCategoryId);
-    return cat ? new Set(cat.video_ids) : null;
+    const subUncatParentId = parseSubUncategorizedParentId(selectedCategoryId);
+    if (subUncatParentId) {
+      return getDirectOnlyCategoryVideoSet(categories, subUncatParentId);
+    }
+    if (!categories.some((c) => c.id === selectedCategoryId)) {
+      return null;
+    }
+    return getEffectiveCategoryVideoSet(categories, selectedCategoryId);
   }, [categories, selectedCategoryId]);
 
   const filteredVideos = useMemo(() => {
     const q = searchQuery.trim().toLowerCase();
     const list = videos.filter((v) => {
-      if (onlyFavorites && !v.is_favorite) return false;
       if (selectedCategoryId === UNCATEGORIZED_ID) {
         if (categorizedIdSet.has(v.aweme_id)) return false;
       } else if (selectedCategoryVideoSet) {
@@ -217,31 +228,63 @@ export default function App() {
     selectedCategoryVideoSet,
     categorizedIdSet,
     selectedTag,
-    onlyFavorites,
     sortMode,
     shuffleSeed,
   ]);
 
-  // 分类 CRUD
+  // 分类 CRUD（最多支持两级：一级分类 -> 二级子分类）
   const handleCreateCategory = (
     name: string,
-    color: CategoryColorKey
+    color: CategoryColorKey,
+    parentId: string | null = null
   ): CategoryItem | null => {
     const trimmed = name.trim();
     if (!trimmed) return null;
-    if (categoriesRef.current.some((c) => c.name === trimmed)) {
-      showToast(`分类「${trimmed}」已存在`, "error");
+
+    let normalizedParentId: string | null = null;
+    let parentCat: CategoryItem | null = null;
+    if (parentId) {
+      parentCat =
+        categoriesRef.current.find((c) => c.id === parentId) || null;
+      if (!parentCat) {
+        showToast("上级分类不存在", "error");
+        return null;
+      }
+      if (parentCat.parent_id) {
+        showToast("最多支持两级分类，不能在二级分类下继续新建子分类", "error");
+        return null;
+      }
+      normalizedParentId = parentCat.id;
+    }
+
+    const siblingExists = categoriesRef.current.some(
+      (c) =>
+        (c.parent_id || null) === normalizedParentId && c.name === trimmed
+    );
+    if (siblingExists) {
+      showToast(
+        parentCat
+          ? `「${parentCat.name}」下已存在二级分类「${trimmed}」`
+          : `一级分类「${trimmed}」已存在`,
+        "error"
+      );
       return null;
     }
+
     const created: CategoryItem = {
       id: `cat_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
       name: trimmed,
       color,
       video_ids: [],
       created_at: new Date().toISOString(),
+      ...(normalizedParentId ? { parent_id: normalizedParentId } : {}),
     };
     persistCategories([...categoriesRef.current, created]);
-    showToast(`已创建分类「${trimmed}」`);
+    showToast(
+      parentCat
+        ? `已在「${parentCat.name}」下新建二级分类「${trimmed}」`
+        : `已创建分类「${trimmed}」`
+    );
     return created;
   };
 
@@ -252,6 +295,18 @@ export default function App() {
   ) => {
     const trimmed = name.trim();
     if (!trimmed) return;
+    const target = categoriesRef.current.find((c) => c.id === categoryId);
+    if (!target) return;
+    const siblingConflict = categoriesRef.current.some(
+      (c) =>
+        c.id !== categoryId &&
+        (c.parent_id || null) === (target.parent_id || null) &&
+        c.name === trimmed
+    );
+    if (siblingConflict) {
+      showToast(`同级分类下已存在「${trimmed}」`, "error");
+      return;
+    }
     const next = categoriesRef.current.map((c) =>
       c.id === categoryId ? { ...c, name: trimmed, color } : c
     );
@@ -260,40 +315,133 @@ export default function App() {
 
   const handleDeleteCategory = (categoryId: string) => {
     const target = categoriesRef.current.find((c) => c.id === categoryId);
-    const next = categoriesRef.current.filter((c) => c.id !== categoryId);
-    persistCategories(next);
-    if (selectedCategoryId === categoryId) {
-      setSelectedCategoryId(null);
-    }
-    if (target) {
-      showToast(`已删除分类「${target.name}」（原视频不受影响）`);
+    if (!target) return;
+
+    if (!target.parent_id) {
+      const childIds = new Set(
+        categoriesRef.current
+          .filter((c) => c.parent_id === target.id)
+          .map((c) => c.id)
+      );
+      const next = categoriesRef.current.filter(
+        (c) => c.id !== target.id && !childIds.has(c.id)
+      );
+      persistCategories(next);
+      if (
+        selectedCategoryId === target.id ||
+        (selectedCategoryId && childIds.has(selectedCategoryId)) ||
+        selectedCategoryId === makeSubUncategorizedId(target.id)
+      ) {
+        setSelectedCategoryId(null);
+      }
+      showToast(
+        childIds.size > 0
+          ? `已删除分类「${target.name}」及其 ${childIds.size} 个二级分类（原视频不受影响）`
+          : `已删除分类「${target.name}」（原视频不受影响）`
+      );
+    } else {
+      const next = categoriesRef.current.filter((c) => c.id !== target.id);
+      persistCategories(next);
+      if (selectedCategoryId === target.id) {
+        setSelectedCategoryId(target.parent_id);
+      }
+      showToast(`已删除二级分类「${target.name}」（视频仍保留在上级分类中）`);
     }
   };
 
   const handleSetCategoryVideos = (categoryId: string, videoIds: string[]) => {
+    const target = categoriesRef.current.find((c) => c.id === categoryId);
+    if (!target) return;
     const unique = Array.from(new Set(videoIds));
-    const next = categoriesRef.current.map((c) =>
-      c.id === categoryId ? { ...c, video_ids: unique } : c
-    );
+    const uniqueSet = new Set(unique);
+
+    let next: CategoryItem[];
+    if (target.parent_id) {
+      // 修改二级子分类：新增到子分类的视频同步确保属于上级一级分类
+      const parentId = target.parent_id;
+      next = categoriesRef.current.map((c) => {
+        if (c.id === categoryId) {
+          return { ...c, video_ids: unique };
+        }
+        if (c.id === parentId) {
+          const merged = new Set(c.video_ids);
+          unique.forEach((id) => merged.add(id));
+          return { ...c, video_ids: Array.from(merged) };
+        }
+        return c;
+      });
+    } else {
+      // 修改一级分类：从一级分类移出的视频同步从其所有二级子分类移出
+      next = categoriesRef.current.map((c) => {
+        if (c.id === categoryId) {
+          return { ...c, video_ids: unique };
+        }
+        if (c.parent_id === categoryId) {
+          return {
+            ...c,
+            video_ids: c.video_ids.filter((id) => uniqueSet.has(id)),
+          };
+        }
+        return c;
+      });
+    }
     persistCategories(next);
   };
 
   const handleToggleVideoInCategory = (awemeId: string, categoryId: string) => {
-    const next = categoriesRef.current.map((c) => {
-      if (c.id !== categoryId) return c;
-      const exists = c.video_ids.includes(awemeId);
-      return {
-        ...c,
-        video_ids: exists
-          ? c.video_ids.filter((id) => id !== awemeId)
-          : [...c.video_ids, awemeId],
-      };
-    });
+    const target = categoriesRef.current.find((c) => c.id === categoryId);
+    if (!target) return;
+
+    let next: CategoryItem[];
+    if (target.parent_id) {
+      const parentId = target.parent_id;
+      const exists = target.video_ids.includes(awemeId);
+      next = categoriesRef.current.map((c) => {
+        if (c.id === categoryId) {
+          return {
+            ...c,
+            video_ids: exists
+              ? c.video_ids.filter((id) => id !== awemeId)
+              : [...c.video_ids, awemeId],
+          };
+        }
+        if (!exists && c.id === parentId && !c.video_ids.includes(awemeId)) {
+          return { ...c, video_ids: [...c.video_ids, awemeId] };
+        }
+        return c;
+      });
+    } else {
+      const exists = getEffectiveCategoryVideoSet(
+        categoriesRef.current,
+        categoryId
+      ).has(awemeId);
+      next = categoriesRef.current.map((c) => {
+        if (c.id === categoryId) {
+          return {
+            ...c,
+            video_ids: exists
+              ? c.video_ids.filter((id) => id !== awemeId)
+              : Array.from(new Set([...c.video_ids, awemeId])),
+          };
+        }
+        if (exists && c.parent_id === categoryId) {
+          return {
+            ...c,
+            video_ids: c.video_ids.filter((id) => id !== awemeId),
+          };
+        }
+        return c;
+      });
+    }
     persistCategories(next);
   };
 
-  const handleOpenCategoryManager = (categoryId: string | null = null) => {
+  const handleOpenCategoryManager = (
+    categoryId: string | null = null,
+    createSubUnderParentId: string | null = null
+  ) => {
     setCategoryModalInitialId(categoryId);
+    setCategoryModalCreateParentId(createSubUnderParentId);
     setIsCategoryModalOpen(true);
   };
 
@@ -441,6 +589,7 @@ export default function App() {
       {viewMode === "gallery" ? (
         <GalleryView
           videos={filteredVideos}
+          allVideos={videos}
           totalVideoCount={videos.length}
           uncategorizedCount={uncategorizedCount}
           categories={categories}
@@ -449,7 +598,6 @@ export default function App() {
           dataDir={dataPaths?.data_dir}
           searchQuery={searchQuery}
           selectedTag={selectedTag}
-          onlyFavorites={onlyFavorites}
           sortMode={sortMode}
           isDemoMode={isDemoMode}
           missingCoverCount={missingCoverCount}
@@ -457,7 +605,6 @@ export default function App() {
           onSearchChange={setSearchQuery}
           onSelectCategory={setSelectedCategoryId}
           onSelectTag={setSelectedTag}
-          onToggleOnlyFavorites={() => setOnlyFavorites((v) => !v)}
           onSortChange={handleSortChange}
           onSelectVideo={handleSelectVideo}
           onToggleFavorite={handleToggleFavorite}
@@ -473,10 +620,9 @@ export default function App() {
           videos={filteredVideos}
           categories={categories}
           activeCategoryName={
-            selectedCategoryId === UNCATEGORIZED_ID
-              ? "未分类"
-              : categories.find((c) => c.id === selectedCategoryId)?.name ||
-                null
+            selectedCategoryId
+              ? getCategoryDisplayName(categories, selectedCategoryId) || null
+              : null
           }
           allTags={allTags}
           dataDir={dataPaths?.data_dir}
@@ -508,10 +654,14 @@ export default function App() {
       <CategoryModal
         isOpen={isCategoryModalOpen}
         initialCategoryId={categoryModalInitialId}
+        initialCreateParentId={categoryModalCreateParentId}
         categories={categories}
         videos={videos}
         dataDir={dataPaths?.data_dir}
-        onClose={() => setIsCategoryModalOpen(false)}
+        onClose={() => {
+          setIsCategoryModalOpen(false);
+          setCategoryModalCreateParentId(null);
+        }}
         onCreateCategory={handleCreateCategory}
         onRenameCategory={handleRenameCategory}
         onDeleteCategory={handleDeleteCategory}

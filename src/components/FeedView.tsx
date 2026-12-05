@@ -7,6 +7,7 @@ import {
   ChevronRight,
   ChevronUp,
   Copy,
+  CornerDownRight,
   ExternalLink,
   Eye,
   EyeOff,
@@ -39,7 +40,11 @@ import {
 import {
   CategoryItem,
   getCategoryColorStyle,
+  getChildCategories,
   getDouyinVideoUrl,
+  getEffectiveCategoryVideoSet,
+  getRootCategories,
+  getVideoCategoryBadges,
   VideoItem,
 } from "../types/video";
 
@@ -553,9 +558,14 @@ export const FeedView: React.FC<FeedViewProps> = ({
     setPlaybackRate(next);
   };
 
-  const currentVideoCategories = useMemo(() => {
+  const rootCategories = useMemo(
+    () => getRootCategories(categories),
+    [categories]
+  );
+
+  const currentVideoCategoryBadges = useMemo(() => {
     if (!currentVideo) return [];
-    return categories.filter((c) => c.video_ids.includes(currentVideo.aweme_id));
+    return getVideoCategoryBadges(categories, currentVideo.aweme_id);
   }, [categories, currentVideo]);
 
   const handleAddTag = (rawTag: string) => {
@@ -1055,15 +1065,15 @@ export const FeedView: React.FC<FeedViewProps> = ({
               >
                 <div
                   className={`relative flex h-10 w-10 items-center justify-center rounded-full backdrop-blur-md transition ${
-                    currentVideoCategories.length > 0
+                    currentVideoCategoryBadges.length > 0
                       ? "bg-dy-accent/30 text-white ring-1 ring-dy-accent/60"
                       : "bg-black/35 text-white group-hover:bg-black/55"
                   }`}
                 >
                   <Folder className="h-5 w-5 drop-shadow" />
-                  {currentVideoCategories.length > 0 && (
+                  {currentVideoCategoryBadges.length > 0 && (
                     <span className="absolute -right-0.5 -top-0.5 flex h-4 min-w-4 items-center justify-center rounded-full bg-dy-accent px-1 text-[9px] font-bold text-white">
-                      {currentVideoCategories.length}
+                      {currentVideoCategoryBadges.length}
                     </span>
                   )}
                 </div>
@@ -1184,19 +1194,20 @@ export const FeedView: React.FC<FeedViewProps> = ({
               className="pointer-events-none absolute inset-x-0 bottom-0 z-10 bg-gradient-to-t from-black/85 via-black/45 to-transparent px-4 pb-6 pt-16 pr-16"
             >
               {/* 所属分类与标签胶囊 */}
-              {(currentVideoCategories.length > 0 || currentVideo.tags.length > 0) && (
+              {(currentVideoCategoryBadges.length > 0 ||
+                currentVideo.tags.length > 0) && (
                 <div className="pointer-events-auto mb-2 flex flex-wrap items-center gap-1.5">
-                  {currentVideoCategories.map((cat) => {
-                    const style = getCategoryColorStyle(cat.color);
+                  {currentVideoCategoryBadges.map((badge) => {
+                    const style = getCategoryColorStyle(badge.color);
                     return (
                       <button
-                        key={cat.id}
+                        key={badge.id}
                         type="button"
                         onClick={() => setActiveSheet("categories")}
                         className="inline-flex items-center gap-1 rounded-full bg-black/55 px-2 py-0.5 text-[10px] font-medium text-white backdrop-blur-sm ring-1 ring-white/15 hover:bg-black/75"
                       >
                         <span className={`h-1.5 w-1.5 rounded-full ${style.dot}`} />
-                        {cat.name}
+                        {badge.label}
                       </button>
                     );
                   })}
@@ -1323,7 +1334,7 @@ export const FeedView: React.FC<FeedViewProps> = ({
                       </button>
                     </div>
 
-                    {categories.length === 0 ? (
+                    {rootCategories.length === 0 ? (
                       <div className="py-5 text-center">
                         <p className="text-xs text-dy-muted">还没有创建任何分类</p>
                         <button
@@ -1339,32 +1350,82 @@ export const FeedView: React.FC<FeedViewProps> = ({
                         </button>
                       </div>
                     ) : (
-                      <div className="flex flex-wrap gap-2 pb-2">
-                        {categories.map((cat) => {
-                          const included = cat.video_ids.includes(
-                            currentVideo.aweme_id
+                      <div className="space-y-2.5 pb-2">
+                        {rootCategories.map((root) => {
+                          const rootIncluded = getEffectiveCategoryVideoSet(
+                            categories,
+                            root.id
+                          ).has(currentVideo.aweme_id);
+                          const rootStyle = getCategoryColorStyle(root.color);
+                          const children = getChildCategories(
+                            categories,
+                            root.id
                           );
-                          const style = getCategoryColorStyle(cat.color);
                           return (
-                            <button
-                              key={cat.id}
-                              type="button"
-                              onClick={() =>
-                                onToggleVideoInCategory(
-                                  currentVideo.aweme_id,
-                                  cat.id
-                                )
-                              }
-                              className={`inline-flex items-center gap-1.5 rounded-full px-3 py-1.5 text-xs transition active:scale-95 ${
-                                included
-                                  ? `${style.pillActive} font-medium`
-                                  : "bg-dy-card text-dy-muted hover:text-white"
-                              }`}
+                            <div
+                              key={root.id}
+                              className="rounded-2xl border border-white/10 bg-white/[0.03] p-2.5"
                             >
-                              <span className={`h-2 w-2 rounded-full ${style.dot}`} />
-                              <span>{cat.name}</span>
-                              {included && <Check className="h-3.5 w-3.5" />}
-                            </button>
+                              <button
+                                type="button"
+                                onClick={() =>
+                                  onToggleVideoInCategory(
+                                    currentVideo.aweme_id,
+                                    root.id
+                                  )
+                                }
+                                className={`inline-flex items-center gap-1.5 rounded-full px-3 py-1.5 text-xs transition active:scale-95 ${
+                                  rootIncluded
+                                    ? `${rootStyle.pillActive} font-medium`
+                                    : "bg-dy-card text-dy-muted hover:text-white"
+                                }`}
+                              >
+                                <span
+                                  className={`h-2 w-2 rounded-full ${rootStyle.dot}`}
+                                />
+                                <span>{root.name}</span>
+                                {rootIncluded && <Check className="h-3.5 w-3.5" />}
+                              </button>
+
+                              {children.length > 0 && (
+                                <div className="mt-2 flex flex-wrap items-center gap-1.5 pl-2">
+                                  <CornerDownRight className="h-3 w-3 shrink-0 text-dy-muted/60" />
+                                  {children.map((sub) => {
+                                    const subIncluded = sub.video_ids.includes(
+                                      currentVideo.aweme_id
+                                    );
+                                    const subStyle = getCategoryColorStyle(
+                                      sub.color
+                                    );
+                                    return (
+                                      <button
+                                        key={sub.id}
+                                        type="button"
+                                        onClick={() =>
+                                          onToggleVideoInCategory(
+                                            currentVideo.aweme_id,
+                                            sub.id
+                                          )
+                                        }
+                                        className={`inline-flex items-center gap-1.5 rounded-full px-2.5 py-1 text-[11px] transition active:scale-95 ${
+                                          subIncluded
+                                            ? `${subStyle.pillActive} font-medium`
+                                            : "bg-dy-bg/80 text-dy-muted hover:text-white"
+                                        }`}
+                                      >
+                                        <span
+                                          className={`h-1.5 w-1.5 rounded-full ${subStyle.dot}`}
+                                        />
+                                        <span>{sub.name}</span>
+                                        {subIncluded && (
+                                          <Check className="h-3 w-3" />
+                                        )}
+                                      </button>
+                                    );
+                                  })}
+                                </div>
+                              )}
+                            </div>
                           );
                         })}
                       </div>

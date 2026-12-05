@@ -1,6 +1,7 @@
 import React, { useEffect, useMemo, useState } from "react";
 import {
   Check,
+  CornerDownRight,
   Download,
   Film,
   Folder,
@@ -20,6 +21,14 @@ import { resolveCoverSrc } from "../lib/tauriBridge";
 import {
   CategoryItem,
   getCategoryColorStyle,
+  getCategoryDisplayName,
+  getChildCategories,
+  getDirectOnlyCategoryVideoSet,
+  getEffectiveCategoryVideoSet,
+  getRootCategories,
+  getVideoCategoryBadges,
+  makeSubUncategorizedId,
+  parseSubUncategorizedParentId,
   SortMode,
   UNCATEGORIZED_ID,
   VideoItem,
@@ -27,6 +36,7 @@ import {
 
 interface GalleryViewProps {
   videos: VideoItem[];
+  allVideos: VideoItem[];
   totalVideoCount: number;
   uncategorizedCount: number;
   categories: CategoryItem[];
@@ -35,7 +45,6 @@ interface GalleryViewProps {
   dataDir?: string | null;
   searchQuery: string;
   selectedTag: string | null;
-  onlyFavorites: boolean;
   sortMode: SortMode;
   isDemoMode: boolean;
   missingCoverCount: number;
@@ -43,12 +52,14 @@ interface GalleryViewProps {
   onSearchChange: (q: string) => void;
   onSelectCategory: (categoryId: string | null) => void;
   onSelectTag: (tag: string | null) => void;
-  onToggleOnlyFavorites: () => void;
   onSortChange: (mode: SortMode) => void;
   onSelectVideo: (index: number) => void;
   onToggleFavorite: (awemeId: string, e: React.MouseEvent) => void;
   onToggleVideoInCategory: (awemeId: string, categoryId: string) => void;
-  onOpenCategoryManager: (categoryId?: string | null) => void;
+  onOpenCategoryManager: (
+    categoryId?: string | null,
+    createSubUnderParentId?: string | null
+  ) => void;
   onOpenImport: () => void;
   onOpenLogin: () => void;
   onStartFeed: () => void;
@@ -111,6 +122,7 @@ const CoverImage: React.FC<{
 
 export const GalleryView: React.FC<GalleryViewProps> = ({
   videos,
+  allVideos,
   totalVideoCount,
   uncategorizedCount,
   categories,
@@ -119,7 +131,6 @@ export const GalleryView: React.FC<GalleryViewProps> = ({
   dataDir,
   searchQuery,
   selectedTag,
-  onlyFavorites,
   sortMode,
   isDemoMode,
   missingCoverCount,
@@ -127,7 +138,6 @@ export const GalleryView: React.FC<GalleryViewProps> = ({
   onSearchChange,
   onSelectCategory,
   onSelectTag,
-  onToggleOnlyFavorites,
   onSortChange,
   onSelectVideo,
   onToggleFavorite,
@@ -151,26 +161,101 @@ export const GalleryView: React.FC<GalleryViewProps> = ({
     return () => window.removeEventListener("click", close);
   }, [quickAssignVideoId]);
 
-  // 预计算每条视频所属分类，O(1) 渲染角标
-  const videoCategoriesMap = useMemo(() => {
-    const map = new Map<string, CategoryItem[]>();
+  const validVideoIdSet = useMemo(
+    () => new Set(allVideos.map((v) => v.aweme_id)),
+    [allVideos]
+  );
+
+  const rootCategories = useMemo(
+    () => getRootCategories(categories),
+    [categories]
+  );
+
+  // 预计算每个分类的有效视频集合（一级分类包含其所有二级子分类的视频并集）
+  const effectiveVideoSetMap = useMemo(() => {
+    const map = new Map<string, Set<string>>();
     for (const cat of categories) {
-      for (const vid of cat.video_ids) {
-        const list = map.get(vid);
-        if (list) list.push(cat);
-        else map.set(vid, [cat]);
+      map.set(
+        cat.id,
+        getEffectiveCategoryVideoSet(categories, cat.id, validVideoIdSet)
+      );
+    }
+    return map;
+  }, [categories, validVideoIdSet]);
+
+  // 预计算每条视频用于角标展示的去重路径（若同时属于父与子，合并为 `父 / 子`）
+  const videoBadgesMap = useMemo(() => {
+    const map = new Map<
+      string,
+      Array<{ id: string; label: string; color: string }>
+    >();
+    for (const v of videos) {
+      const badges = getVideoCategoryBadges(categories, v.aweme_id);
+      if (badges.length > 0) {
+        map.set(v.aweme_id, badges);
       }
     }
     return map;
-  }, [categories]);
+  }, [categories, videos]);
 
-  const activeCategory = useMemo(
+  // 当前选中的一级分类（无论是直接选中一级分类、其二级子分类、还是其下的「未细分」）
+  const activeRootCategory = useMemo(() => {
+    if (!selectedCategoryId || selectedCategoryId === UNCATEGORIZED_ID) {
+      return null;
+    }
+    const subUncatParentId = parseSubUncategorizedParentId(selectedCategoryId);
+    if (subUncatParentId) {
+      return (
+        categories.find((c) => c.id === subUncatParentId && !c.parent_id) ||
+        null
+      );
+    }
+    const direct = categories.find((c) => c.id === selectedCategoryId);
+    if (!direct) return null;
+    if (direct.parent_id) {
+      return (
+        categories.find((c) => c.id === direct.parent_id && !c.parent_id) ||
+        null
+      );
+    }
+    return direct;
+  }, [categories, selectedCategoryId]);
+
+  // 当前选中的具体二级子分类（若选中一级分类本身或未细分则为 null）
+  const activeSubCategory = useMemo(() => {
+    if (!selectedCategoryId || selectedCategoryId === UNCATEGORIZED_ID) {
+      return null;
+    }
+    const found = categories.find((c) => c.id === selectedCategoryId);
+    return found && found.parent_id ? found : null;
+  }, [categories, selectedCategoryId]);
+
+  // 当前一级分类下的所有二级子分类
+  const activeSubCategories = useMemo(
     () =>
-      selectedCategoryId && selectedCategoryId !== UNCATEGORIZED_ID
-        ? categories.find((c) => c.id === selectedCategoryId) || null
-        : null,
-    [categories, selectedCategoryId]
+      activeRootCategory
+        ? getChildCategories(categories, activeRootCategory.id)
+        : [],
+    [categories, activeRootCategory]
   );
+
+  // 当前一级分类中尚未归入任何二级子分类的视频数量
+  const activeRootDirectOnlyCount = useMemo(() => {
+    if (!activeRootCategory || activeSubCategories.length === 0) return 0;
+    return getDirectOnlyCategoryVideoSet(
+      categories,
+      activeRootCategory.id,
+      validVideoIdSet
+    ).size;
+  }, [categories, activeRootCategory, activeSubCategories, validVideoIdSet]);
+
+  // 当前用于编辑按钮的目标分类（优先二级子分类，其次一级分类）
+  const activeEditTarget = activeSubCategory || activeRootCategory;
+
+  const activeCategoryLabel = useMemo(() => {
+    if (!selectedCategoryId) return null;
+    return getCategoryDisplayName(categories, selectedCategoryId) || null;
+  }, [categories, selectedCategoryId]);
 
   return (
     <div className="flex h-full flex-col bg-dy-bg">
@@ -198,7 +283,7 @@ export const GalleryView: React.FC<GalleryViewProps> = ({
             className="ml-2 inline-flex items-center gap-1.5 rounded-full bg-dy-accent px-3.5 py-1.5 text-xs font-medium text-white transition hover:bg-dy-accent/90 disabled:opacity-40"
           >
             <Play className="h-3.5 w-3.5 fill-current" />
-            {activeCategory ? `刷「${activeCategory.name}」` : "进入上下刷"}
+            {activeCategoryLabel ? `刷「${activeCategoryLabel}」` : "进入上下刷"}
           </button>
 
           {coverSyncProgress ? (
@@ -234,12 +319,14 @@ export const GalleryView: React.FC<GalleryViewProps> = ({
           </div>
 
           <button
-            onClick={() => onOpenCategoryManager(activeCategory?.id || null)}
+            onClick={() =>
+              onOpenCategoryManager(activeEditTarget?.id || null, null)
+            }
             className="inline-flex shrink-0 items-center gap-1.5 rounded-lg border border-dy-border bg-dy-surface px-3 py-1.5 text-xs text-dy-text transition hover:border-dy-accent/60 hover:bg-dy-card"
-            title="新建分组并可视化编辑每个分组包含哪些视频"
+            title="新建一级/二级分类并可视化编辑每个分类包含哪些视频"
           >
             <Folder className="h-3.5 w-3.5 text-dy-accent" />
-            管理分组
+            管理分类
           </button>
 
           <button
@@ -261,101 +348,87 @@ export const GalleryView: React.FC<GalleryViewProps> = ({
         </div>
       </header>
 
-      {/* 分类分组导航条 + 排序条 */}
+      {/* 一级分类单选导航条（已移除收藏筛选，严格单选） + 排序条 */}
       <div className="flex shrink-0 flex-wrap items-center justify-between gap-2 border-b border-dy-border/50 px-5 py-2.5">
-        <div className="flex flex-wrap items-center gap-1.5">
-          <button
-            onClick={() => {
-              onSelectCategory(null);
-              onSelectTag(null);
-            }}
-            className={`rounded-full px-3 py-1 text-xs transition ${
-              selectedCategoryId === null && selectedTag === null
-                ? "bg-dy-text font-medium text-dy-bg"
-                : "bg-dy-surface text-dy-muted hover:text-dy-text"
-            }`}
+        <div className="flex min-w-0 flex-1 items-center gap-1.5 overflow-x-auto pb-0.5">
+          <div
+            role="radiogroup"
+            aria-label="一级分类筛选"
+            className="flex items-center gap-1.5"
           >
-            全部 ({totalVideoCount})
-          </button>
-
-          <button
-            onClick={onToggleOnlyFavorites}
-            className={`inline-flex items-center gap-1 rounded-full px-3 py-1 text-xs transition ${
-              onlyFavorites
-                ? "bg-dy-accent/20 font-medium text-dy-accent ring-1 ring-dy-accent/50"
-                : "bg-dy-surface text-dy-muted hover:text-dy-text"
-            }`}
-          >
-            <Heart className={`h-3 w-3 ${onlyFavorites ? "fill-current" : ""}`} />
-            仅看收藏
-          </button>
-
-          {/* 用户自定义分类胶囊 */}
-          {categories.map((cat) => {
-            const isSelected = selectedCategoryId === cat.id;
-            const style = getCategoryColorStyle(cat.color);
-            return (
-              <button
-                key={cat.id}
-                onClick={() =>
-                  onSelectCategory(isSelected ? null : cat.id)
-                }
-                className={`inline-flex items-center gap-1.5 rounded-full px-3 py-1 text-xs transition ${
-                  isSelected
-                    ? `${style.pillActive} font-medium`
-                    : "bg-dy-surface text-dy-muted hover:bg-dy-card hover:text-dy-text"
-                }`}
-              >
-                <span className={`h-2 w-2 rounded-full ${style.dot}`} />
-                <span>{cat.name}</span>
-                <span className="font-mono text-[10px] opacity-75">
-                  {cat.video_ids.length}
-                </span>
-              </button>
-            );
-          })}
-
-          {categories.length > 0 && (
             <button
-              onClick={() =>
-                onSelectCategory(
-                  selectedCategoryId === UNCATEGORIZED_ID
-                    ? null
-                    : UNCATEGORIZED_ID
-                )
-              }
-              className={`rounded-full px-3 py-1 text-xs transition ${
-                selectedCategoryId === UNCATEGORIZED_ID
-                  ? "bg-white/20 font-medium text-white ring-1 ring-white/30"
+              type="button"
+              role="radio"
+              aria-checked={selectedCategoryId === null}
+              onClick={() => {
+                onSelectCategory(null);
+                onSelectTag(null);
+              }}
+              className={`shrink-0 rounded-full px-3 py-1 text-xs font-medium transition ${
+                selectedCategoryId === null
+                  ? "bg-dy-text text-dy-bg ring-1 ring-white/20"
                   : "bg-dy-surface text-dy-muted hover:text-dy-text"
               }`}
             >
-              未分类 ({uncategorizedCount})
+              全部 ({totalVideoCount})
             </button>
-          )}
 
-          {/* 当选中某个分组时，直接给出「编辑该分组视频」快捷入口 */}
-          {activeCategory ? (
-            <button
-              onClick={() => onOpenCategoryManager(activeCategory.id)}
-              className="inline-flex items-center gap-1 rounded-full border border-dy-accent/50 bg-dy-accent/10 px-2.5 py-1 text-[11px] font-medium text-dy-accent transition hover:bg-dy-accent hover:text-white"
-            >
-              <Pencil className="h-3 w-3" />
-              编辑「{activeCategory.name}」内视频
-            </button>
-          ) : (
-            <button
-              onClick={() => onOpenCategoryManager(null)}
-              className="inline-flex items-center gap-1 rounded-full border border-dashed border-dy-border px-2.5 py-1 text-[11px] text-dy-muted transition hover:border-dy-accent/60 hover:text-dy-text"
-            >
-              <Plus className="h-3 w-3" />
-              新建分类
-            </button>
-          )}
+            {/* 一级分类胶囊（单选） */}
+            {rootCategories.map((cat) => {
+              const isSelected = activeRootCategory?.id === cat.id;
+              const style = getCategoryColorStyle(cat.color);
+              const count = effectiveVideoSetMap.get(cat.id)?.size ?? 0;
+              return (
+                <button
+                  key={cat.id}
+                  type="button"
+                  role="radio"
+                  aria-checked={isSelected}
+                  onClick={() => onSelectCategory(cat.id)}
+                  className={`inline-flex shrink-0 items-center gap-1.5 rounded-full px-3 py-1 text-xs font-medium transition ${
+                    isSelected
+                      ? style.pillActive
+                      : "bg-dy-surface text-dy-muted hover:bg-dy-card hover:text-dy-text"
+                  }`}
+                >
+                  <span className={`h-2 w-2 rounded-full ${style.dot}`} />
+                  <span>{cat.name}</span>
+                  <span className="font-mono text-[10px] opacity-75">
+                    {count}
+                  </span>
+                </button>
+              );
+            })}
+
+            {rootCategories.length > 0 && (
+              <button
+                type="button"
+                role="radio"
+                aria-checked={selectedCategoryId === UNCATEGORIZED_ID}
+                onClick={() => onSelectCategory(UNCATEGORIZED_ID)}
+                className={`shrink-0 rounded-full px-3 py-1 text-xs font-medium transition ${
+                  selectedCategoryId === UNCATEGORIZED_ID
+                    ? "bg-white/20 text-white ring-1 ring-white/30"
+                    : "bg-dy-surface text-dy-muted hover:text-dy-text"
+                }`}
+              >
+                未分类 ({uncategorizedCount})
+              </button>
+            )}
+          </div>
+
+          <button
+            type="button"
+            onClick={() => onOpenCategoryManager(null, null)}
+            className="inline-flex shrink-0 items-center gap-1 rounded-full border border-dashed border-dy-border px-2.5 py-1 text-[11px] text-dy-muted transition hover:border-dy-accent/60 hover:text-dy-text"
+          >
+            <Plus className="h-3 w-3" />
+            新建分类
+          </button>
         </div>
 
         {/* 排序选项 */}
-        <div className="flex items-center gap-1 text-xs text-dy-muted">
+        <div className="flex shrink-0 items-center gap-1 text-xs text-dy-muted">
           {(
             [
               { id: "newest", label: "最新" },
@@ -365,6 +438,7 @@ export const GalleryView: React.FC<GalleryViewProps> = ({
           ).map((opt) => (
             <button
               key={opt.id}
+              type="button"
               onClick={() => onSortChange(opt.id)}
               className={`rounded-md px-2.5 py-1 transition ${
                 sortMode === opt.id
@@ -376,6 +450,7 @@ export const GalleryView: React.FC<GalleryViewProps> = ({
             </button>
           ))}
           <button
+            type="button"
             onClick={() => onSortChange("shuffle")}
             className={`inline-flex items-center gap-1 rounded-md px-2.5 py-1 transition ${
               sortMode === "shuffle"
@@ -389,6 +464,117 @@ export const GalleryView: React.FC<GalleryViewProps> = ({
           </button>
         </div>
       </div>
+
+      {/* 二级分类单选条（选中某个一级分类后出现，最多两级，不可再建三级） */}
+      {activeRootCategory && (
+        <div className="flex shrink-0 flex-wrap items-center justify-between gap-2 border-b border-dy-border/40 bg-dy-surface/35 px-5 py-2">
+          <div className="flex min-w-0 flex-1 items-center gap-1.5 overflow-x-auto pb-0.5">
+            <span className="inline-flex shrink-0 items-center gap-1 text-[11px] text-dy-muted">
+              <CornerDownRight className="h-3.5 w-3.5 text-dy-muted/70" />
+              <span>{activeRootCategory.name} · 二级分类</span>
+            </span>
+
+            <div
+              role="radiogroup"
+              aria-label={`${activeRootCategory.name}二级分类筛选`}
+              className="flex items-center gap-1.5"
+            >
+              <button
+                type="button"
+                role="radio"
+                aria-checked={selectedCategoryId === activeRootCategory.id}
+                onClick={() => onSelectCategory(activeRootCategory.id)}
+                className={`shrink-0 rounded-full px-2.5 py-0.5 text-[11px] font-medium transition ${
+                  selectedCategoryId === activeRootCategory.id
+                    ? "bg-dy-text text-dy-bg ring-1 ring-white/20"
+                    : "bg-dy-bg/80 text-dy-muted hover:text-dy-text"
+                }`}
+              >
+                全部 ({effectiveVideoSetMap.get(activeRootCategory.id)?.size ?? 0})
+              </button>
+
+              {activeSubCategories.map((sub) => {
+                const isSelected = selectedCategoryId === sub.id;
+                const style = getCategoryColorStyle(sub.color);
+                const count = effectiveVideoSetMap.get(sub.id)?.size ?? 0;
+                return (
+                  <button
+                    key={sub.id}
+                    type="button"
+                    role="radio"
+                    aria-checked={isSelected}
+                    onClick={() => onSelectCategory(sub.id)}
+                    className={`inline-flex shrink-0 items-center gap-1.5 rounded-full px-2.5 py-0.5 text-[11px] font-medium transition ${
+                      isSelected
+                        ? style.pillActive
+                        : "bg-dy-bg/80 text-dy-muted hover:bg-dy-card hover:text-dy-text"
+                    }`}
+                  >
+                    <span className={`h-1.5 w-1.5 rounded-full ${style.dot}`} />
+                    <span>{sub.name}</span>
+                    <span className="font-mono text-[10px] opacity-75">
+                      {count}
+                    </span>
+                  </button>
+                );
+              })}
+
+              {activeSubCategories.length > 0 &&
+                (activeRootDirectOnlyCount > 0 ||
+                  selectedCategoryId ===
+                    makeSubUncategorizedId(activeRootCategory.id)) && (
+                <button
+                  type="button"
+                  role="radio"
+                  aria-checked={
+                    selectedCategoryId ===
+                    makeSubUncategorizedId(activeRootCategory.id)
+                  }
+                  onClick={() =>
+                    onSelectCategory(
+                      makeSubUncategorizedId(activeRootCategory.id)
+                    )
+                  }
+                  className={`shrink-0 rounded-full px-2.5 py-0.5 text-[11px] font-medium transition ${
+                    selectedCategoryId ===
+                    makeSubUncategorizedId(activeRootCategory.id)
+                      ? "bg-white/20 text-white ring-1 ring-white/30"
+                      : "bg-dy-bg/80 text-dy-muted hover:text-dy-text"
+                  }`}
+                >
+                  未细分 ({activeRootDirectOnlyCount})
+                </button>
+              )}
+            </div>
+
+            <button
+              type="button"
+              onClick={() =>
+                onOpenCategoryManager(
+                  activeRootCategory.id,
+                  activeRootCategory.id
+                )
+              }
+              className="inline-flex shrink-0 items-center gap-1 rounded-full border border-dashed border-dy-border px-2.5 py-0.5 text-[11px] text-dy-muted transition hover:border-dy-accent/60 hover:text-dy-text"
+              title={`在「${activeRootCategory.name}」下新建二级分类（最多两级）`}
+            >
+              <Plus className="h-3 w-3" />
+              新建二级分类
+            </button>
+          </div>
+
+          {activeEditTarget && (
+            <button
+              type="button"
+              onClick={() => onOpenCategoryManager(activeEditTarget.id, null)}
+              className="inline-flex shrink-0 items-center gap-1 rounded-full border border-dy-accent/50 bg-dy-accent/10 px-2.5 py-0.5 text-[11px] font-medium text-dy-accent transition hover:bg-dy-accent hover:text-white"
+            >
+              <Pencil className="h-3 w-3" />
+              编辑「{activeEditTarget.name}」内视频
+            </button>
+          )}
+        </div>
+      )}
 
       {/* 已有标签次级筛选行（有标签时才展示，保持界面清爽） */}
       {allTags.length > 0 && (
@@ -416,18 +602,21 @@ export const GalleryView: React.FC<GalleryViewProps> = ({
           <div className="flex h-full flex-col items-center justify-center gap-3 text-center text-dy-muted">
             <Sparkles className="h-8 w-8 opacity-40" />
             <p className="text-sm">
-              {activeCategory
-                ? `分类「${activeCategory.name}」里还没有视频`
+              {activeCategoryLabel
+                ? `分类「${activeCategoryLabel}」里还没有视频`
                 : "没有找到匹配的作品"}
             </p>
             <div className="flex items-center gap-2">
-              {activeCategory && (
+              {activeEditTarget && (
                 <button
-                  onClick={() => onOpenCategoryManager(activeCategory.id)}
+                  type="button"
+                  onClick={() =>
+                    onOpenCategoryManager(activeEditTarget.id, null)
+                  }
                   className="inline-flex items-center gap-1.5 rounded-lg bg-dy-accent px-3.5 py-1.5 text-xs font-medium text-white hover:bg-dy-accent/90"
                 >
                   <FolderPlus className="h-3.5 w-3.5" />
-                  往「{activeCategory.name}」添加视频
+                  往「{activeEditTarget.name}」添加视频
                 </button>
               )}
               <button
@@ -447,8 +636,8 @@ export const GalleryView: React.FC<GalleryViewProps> = ({
             {videos.map((video, index) => {
               const gradient =
                 PLACEHOLDER_GRADIENTS[index % PLACEHOLDER_GRADIENTS.length];
-              const cardCats = videoCategoriesMap.get(video.aweme_id) || [];
-              const firstCat = cardCats[0];
+              const cardBadges = videoBadgesMap.get(video.aweme_id) || [];
+              const firstBadge = cardBadges[0];
               const isMenuOpen = quickAssignVideoId === video.aweme_id;
 
               return (
@@ -468,18 +657,18 @@ export const GalleryView: React.FC<GalleryViewProps> = ({
                     {/* 底部渐变遮罩，保证左下角文字清晰 */}
                     <div className="pointer-events-none absolute inset-x-0 bottom-0 h-20 bg-gradient-to-t from-black/80 via-black/30 to-transparent" />
 
-                    {/* 左上角分类角标（优先显示所属分组） */}
-                    {firstCat ? (
-                      <span className="absolute left-2 top-2 inline-flex max-w-[70%] items-center gap-1 rounded bg-black/65 px-1.5 py-0.5 text-[10px] font-medium text-white/95 backdrop-blur-sm">
+                    {/* 左上角分类角标（父/子自动合并为 `一级 / 二级`） */}
+                    {firstBadge ? (
+                      <span className="absolute left-2 top-2 inline-flex max-w-[74%] items-center gap-1 rounded bg-black/65 px-1.5 py-0.5 text-[10px] font-medium text-white/95 backdrop-blur-sm">
                         <span
                           className={`h-1.5 w-1.5 shrink-0 rounded-full ${
-                            getCategoryColorStyle(firstCat.color).dot
+                            getCategoryColorStyle(firstBadge.color).dot
                           }`}
                         />
-                        <span className="truncate">{firstCat.name}</span>
-                        {cardCats.length > 1 && (
+                        <span className="truncate">{firstBadge.label}</span>
+                        {cardBadges.length > 1 && (
                           <span className="shrink-0 opacity-75">
-                            +{cardCats.length - 1}
+                            +{cardBadges.length - 1}
                           </span>
                         )}
                       </span>
@@ -534,21 +723,21 @@ export const GalleryView: React.FC<GalleryViewProps> = ({
                     </div>
                   </div>
 
-                  {/* 快捷归组浮层菜单 */}
+                  {/* 快捷归组浮层菜单（支持一级 + 缩进二级分类） */}
                   {isMenuOpen && (
                     <div
                       onClick={(e) => e.stopPropagation()}
-                      className="absolute right-1 top-10 z-30 w-44 rounded-xl border border-dy-border bg-dy-surface/95 p-1.5 shadow-2xl backdrop-blur-md"
+                      className="absolute right-1 top-10 z-30 w-48 rounded-xl border border-dy-border bg-dy-surface/95 p-1.5 shadow-2xl backdrop-blur-md"
                     >
                       <div className="px-2 py-1 text-[10px] font-medium text-dy-muted">
-                        选择所属分类
+                        选择所属分类（最多两级）
                       </div>
-                      {categories.length === 0 ? (
+                      {rootCategories.length === 0 ? (
                         <button
                           type="button"
                           onClick={() => {
                             setQuickAssignVideoId(null);
-                            onOpenCategoryManager(null);
+                            onOpenCategoryManager(null, null);
                           }}
                           className="flex w-full items-center gap-1.5 rounded-lg px-2 py-1.5 text-xs text-dy-accent hover:bg-dy-card"
                         >
@@ -556,38 +745,85 @@ export const GalleryView: React.FC<GalleryViewProps> = ({
                           去新建第一个分类
                         </button>
                       ) : (
-                        <div className="max-h-44 space-y-0.5 overflow-y-auto">
-                          {categories.map((cat) => {
-                            const included = cat.video_ids.includes(
-                              video.aweme_id
+                        <div className="max-h-52 space-y-0.5 overflow-y-auto">
+                          {rootCategories.map((root) => {
+                            const rootIncluded =
+                              effectiveVideoSetMap
+                                .get(root.id)
+                                ?.has(video.aweme_id) ?? false;
+                            const rootStyle = getCategoryColorStyle(root.color);
+                            const children = getChildCategories(
+                              categories,
+                              root.id
                             );
-                            const style = getCategoryColorStyle(cat.color);
                             return (
-                              <button
-                                key={cat.id}
-                                type="button"
-                                onClick={() =>
-                                  onToggleVideoInCategory(
-                                    video.aweme_id,
-                                    cat.id
-                                  )
-                                }
-                                className={`flex w-full items-center justify-between gap-2 rounded-lg px-2 py-1.5 text-left text-xs transition ${
-                                  included
-                                    ? "bg-dy-card text-white"
-                                    : "text-dy-muted hover:bg-dy-card/60 hover:text-dy-text"
-                                }`}
-                              >
-                                <span className="flex min-w-0 items-center gap-1.5">
-                                  <span
-                                    className={`h-2 w-2 shrink-0 rounded-full ${style.dot}`}
-                                  />
-                                  <span className="truncate">{cat.name}</span>
-                                </span>
-                                {included && (
-                                  <Check className="h-3.5 w-3.5 shrink-0 text-dy-accent" />
-                                )}
-                              </button>
+                              <div key={root.id} className="space-y-0.5">
+                                <button
+                                  type="button"
+                                  onClick={() =>
+                                    onToggleVideoInCategory(
+                                      video.aweme_id,
+                                      root.id
+                                    )
+                                  }
+                                  className={`flex w-full items-center justify-between gap-2 rounded-lg px-2 py-1.5 text-left text-xs transition ${
+                                    rootIncluded
+                                      ? "bg-dy-card text-white"
+                                      : "text-dy-muted hover:bg-dy-card/60 hover:text-dy-text"
+                                  }`}
+                                >
+                                  <span className="flex min-w-0 items-center gap-1.5">
+                                    <span
+                                      className={`h-2 w-2 shrink-0 rounded-full ${rootStyle.dot}`}
+                                    />
+                                    <span className="truncate font-medium">
+                                      {root.name}
+                                    </span>
+                                  </span>
+                                  {rootIncluded && (
+                                    <Check className="h-3.5 w-3.5 shrink-0 text-dy-accent" />
+                                  )}
+                                </button>
+
+                                {children.map((sub) => {
+                                  const subIncluded = sub.video_ids.includes(
+                                    video.aweme_id
+                                  );
+                                  const subStyle = getCategoryColorStyle(
+                                    sub.color
+                                  );
+                                  return (
+                                    <button
+                                      key={sub.id}
+                                      type="button"
+                                      onClick={() =>
+                                        onToggleVideoInCategory(
+                                          video.aweme_id,
+                                          sub.id
+                                        )
+                                      }
+                                      className={`flex w-full items-center justify-between gap-2 rounded-lg py-1 pl-5 pr-2 text-left text-[11px] transition ${
+                                        subIncluded
+                                          ? "bg-dy-card/85 text-white"
+                                          : "text-dy-muted hover:bg-dy-card/50 hover:text-dy-text"
+                                      }`}
+                                    >
+                                      <span className="flex min-w-0 items-center gap-1.5">
+                                        <CornerDownRight className="h-3 w-3 shrink-0 opacity-50" />
+                                        <span
+                                          className={`h-1.5 w-1.5 shrink-0 rounded-full ${subStyle.dot}`}
+                                        />
+                                        <span className="truncate">
+                                          {sub.name}
+                                        </span>
+                                      </span>
+                                      {subIncluded && (
+                                        <Check className="h-3 w-3 shrink-0 text-dy-accent" />
+                                      )}
+                                    </button>
+                                  );
+                                })}
+                              </div>
                             );
                           })}
                         </div>
@@ -597,12 +833,12 @@ export const GalleryView: React.FC<GalleryViewProps> = ({
                           type="button"
                           onClick={() => {
                             setQuickAssignVideoId(null);
-                            onOpenCategoryManager(null);
+                            onOpenCategoryManager(null, null);
                           }}
                           className="flex w-full items-center gap-1.5 rounded-lg px-2 py-1 text-[11px] text-dy-muted hover:bg-dy-card hover:text-dy-text"
                         >
                           <Folder className="h-3 w-3" />
-                          打开分组管理...
+                          打开分类管理...
                         </button>
                       </div>
                     </div>
