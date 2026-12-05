@@ -130,3 +130,4 @@ Douyin-Private-Feed/
 
 ### 交接日志
 - **2026-12-04 | Gemini**：完成 M0 初始化，创建仓库并推送 Tauri v2 + React + Tailwind 双视图骨架、Rust 持久化数据与登录窗口命令、以及本文档。下一步请反重力在 Windows 本地拉取代码，执行 `npm install && npm run tauri dev` 验证 M1。
+- **2026-12-05 | Antigravity**：完成 M1 Windows 本地验证（`feat/m1-windows-verify`）。采用免 Visual Studio 的 Rust `stable-x86_64-pc-windows-gnu` + MinGW 工具链跑通全流程；补齐 `src-tauri/icons/` 默认应用图标、将 `Cargo.toml` 改为桌面 `rlib` 修复 GNU 链接溢出；修复 `open_douyin_login_window` / `open_video_window` 同步命令在 Windows WebView2 下的 COM/STA 白屏死锁问题（改为 `async fn` 并支持复用播放窗口）；修复 `extractAwemeId` 混合文本解析并增加 Toast 提示；实测内置抖音窗口正常渲染且持久化 `douyin_webview_profile`，用户已完成扫码登录验证。下一步推进 M2 与 M3。

@@ -73,9 +73,11 @@ fn save_videos(app: AppHandle, videos: Vec<VideoItem>) -> Result<(), String> {
 }
 
 /// 打开带有持久化 Edge WebView2 用户数据目录的抖音登录窗口
+/// 注意：Windows 下在 Tauri 命令中创建 WebviewWindow 必须使用 async fn，否则会与 WebView2 COM/STA 主线程死锁导致白屏。
 #[tauri::command]
-fn open_douyin_login_window(app: AppHandle) -> Result<(), String> {
+async fn open_douyin_login_window(app: AppHandle) -> Result<(), String> {
     if let Some(existing) = app.get_webview_window("douyin-login") {
+        let _ = existing.unminimize();
         let _ = existing.set_focus();
         return Ok(());
     }
@@ -95,21 +97,31 @@ fn open_douyin_login_window(app: AppHandle) -> Result<(), String> {
 
 /// 使用同一份持久化登录态打开指定私密视频进行流式播放（M1 实测入口，M3 升级为内嵌子视图）
 #[tauri::command]
-fn open_video_window(app: AppHandle, aweme_id: String, title: String) -> Result<(), String> {
+async fn open_video_window(
+    app: AppHandle,
+    aweme_id: String,
+    title: String,
+) -> Result<(), String> {
     let (_, _, _, profile_dir) = ensure_app_dirs(&app)?;
     let video_url_str = format!("https://www.douyin.com/video/{}", aweme_id);
     let url = Url::parse(&video_url_str).map_err(|e| e.to_string())?;
-
-    // 如果播放窗口已存在，先关闭再以新视频打开（后续 M3 可直接导航复用）
-    if let Some(existing) = app.get_webview_window("douyin-player") {
-        let _ = existing.close();
-    }
 
     let window_title = if title.is_empty() {
         format!("播放作品 - {}", aweme_id)
     } else {
         title
     };
+
+    // 如果播放窗口已存在，直接复用并导航到新视频，避免异步 close 与重建同 label 窗口的竞态
+    if let Some(existing) = app.get_webview_window("douyin-player") {
+        existing
+            .navigate(url)
+            .map_err(|e| format!("切换视频地址失败: {e}"))?;
+        let _ = existing.set_title(&window_title);
+        let _ = existing.unminimize();
+        let _ = existing.set_focus();
+        return Ok(());
+    }
 
     WebviewWindowBuilder::new(&app, "douyin-player", WebviewUrl::External(url))
         .title(window_title)
