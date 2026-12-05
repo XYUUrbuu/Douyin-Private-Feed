@@ -42,6 +42,8 @@ pub struct CategoryItem {
     pub color: String,
     pub video_ids: Vec<String>,
     pub created_at: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub parent_id: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -356,7 +358,28 @@ fn load_categories(app: AppHandle) -> Result<Vec<CategoryItem>, String> {
 }
 
 #[tauri::command]
-fn save_categories(app: AppHandle, categories: Vec<CategoryItem>) -> Result<(), String> {
+fn save_categories(app: AppHandle, mut categories: Vec<CategoryItem>) -> Result<(), String> {
+    // 严格保证最多两级分类：清理空字符串 parent_id，并拒绝任何挂在二级分类或不存在父级下的三级节点
+    for cat in &mut categories {
+        if let Some(pid) = &cat.parent_id {
+            if pid.trim().is_empty() || pid == &cat.id {
+                cat.parent_id = None;
+            }
+        }
+    }
+    let root_ids: std::collections::HashSet<String> = categories
+        .iter()
+        .filter(|c| c.parent_id.is_none())
+        .map(|c| c.id.clone())
+        .collect();
+    for cat in &mut categories {
+        if let Some(pid) = &cat.parent_id {
+            if !root_ids.contains(pid) {
+                return Err("最多支持两级分类，不能在二级分类下继续新建子分类".to_string());
+            }
+        }
+    }
+
     let (data_dir, _, _, _) = ensure_app_dirs(&app)?;
     let categories_file = data_dir.join("categories.json");
     let content = serde_json::to_string_pretty(&categories)

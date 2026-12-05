@@ -91,8 +91,8 @@ Douyin-Private-Feed/
 | :--- | :--- | :--- | :--- |
 | `load_videos` | 无 | `Vec<VideoItem>` | 从 `app_data_dir/videos.json` 读取全部视频索引 |
 | `save_videos` | `videos: Vec<VideoItem>` | `()` | 保存完整视频列表到本地 JSON |
-| `load_categories` | 无 | `Vec<CategoryItem>` | 从 `app_data_dir/categories.json` 读取自定义分类分组 |
-| `save_categories` | `categories: Vec<CategoryItem>` | `()` | 保存自定义分类分组及其包含的 `video_ids` 到本地 JSON |
+| `load_categories` | 无 | `Vec<CategoryItem>` | 从 `app_data_dir/categories.json` 读取自定义分类（支持 `parent_id` 最多两级） |
+| `save_categories` | `categories: Vec<CategoryItem>` | `()` | 保存自定义一/二级分类及 `video_ids` 到本地 JSON（Rust 端严格校验最多两级） |
 | `get_data_paths` | 无 | `{ data_dir, videos_file, covers_dir, webview_profile_dir }` | 获取本地数据与持久化 Cookie 目录路径 |
 | `open_douyin_login_window` | 无 | `()` | 打开带持久化 `data_directory` 的抖音官网登录窗口 |
 | `open_video_window` | `aweme_id: String, title: String` | `()` | 使用同一持久化登录态打开单条私密视频独立播放窗口（复用已打开窗口） |
@@ -148,3 +148,4 @@ Douyin-Private-Feed/
 - **2026-12-05 | Antigravity**：新增自定义分类分组功能（`feat/categories-manager`）并更新独立 Release 正式版与桌面快捷方式。支持新建/重命名/换色/删除分组、`categories.json` 本地持久化、可视化封面网格批量编辑组内视频（含搜索与全部/组内/未归组筛选）、画廊顶部分类栏与专属分组上下刷队列、单卡悬停快捷归组及播放页右侧边看边归组；实测全部 218 条作品及分类持久化正常。
 - **2026-12-05 | Antigravity**：将上下刷彻底升级为**自研手机端风格原生播放器**（`feat/native-mobile-player`）并更新桌面正式版。Rust 端新增不可见静音后台解析器 `douyin-resolver`（基于 `cookies_for_url` 透传私密域名 `video-web-cn.douyin.com` 登录态 Cookie）+ 零落盘本地 HTTP Range 流式代理 `media_proxy.rs`（支持 `206 Partial Content` 秒拖进度条、25 分钟内存缓存与下一条预解析，关闭主窗口自动清理后台进程）；前端彻底重做 `FeedView.tsx` 为氛围光晕 + 居中 9:16 手机影院界面，支持单击暂停、双击红心爆发、长按 2x 倍速、拖拽/滚轮切视频、可拖拽进度条、清屏、铺满/适应、底部上滑分类/标签/备注抽屉与图文轮播 + BGM；真机实测连续多条私密视频 206 流式秒开。
 - **2026-12-05 | Antigravity**：优化上下刷窗口为**刚好贴合 9:16 视频的紧凑竖屏小窗**（`feat/compact-feed-window`）并更新桌面正式版。Rust 端新增 `set_window_mode` 命令与窗口状态管理：进入上下刷时自动解除最大化、降低最小尺寸限制并按当前屏幕 DPI 收紧为 `9:16` 紧凑竖屏尺寸居中显示（桌面端视频铺满窗口无左右多余留白，且支持记忆手动拖拽缩放后的紧凑尺寸），返回画廊或打开分类/导入弹窗时精确还原画廊原先的窗口尺寸、位置与最大化状态；顶部悬浮栏内嵌紧凑 `↑/↓` 切换按钮。真机在 `2560×1600 @ 1.5x` 屏实测：画廊 `1924×1277+161+152` → 上下刷 `646×1187+957+206`（逻辑内容区 `428×760`，精准 9:16 且视频正常流式播放）→ 返回画廊精确还原 `1924×1277+161+152`。
+- **2026-12-05 | Antigravity**：升级画廊分类栏为**无收藏、严格单选、最多两级的父/子分类体系**（`feat/two-level-categories`）并更新桌面正式版。移除分类栏「仅看收藏」按钮，采用 `radiogroup`/`radio` 单选交互确保每层每次严格仅选中一项；前后端 `CategoryItem` 新增向后兼容的 `parent_id` 字段并在 Rust `save_categories` 与前端 CRUD 双向强校验最多两级；画廊选中任意一级分类后展开二级分类单选条（支持 `全部`、二级子分类、`未细分` 与 `+ 新建二级分类`），`CategoryModal` 升级为两级树形管理器（二级下默认优先展示所属一级分类内视频，且不可继续下钻三级），卡片角标与播放页自动合并展示为 `一级 / 二级`。真机实测通过并完好保留用户已有分类数据。
