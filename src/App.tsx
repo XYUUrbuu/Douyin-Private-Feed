@@ -195,6 +195,23 @@ export default function App() {
     persistVideos(next, isDemoMode);
   };
 
+  const handleUpdateVideo = (
+    awemeId: string,
+    patch: Partial<Pick<VideoItem, "tags" | "note" | "badge">>
+  ) => {
+    const next = videosRef.current.map((v) =>
+      v.aweme_id === awemeId ? { ...v, ...patch } : v
+    );
+    persistVideos(next, isDemoMode);
+  };
+
+  const handleRecordView = (awemeId: string) => {
+    const next = videosRef.current.map((v) =>
+      v.aweme_id === awemeId ? { ...v, view_count: v.view_count + 1 } : v
+    );
+    persistVideos(next, isDemoMode);
+  };
+
   const handleImportVideos = (newItems: VideoItem[], autoCacheCovers = false) => {
     const base = isDemoMode ? [] : videos;
     const byId = new Map(base.map((v) => [v.aweme_id, v]));
@@ -296,14 +313,19 @@ export default function App() {
       ) : (
         <FeedView
           videos={filteredVideos}
+          allTags={allTags}
           currentIndex={Math.min(
             currentIndex,
             Math.max(0, filteredVideos.length - 1)
           )}
+          isObstructed={isImportOpen}
           onChangeIndex={setCurrentIndex}
           onBackToGallery={() => setViewMode("gallery")}
           onToggleFavorite={(id) => handleToggleFavorite(id)}
+          onUpdateVideo={handleUpdateVideo}
+          onRecordView={handleRecordView}
           onOpenPlayerWindow={handleOpenPlayerWindow}
+          onNotify={showToast}
         />
       )}
 

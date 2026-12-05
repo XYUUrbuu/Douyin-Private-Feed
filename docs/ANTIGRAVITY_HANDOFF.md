@@ -93,7 +93,15 @@ Douyin-Private-Feed/
 | `save_videos` | `videos: Vec<VideoItem>` | `()` | 保存完整视频列表到本地 JSON |
 | `get_data_paths` | 无 | `{ data_dir, videos_file, covers_dir, webview_profile_dir }` | 获取本地数据与持久化 Cookie 目录路径 |
 | `open_douyin_login_window` | 无 | `()` | 打开带持久化 `data_directory` 的抖音官网登录窗口 |
-| `open_video_window` | `aweme_id: String, title: String` | `()` | 使用同一持久化登录态打开单条私密视频播放窗口 |
+| `open_video_window` | `aweme_id: String, title: String` | `()` | 使用同一持久化登录态打开单条私密视频独立播放窗口（复用已打开窗口） |
+| `open_douyin_private_page` | 无 | `()` | 打开抖音个人主页并自动尝试切到「作品 → 私密作品 🔒」子标签（M2） |
+| `extract_videos_from_login_window` | 无 | `ExtractResult` | 通过 `eval_with_callback` 提取当前页已加载的私密作品（DOM + React Fiber + 被动滚动缓存）（M2） |
+| `download_cover` / `download_covers_batch` | `aweme_id, cover_url` / `items` | `String` / `CoverBatchResult` | 并发缓存封面到本地 `covers/{aweme_id}.jpg`，并推送 `cover-download-progress` 进度事件（M2） |
+| `delete_video_cover` | `aweme_id: String` | `()` | 删除单条作品的本地封面缓存（M2） |
+| `mount_feed_player` | `aweme_id, x, y, width, height, loop_single, muted` | `()` | 在主窗口 9:16 舞台挂载/切换原生子 WebView2（`douyin-embed`）并注入净化脚本（M3） |
+| `update_feed_player_bounds` | `x, y, width, height` | `()` | 窗口缩放时实时对齐子 WebView2 坐标与尺寸（M3） |
+| `hide_feed_player` | 无 | `()` | 返回画廊或打开弹窗时立即暂停并隐藏子 WebView2（M3） |
+| `set_feed_player_options` / `toggle_feed_player_play` / `reload_feed_player` | `loop_single, muted` / 无 | `()` | 实时同步循环/静音状态、切换播放暂停与刷新当前视频（M3） |
 
 ---
 
@@ -103,18 +111,18 @@ Douyin-Private-Feed/
 - 搭建 Tauri v2 + React + TS + Tailwind v3 工程。
 - 完成深色多列网格画廊 UI、上下刷视图框架、手动链接导入弹窗、本地 JSON 持久化命令、带持久化 `data_directory` 的抖音登录/播放窗口命令。
 
-### M1：Windows 本地跑通 + 私密作品实测（👉 推荐下一步由 **反重力** 完成）
+### M1：Windows 本地跑通 + 私密作品实测（✅ 已由 反重力 完成）
 - 在本地 Windows 运行 `npm install` 与 `npm run tauri dev`，修复任何环境或依赖细节（如补充默认图标或 Rust 编译警告）。
 - 点击「登录抖音」按钮扫码登录，验证关闭重开 App 后登录态是否持久化保留。
 - 输入 1 条用户真实的私密作品链接/ID，验证 `open_video_window` 能正常播放且无黑屏/无解码问题。
 
-### M2：200+ 私密作品半自动同步与本地封面缓存（Gemini / 反重力协作）
-- 在抖音登录窗口内（当用户打开“我的 -> 私密”页并滚到底部后），提供一键提取脚本：抓取当前页面 DOM 中的 `aweme_id`、标题和封面图 URL，通过 IPC 回传合并去重写入 `videos.json`。
-- 在 Rust 端新增 `download_cover(aweme_id, cover_url)` 命令（可用 `reqwest`），将封面图下载到 `covers/{aweme_id}.jpg`，前端用 Tauri `convertFileSrc` 直接加载本地封面，彻底杜绝封面失效变灰。
+### M2：200+ 私密作品半自动同步与本地封面缓存（✅ 已由 反重力 完成）
+- 在抖音登录窗口内（自动尝试切到「我的 → 作品 → 私密作品 🔒」页，用户手动滚动加载后），提供一键提取脚本：结合 DOM + React Fiber + 被动滚动缓存抓取 `aweme_id`、标题和封面图 URL，预览去重入库写入 `videos.json`（不发额外爬虫请求，严格排除喜欢/推荐列表）。
+- 在 Rust 端新增 `download_cover` / `download_covers_batch` 命令（`reqwest` + 并发限流 4 + 实时进度事件），将封面图下载到 `covers/{aweme_id}.jpg`，前端启用 `protocol-asset` + `convertFileSrc` 直接加载本地封面。
 
-### M3：沉浸式上下刷内嵌播放 + 页面净化（核心体验升级）
-- 将 `FeedView` 中央区域对接 Tauri v2 子 WebView（或精准跟随主窗口坐标的无边框子窗口），实现真正“在同一个界面里滚轮上下刷私密视频”。
-- 通过 `initialization_script` 向抖音播放页注入净化 CSS/JS：隐藏导航栏、侧边栏、登录弹窗和右侧推荐，自动静音/有声播放适配、监听播放结束实现“单条循环”或“自动连播下一条”。
+### M3：沉浸式上下刷内嵌播放 + 页面净化（✅ 已由 反重力 完成）
+- 将 `FeedView` 中央 9:16 区域对接 Tauri v2 原生子 WebView（`Window::add_child` 挂载 `douyin-embed`，共享持久化 `douyin_webview_profile`，`ResizeObserver` 实时对齐窗口尺寸），实现同一界面内零遮挡上下刷私密视频。
+- 通过 `initialization_script` 向抖音播放页注入净化 CSS/JS：隐藏顶部栏、左侧导航、右侧评论/推荐、切视频浮标和登录弹窗；通过 `on_document_title_changed` 零延迟回传滚轮、键盘（`↑/↓`、`W/S`、`Space`、`M`、`Esc`）与播完事件，支持单条循环 / 播完自动连播下一条，并在右侧面板内置快捷打标签与个人备注。
 
 ### M4：体验打磨与 Windows 打包
 - 记住上次浏览的视频位置、自定义标签管理、批量管理/删除失效条目。
@@ -131,3 +139,4 @@ Douyin-Private-Feed/
 ### 交接日志
 - **2026-12-04 | Gemini**：完成 M0 初始化，创建仓库并推送 Tauri v2 + React + Tailwind 双视图骨架、Rust 持久化数据与登录窗口命令、以及本文档。下一步请反重力在 Windows 本地拉取代码，执行 `npm install && npm run tauri dev` 验证 M1。
 - **2026-12-05 | Antigravity**：完成 M1 Windows 本地验证（`feat/m1-windows-verify`）。采用免 Visual Studio 的 Rust `stable-x86_64-pc-windows-gnu` + MinGW 工具链跑通全流程；补齐 `src-tauri/icons/` 默认应用图标、将 `Cargo.toml` 改为桌面 `rlib` 修复 GNU 链接溢出；修复 `open_douyin_login_window` / `open_video_window` 同步命令在 Windows WebView2 下的 COM/STA 白屏死锁问题（改为 `async fn` 并支持复用播放窗口）；修复 `extractAwemeId` 混合文本解析并增加 Toast 提示；实测内置抖音窗口正常渲染且持久化 `douyin_webview_profile`，用户已完成扫码登录验证。下一步推进 M2 与 M3。
+- **2026-12-05 | Antigravity**：完成 M2（`feat/m2-private-sync`）与 M3（`feat/m3-embedded-feed`）并均已合并至 `main`。M2 实现抖音私密页自动切「私密作品 🔒」子标签、DOM + React Fiber + 被动滚动缓存提取（严格排除喜欢/推荐流）、`reqwest` 并发本地封面缓存与 `assetProtocol` 本地加载，真机实测首屏 61/61 条私密作品 100% 精准入库且本地封面仅占 1.48 MB；M3 基于 Tauri v2 `Window::add_child` 实现主界面 9:16 原生子 WebView 内嵌纯净播放、页面净化、`on_document_title_changed` 零延迟回传滚轮/快捷键/播完事件、单条循环与自动连播、以及右侧快捷打标签与备注。下一步进入 M4（记住上次位置、标签/失效条目批量管理、Windows 安装包打包）。

@@ -285,11 +285,12 @@ export const ImportModal: React.FC<ImportModalProps> = ({
 
               <ol className="mt-3 space-y-1 text-[11px] leading-relaxed text-dy-muted">
                 <li>
-                  • 点「打开抖音私密页」后，确认已登录并位于
-                  <span className="text-dy-text">「我的 → 私密」</span>标签页。
+                  • 点「打开抖音私密页」后会自动尝试切到
+                  <span className="text-dy-text">「我的 → 作品 → 私密作品 🔒」</span>
+                  （如未自动切换，请手动点一下「私密作品」子标签）。
                 </li>
                 <li>
-                  • 手动向下滚动直到加载完你的 200+ 条作品（后台会自动被动记录滚过的列表，不会受虚拟滚动影响，也不发额外爬虫请求）。
+                  • 手动向下滚动直到加载完你的 200+ 条私密作品（后台会自动被动记录滚过的私密列表，不受虚拟滚动影响，也不发额外爬虫请求）。
                 </li>
                 <li>
                   • 滚完后回到这里点击「提取当前已加载作品」，确认无误后一键入库并自动缓存本地封面图。

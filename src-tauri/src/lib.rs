@@ -3,9 +3,13 @@ mod scripts;
 use serde::{Deserialize, Serialize};
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
-use tauri::{AppHandle, Emitter, Manager, Url, WebviewUrl, WebviewWindowBuilder};
+use tauri::{
+    webview::{Color, NewWindowResponse},
+    AppHandle, Emitter, LogicalPosition, LogicalSize, Manager, State, Url, WebviewBuilder,
+    WebviewUrl, WebviewWindowBuilder,
+};
 use tokio::sync::Semaphore;
 
 /// 所有共享持久化 `douyin_webview_profile` 的 WebView2 必须使用完全一致的启动参数，
@@ -82,6 +86,32 @@ struct CoverProgressEvent {
     total: usize,
     aweme_id: String,
     ok: bool,
+}
+
+#[derive(Debug, Clone, Serialize)]
+struct FeedPlayerEvent {
+    action: String,
+}
+
+#[derive(Debug, Default)]
+struct EmbedStateInner {
+    current_aweme_id: Option<String>,
+    loop_single: bool,
+    muted: bool,
+    visible: bool,
+}
+
+struct EmbedPlayerState(Arc<Mutex<EmbedStateInner>>);
+
+impl Default for EmbedPlayerState {
+    fn default() -> Self {
+        Self(Arc::new(Mutex::new(EmbedStateInner {
+            current_aweme_id: None,
+            loop_single: true,
+            muted: false,
+            visible: false,
+        })))
+    }
 }
 
 fn ensure_app_dirs(app: &AppHandle) -> Result<(PathBuf, PathBuf, PathBuf, PathBuf), String> {
@@ -258,10 +288,24 @@ async fn open_douyin_login_window(app: AppHandle) -> Result<(), String> {
     ensure_douyin_login_window(&app, "https://www.douyin.com/", false).await
 }
 
-/// 打开（或直接导航到）抖音「我的 -> 私密作品」页面，供 M2 半自动提取使用
+/// 打开（或直接导航到）抖音「我的 -> 作品 -> 私密作品」页面，并自动尝试切到「私密作品」子标签
 #[tauri::command]
 async fn open_douyin_private_page(app: AppHandle) -> Result<(), String> {
-    ensure_douyin_login_window(&app, "https://www.douyin.com/user/self?showTab=private", true).await
+    if let Some(existing) = app.get_webview_window("douyin-login") {
+        let _ = existing.unminimize();
+        let _ = existing.set_focus();
+        let current_url = existing.url().map(|u| u.to_string()).unwrap_or_default();
+        if current_url.contains("douyin.com/user/self") {
+            let _ = existing.eval("window.__DPF_CLICK_PRIVATE_PILL__ && window.__DPF_CLICK_PRIVATE_PILL__();");
+            return Ok(());
+        }
+    }
+    ensure_douyin_login_window(
+        &app,
+        "https://www.douyin.com/user/self?showTab=post&dpf_auto_private=1",
+        true,
+    )
+    .await
 }
 
 /// 从已打开的抖音内置窗口提取当前页面已加载的作品列表（DOM + React Fiber + 被动滚动缓存）
@@ -450,9 +494,200 @@ async fn open_video_window(
     Ok(())
 }
 
+/// M3：在主窗口中央舞台区域挂载/切换嵌入式子 WebView2，实现同一界面纯净上下刷
+#[tauri::command]
+async fn mount_feed_player(
+    app: AppHandle,
+    state: State<'_, EmbedPlayerState>,
+    aweme_id: String,
+    x: f64,
+    y: f64,
+    width: f64,
+    height: f64,
+    loop_single: bool,
+    muted: bool,
+) -> Result<(), String> {
+    let clean_id = sanitize_aweme_id(&aweme_id)?;
+    let (_, _, _, profile_dir) = ensure_app_dirs(&app)?;
+    let video_url_str = format!("https://www.douyin.com/video/{}", clean_id);
+    let url = Url::parse(&video_url_str).map_err(|e| e.to_string())?;
+
+    let safe_w = width.max(120.0);
+    let safe_h = height.max(180.0);
+    let pos = LogicalPosition::new(x.max(0.0), y.max(0.0));
+    let size = LogicalSize::new(safe_w, safe_h);
+
+    let prev_id = {
+        let mut guard = state.0.lock().map_err(|_| "播放器状态锁异常".to_string())?;
+        let old = guard.current_aweme_id.clone();
+        guard.current_aweme_id = Some(clean_id.clone());
+        guard.loop_single = loop_single;
+        guard.muted = muted;
+        guard.visible = true;
+        old
+    };
+
+    if let Some(existing) = app.get_webview("douyin-embed") {
+        let _ = existing.set_position(pos);
+        let _ = existing.set_size(size);
+        let _ = existing.show();
+
+        let apply_js = format!(
+            "window.__DPF_APPLY_OPTIONS__ && window.__DPF_APPLY_OPTIONS__({}, {});",
+            loop_single, muted
+        );
+        if prev_id.as_deref() != Some(clean_id.as_str()) {
+            existing
+                .navigate(url)
+                .map_err(|e| format!("内嵌播放器切换视频失败: {e}"))?;
+            let _ = existing.eval(&apply_js);
+        } else {
+            let _ = existing.eval(&format!(
+                "{} window.__DPF_RESUME__ && window.__DPF_RESUME__();",
+                apply_js
+            ));
+        }
+        return Ok(());
+    }
+
+    let main_window = app
+        .get_window("main")
+        .ok_or_else(|| "无法获取主窗口句柄".to_string())?;
+
+    let init_script = format!(
+        "window.__DPF_LOOP__ = {}; window.__DPF_MUTED__ = {};\n{}",
+        loop_single,
+        muted,
+        scripts::DOUYIN_EMBED_PURIFY_SCRIPT
+    );
+
+    let app_for_title = app.clone();
+    let state_for_load = Arc::clone(&state.0);
+
+    let builder = WebviewBuilder::new("douyin-embed", WebviewUrl::External(url))
+        .data_directory(profile_dir)
+        .additional_browser_args(DOUYIN_WEBVIEW_ARGS)
+        .background_color(Color(11, 12, 18, 255))
+        .initialization_script(&init_script)
+        .on_new_window(|_, _| NewWindowResponse::Deny)
+        .on_page_load(move |webview, payload| {
+            if matches!(payload.event(), tauri::webview::PageLoadEvent::Finished) {
+                if let Ok(guard) = state_for_load.lock() {
+                    let js = format!(
+                        "window.__DPF_APPLY_OPTIONS__ && window.__DPF_APPLY_OPTIONS__({}, {});",
+                        guard.loop_single, guard.muted
+                    );
+                    let _ = webview.eval(&js);
+                }
+            }
+        })
+        .on_document_title_changed(move |_webview, title| {
+            if let Some(rest) = title.strip_prefix("__DPF_EVT__:") {
+                if let Some(action) = rest.split(':').next() {
+                    let _ = app_for_title.emit(
+                        "feed-player-event",
+                        FeedPlayerEvent {
+                            action: action.to_string(),
+                        },
+                    );
+                }
+            }
+        });
+
+    main_window
+        .add_child(builder, pos, size)
+        .map_err(|e| format!("挂载内嵌子 WebView 失败: {e}"))?;
+
+    Ok(())
+}
+
+/// 窗口缩放时实时同步内嵌子 WebView 坐标与尺寸
+#[tauri::command]
+async fn update_feed_player_bounds(
+    app: AppHandle,
+    x: f64,
+    y: f64,
+    width: f64,
+    height: f64,
+) -> Result<(), String> {
+    if let Some(webview) = app.get_webview("douyin-embed") {
+        let _ = webview.set_position(LogicalPosition::new(x.max(0.0), y.max(0.0)));
+        let _ = webview.set_size(LogicalSize::new(width.max(120.0), height.max(180.0)));
+    }
+    Ok(())
+}
+
+/// 返回画廊或打开弹窗时隐藏内嵌子 WebView 并立即静音暂停视频
+#[tauri::command]
+async fn hide_feed_player(
+    app: AppHandle,
+    state: State<'_, EmbedPlayerState>,
+) -> Result<(), String> {
+    if let Ok(mut guard) = state.0.lock() {
+        guard.visible = false;
+    }
+    if let Some(webview) = app.get_webview("douyin-embed") {
+        let _ = webview.eval("window.__DPF_PAUSE__ && window.__DPF_PAUSE__();");
+        let _ = webview.hide();
+    }
+    Ok(())
+}
+
+/// 同步单条循环与静音开关到内嵌播放器
+#[tauri::command]
+async fn set_feed_player_options(
+    app: AppHandle,
+    state: State<'_, EmbedPlayerState>,
+    loop_single: bool,
+    muted: bool,
+) -> Result<(), String> {
+    if let Ok(mut guard) = state.0.lock() {
+        guard.loop_single = loop_single;
+        guard.muted = muted;
+    }
+    if let Some(webview) = app.get_webview("douyin-embed") {
+        let js = format!(
+            "window.__DPF_APPLY_OPTIONS__ && window.__DPF_APPLY_OPTIONS__({}, {});",
+            loop_single, muted
+        );
+        let _ = webview.eval(&js);
+    }
+    Ok(())
+}
+
+/// 切换内嵌播放器暂停 / 播放
+#[tauri::command]
+async fn toggle_feed_player_play(app: AppHandle) -> Result<(), String> {
+    if let Some(webview) = app.get_webview("douyin-embed") {
+        let _ = webview.eval("window.__DPF_TOGGLE_PLAY__ && window.__DPF_TOGGLE_PLAY__();");
+    }
+    Ok(())
+}
+
+/// 重新加载当前内嵌视频（遇到网络抖动或页面未加载出播放器时一键刷新）
+#[tauri::command]
+async fn reload_feed_player(
+    app: AppHandle,
+    state: State<'_, EmbedPlayerState>,
+) -> Result<(), String> {
+    let aweme_id = {
+        let guard = state.0.lock().map_err(|_| "播放器状态锁异常".to_string())?;
+        guard.current_aweme_id.clone()
+    };
+    if let (Some(webview), Some(id)) = (app.get_webview("douyin-embed"), aweme_id) {
+        let url = Url::parse(&format!("https://www.douyin.com/video/{}", id))
+            .map_err(|e| e.to_string())?;
+        webview
+            .navigate(url)
+            .map_err(|e| format!("刷新视频失败: {e}"))?;
+    }
+    Ok(())
+}
+
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     tauri::Builder::default()
+        .manage(EmbedPlayerState::default())
         .invoke_handler(tauri::generate_handler![
             get_data_paths,
             load_videos,
@@ -463,7 +698,13 @@ pub fn run() {
             download_cover,
             download_covers_batch,
             delete_video_cover,
-            open_video_window
+            open_video_window,
+            mount_feed_player,
+            update_feed_player_bounds,
+            hide_feed_player,
+            set_feed_player_options,
+            toggle_feed_player_play,
+            reload_feed_player
         ])
         .run(tauri::generate_context!())
         .expect("error while running tauri application");
