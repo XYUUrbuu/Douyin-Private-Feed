@@ -8,6 +8,12 @@
   #root {
     height: 100%;
     overflow: hidden;
+    color-scheme: dark;
+  }
+
+  :where(a, button, input, select, textarea, [tabindex]):focus-visible {
+    outline: 2px solid rgba(254, 44, 85, 0.9);
+    outline-offset: 2px;
   }
 }
 
@@ -28,4 +34,75 @@
 
 ::-webkit-scrollbar-thumb:hover {
   background: #474c66;
+}
+
+/* 手机端风格上下刷合成层动画 */
+@media (prefers-reduced-motion: no-preference) {
+  @keyframes dpf-slide-from-bottom {
+    from {
+      transform: translate3d(0, 14%, 0) scale(0.97);
+      opacity: 0.45;
+    }
+    to {
+      transform: translate3d(0, 0, 0) scale(1);
+      opacity: 1;
+    }
+  }
+
+  @keyframes dpf-slide-from-top {
+    from {
+      transform: translate3d(0, -14%, 0) scale(0.97);
+      opacity: 0.45;
+    }
+    to {
+      transform: translate3d(0, 0, 0) scale(1);
+      opacity: 1;
+    }
+  }
+
+  @keyframes dpf-heart-burst {
+    0% {
+      transform: translate(-50%, -50%) scale(0.35) rotate(-14deg);
+      opacity: 0;
+    }
+    24% {
+      transform: translate(-50%, -56%) scale(1.18) rotate(8deg);
+      opacity: 1;
+    }
+    50% {
+      transform: translate(-50%, -62%) scale(0.96) rotate(-4deg);
+      opacity: 0.98;
+    }
+    100% {
+      transform: translate(-50%, -125%) scale(1.38) rotate(10deg);
+      opacity: 0;
+    }
+  }
+
+  @keyframes dpf-sheet-up {
+    from {
+      transform: translate3d(0, 100%, 0);
+      opacity: 0.6;
+    }
+    to {
+      transform: translate3d(0, 0, 0);
+      opacity: 1;
+    }
+  }
+
+  .dpf-slide-from-bottom {
+    animation: dpf-slide-from-bottom 260ms cubic-bezier(0.22, 1, 0.36, 1) both;
+  }
+
+  .dpf-slide-from-top {
+    animation: dpf-slide-from-top 260ms cubic-bezier(0.22, 1, 0.36, 1) both;
+  }
+
+  .dpf-heart-burst {
+    animation: dpf-heart-burst 760ms cubic-bezier(0.18, 0.89, 0.32, 1.28) forwards;
+  }
+
+  .dpf-sheet-up {
+    animation: dpf-sheet-up 240ms cubic-bezier(0.22, 1, 0.36, 1) both;
+  }
 }
