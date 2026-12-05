@@ -256,3 +256,8 @@ export async function prefetchVideoMedia(awemeId: string): Promise<void> {
   if (!isTauriRuntime()) return;
   await invoke("prefetch_video_media", { awemeId });
 }
+
+export async function setWindowMode(mode: "gallery" | "feed"): Promise<void> {
+  if (!isTauriRuntime()) return;
+  await invoke("set_window_mode", { mode });
+}

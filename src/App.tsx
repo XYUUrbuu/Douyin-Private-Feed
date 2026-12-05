@@ -14,6 +14,7 @@ import {
   openVideoWindow,
   saveCategories,
   saveVideos,
+  setWindowMode,
 } from "./lib/tauriBridge";
 import {
   CategoryColorKey,
@@ -113,6 +114,13 @@ export default function App() {
       unlisten?.();
     };
   }, []);
+
+  // 自动在画廊宽屏模式与紧凑手机竖屏播放模式之间切换窗口尺寸（打开宽弹窗时临时恢复宽屏）
+  useEffect(() => {
+    const wantsCompactFeed =
+      viewMode === "feed" && !isCategoryModalOpen && !isImportOpen;
+    setWindowMode(wantsCompactFeed ? "feed" : "gallery").catch(() => {});
+  }, [viewMode, isCategoryModalOpen, isImportOpen]);
 
   const persistVideos = (next: VideoItem[], demo = false) => {
     setVideos(next);

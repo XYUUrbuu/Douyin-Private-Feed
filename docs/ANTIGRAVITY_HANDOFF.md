@@ -106,6 +106,7 @@ Douyin-Private-Feed/
 | `set_feed_player_options` / `toggle_feed_player_play` / `reload_feed_player` | `loop_single, muted` / 无 | `()` | 实时同步循环/静音状态、切换播放暂停与刷新当前视频（M3） |
 | `resolve_video_media` | `aweme_id: String, force_refresh?: bool` | `ResolvedMediaResponse` | 经不可见后台解析器获取私密视频流/图文地址，并经本地零落盘 Range 代理返回原生 `<video>` 可播地址 |
 | `prefetch_video_media` | `aweme_id: String` | `()` | 后台静默预解析下一条视频（25 分钟内存缓存），实现上下刷秒开 |
+| `set_window_mode` | `mode: "gallery" \| "feed"` | `()` | 进入上下刷自动收紧为 9:16 紧凑竖屏窗口并居中（记忆手动调整尺寸）；返回画廊或打开宽屏弹窗时自动还原画廊尺寸、位置与最大化状态 |
 
 ---
 
@@ -146,3 +147,4 @@ Douyin-Private-Feed/
 - **2026-12-05 | Antigravity**：完成 M2（`feat/m2-private-sync`）与 M3（`feat/m3-embedded-feed`）并均已合并至 `main`。M2 实现抖音私密页自动切「私密作品 🔒」子标签、DOM + React Fiber + 被动滚动缓存提取（严格排除喜欢/推荐流）、`reqwest` 并发本地封面缓存与 `assetProtocol` 本地加载，真机实测首屏 61/61 条私密作品 100% 精准入库且本地封面仅占 1.48 MB；M3 基于 Tauri v2 `Window::add_child` 实现主界面 9:16 原生子 WebView 内嵌纯净播放、页面净化、`on_document_title_changed` 零延迟回传滚轮/快捷键/播完事件、单条循环与自动连播、以及右侧快捷打标签与备注。下一步进入 M4（记住上次位置、标签/失效条目批量管理、Windows 安装包打包）。
 - **2026-12-05 | Antigravity**：新增自定义分类分组功能（`feat/categories-manager`）并更新独立 Release 正式版与桌面快捷方式。支持新建/重命名/换色/删除分组、`categories.json` 本地持久化、可视化封面网格批量编辑组内视频（含搜索与全部/组内/未归组筛选）、画廊顶部分类栏与专属分组上下刷队列、单卡悬停快捷归组及播放页右侧边看边归组；实测全部 218 条作品及分类持久化正常。
 - **2026-12-05 | Antigravity**：将上下刷彻底升级为**自研手机端风格原生播放器**（`feat/native-mobile-player`）并更新桌面正式版。Rust 端新增不可见静音后台解析器 `douyin-resolver`（基于 `cookies_for_url` 透传私密域名 `video-web-cn.douyin.com` 登录态 Cookie）+ 零落盘本地 HTTP Range 流式代理 `media_proxy.rs`（支持 `206 Partial Content` 秒拖进度条、25 分钟内存缓存与下一条预解析，关闭主窗口自动清理后台进程）；前端彻底重做 `FeedView.tsx` 为氛围光晕 + 居中 9:16 手机影院界面，支持单击暂停、双击红心爆发、长按 2x 倍速、拖拽/滚轮切视频、可拖拽进度条、清屏、铺满/适应、底部上滑分类/标签/备注抽屉与图文轮播 + BGM；真机实测连续多条私密视频 206 流式秒开。
+- **2026-12-05 | Antigravity**：优化上下刷窗口为**刚好贴合 9:16 视频的紧凑竖屏小窗**（`feat/compact-feed-window`）并更新桌面正式版。Rust 端新增 `set_window_mode` 命令与窗口状态管理：进入上下刷时自动解除最大化、降低最小尺寸限制并按当前屏幕 DPI 收紧为 `9:16` 紧凑竖屏尺寸居中显示（桌面端视频铺满窗口无左右多余留白，且支持记忆手动拖拽缩放后的紧凑尺寸），返回画廊或打开分类/导入弹窗时精确还原画廊原先的窗口尺寸、位置与最大化状态；顶部悬浮栏内嵌紧凑 `↑/↓` 切换按钮。真机在 `2560×1600 @ 1.5x` 屏实测：画廊 `1924×1277+161+152` → 上下刷 `646×1187+957+206`（逻辑内容区 `428×760`，精准 9:16 且视频正常流式播放）→ 返回画廊精确还原 `1924×1277+161+152`。

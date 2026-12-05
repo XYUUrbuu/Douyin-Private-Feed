@@ -10,8 +10,8 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use tauri::{
     webview::{Color, NewWindowResponse},
-    AppHandle, Emitter, LogicalPosition, LogicalSize, Manager, State, Url, WebviewBuilder,
-    WebviewUrl, WebviewWindowBuilder,
+    AppHandle, Emitter, LogicalPosition, LogicalSize, Manager, PhysicalPosition, PhysicalSize,
+    State, Url, WebviewBuilder, WebviewUrl, WebviewWindowBuilder,
 };
 use tokio::sync::Semaphore;
 
@@ -171,6 +171,34 @@ impl Default for ResolverState {
 }
 
 const RESOLVER_CACHE_TTL: Duration = Duration::from_secs(25 * 60);
+
+#[derive(Debug, Clone)]
+struct SavedGalleryBounds {
+    width: u32,
+    height: u32,
+    x: i32,
+    y: i32,
+    maximized: bool,
+}
+
+#[derive(Debug)]
+struct WindowLayoutInner {
+    mode: String,
+    gallery_bounds: Option<SavedGalleryBounds>,
+    feed_size: Option<(u32, u32)>,
+}
+
+struct WindowLayoutState(Mutex<WindowLayoutInner>);
+
+impl Default for WindowLayoutState {
+    fn default() -> Self {
+        Self(Mutex::new(WindowLayoutInner {
+            mode: "gallery".to_string(),
+            gallery_bounds: None,
+            feed_size: None,
+        }))
+    }
+}
 
 fn ensure_app_dirs(app: &AppHandle) -> Result<(PathBuf, PathBuf, PathBuf, PathBuf), String> {
     let data_dir = app
@@ -1049,12 +1077,98 @@ async fn prefetch_video_media(
     Ok(())
 }
 
+/// 在画廊宽屏模式（"gallery"）与紧凑手机竖屏播放模式（"feed"）之间自动切换窗口大小并记忆位置
+#[tauri::command]
+async fn set_window_mode(
+    app: AppHandle,
+    layout: State<'_, WindowLayoutState>,
+    mode: String,
+) -> Result<(), String> {
+    let target_mode = if mode == "feed" { "feed" } else { "gallery" };
+    let win = app
+        .get_webview_window("main")
+        .ok_or_else(|| "无法获取主窗口".to_string())?;
+
+    let mut guard = layout
+        .0
+        .lock()
+        .map_err(|_| "窗口布局状态锁异常".to_string())?;
+
+    if guard.mode == target_mode {
+        return Ok(());
+    }
+
+    if target_mode == "feed" {
+        let maximized = win.is_maximized().unwrap_or(false);
+        let size = win.inner_size().unwrap_or(PhysicalSize::new(1280, 820));
+        let pos = win.outer_position().unwrap_or(PhysicalPosition::new(120, 80));
+        guard.gallery_bounds = Some(SavedGalleryBounds {
+            width: size.width,
+            height: size.height,
+            x: pos.x,
+            y: pos.y,
+            maximized,
+        });
+
+        if maximized {
+            let _ = win.unmaximize();
+        }
+
+        let _ = win.set_min_size(Some(LogicalSize::new(320.0, 540.0)));
+
+        if let Some((fw, fh)) = guard.feed_size {
+            let _ = win.set_size(PhysicalSize::new(fw, fh));
+        } else {
+            let scale = win.scale_factor().unwrap_or(1.0);
+            let mon_logical_h = win
+                .current_monitor()
+                .ok()
+                .flatten()
+                .map(|m| m.size().height as f64 / scale)
+                .unwrap_or(900.0);
+            // 自适应当前显示器高度：紧凑贴合 9:16 手机比例，不顶到任务栏
+            let feed_h = (mon_logical_h - 110.0).clamp(580.0, 760.0).round();
+            let feed_w = (feed_h * 9.0 / 16.0).round().clamp(340.0, 440.0);
+            let _ = win.set_size(LogicalSize::new(feed_w, feed_h));
+        }
+        let _ = win.center();
+        guard.mode = "feed".to_string();
+    } else {
+        // 记忆用户手动微调过的手机窗口大小
+        if !win.is_maximized().unwrap_or(false) {
+            if let Ok(cur) = win.inner_size() {
+                if cur.width >= 300 && cur.height >= 500 && cur.width < 700 {
+                    guard.feed_size = Some((cur.width, cur.height));
+                }
+            }
+        }
+
+        let _ = win.set_min_size(Some(LogicalSize::new(900.0, 640.0)));
+
+        if let Some(saved) = guard.gallery_bounds.clone() {
+            if saved.maximized {
+                let _ = win.maximize();
+            } else {
+                let _ = win.set_size(PhysicalSize::new(saved.width, saved.height));
+                let _ = win.set_position(PhysicalPosition::new(saved.x, saved.y));
+            }
+        } else {
+            let _ = win.set_size(LogicalSize::new(1280.0, 820.0));
+            let _ = win.center();
+        }
+        guard.mode = "gallery".to_string();
+    }
+
+    Ok(())
+}
+
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     tauri::Builder::default()
         .manage(EmbedPlayerState::default())
         .manage(ResolverState::default())
         .manage(MediaProxyState::new())
+        .manage(WindowLayoutState::default())
         .on_window_event(|window, event| {
             // 关闭主窗口时确保连同隐藏的后台解析器一并退出，避免残留后台进程
             if window.label() == "main"
@@ -1086,7 +1200,8 @@ pub fn run() {
             toggle_feed_player_play,
             reload_feed_player,
             resolve_video_media,
-            prefetch_video_media
+            prefetch_video_media,
+            set_window_mode
         ])
         .run(tauri::generate_context!())
         .expect("error while running tauri application");
