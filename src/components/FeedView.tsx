@@ -620,22 +620,28 @@ export const FeedView: React.FC<FeedViewProps> = ({
       onClick={() => {
         if (showVolumeSlider) setShowVolumeSlider(false);
       }}
-      className="relative flex h-full w-full items-center justify-center overflow-hidden bg-[#06070B] select-none"
+      className="relative flex h-full w-full items-center justify-center overflow-hidden bg-black select-none"
     >
-      {/* 全屏氛围动态光晕背景（跟随当前作品封面色调平滑过渡） */}
-      {coverSrc && (
-        <img
-          src={coverSrc}
-          alt=""
-          aria-hidden="true"
-          referrerPolicy="no-referrer"
-          className="pointer-events-none absolute inset-0 h-full w-full scale-125 object-cover opacity-25 blur-[72px] saturate-150 transition-all duration-700"
-        />
+      {/* 浏览器宽屏预览模式下保留氛围光晕背景；桌面端紧凑手机窗口直接 100% 铺满画面 */}
+      {!inTauri && coverSrc && (
+        <>
+          <img
+            src={coverSrc}
+            alt=""
+            aria-hidden="true"
+            referrerPolicy="no-referrer"
+            className="pointer-events-none absolute inset-0 h-full w-full scale-125 object-cover opacity-25 blur-[72px] saturate-150 transition-all duration-700"
+          />
+          <div className="pointer-events-none absolute inset-0 bg-[radial-gradient(circle_at_center,rgba(10,12,20,0.35)_0%,rgba(6,7,11,0.92)_78%)]" />
+        </>
       )}
-      <div className="pointer-events-none absolute inset-0 bg-[radial-gradient(circle_at_center,rgba(10,12,20,0.35)_0%,rgba(6,7,11,0.92)_78%)]" />
 
-      {/* 居中手机端 9:16 沉浸播放画框 */}
-      <div className="relative z-10 flex h-full w-full items-center justify-center px-4 py-3.5">
+      {/* 手机端 9:16 沉浸播放画框（桌面端窗口本身即为紧凑手机尺寸，无多余外边距） */}
+      <div
+        className={`relative z-10 flex h-full w-full items-center justify-center ${
+          inTauri ? "p-0" : "px-4 py-3.5"
+        }`}
+      >
         <div
           ref={phoneRef}
           style={
@@ -643,7 +649,11 @@ export const FeedView: React.FC<FeedViewProps> = ({
               ? { transform: `translate3d(0, ${dragOffsetY}px, 0)` }
               : undefined
           }
-          className="relative flex h-full max-h-[920px] aspect-[9/16] max-w-full flex-col overflow-hidden rounded-[28px] bg-black shadow-[0_24px_80px_rgba(0,0,0,0.85)] ring-1 ring-white/15 transition-transform duration-150"
+          className={`relative flex flex-col overflow-hidden bg-black transition-transform duration-150 ${
+            inTauri
+              ? "h-full w-full"
+              : "h-full max-h-[920px] aspect-[9/16] max-w-full rounded-[28px] shadow-[0_24px_80px_rgba(0,0,0,0.85)] ring-1 ring-white/15"
+          }`}
         >
           {/* 视频 / 图文主画布（带上下切换动画与完整手机手势） */}
           <div
@@ -890,7 +900,7 @@ export const FeedView: React.FC<FeedViewProps> = ({
               cleanMode ? "opacity-0 hover:opacity-100" : "opacity-100"
             }`}
           >
-            <div className="pointer-events-auto flex items-center gap-2">
+            <div className="pointer-events-auto flex items-center gap-1.5">
               <button
                 type="button"
                 onClick={onBackToGallery}
@@ -901,10 +911,31 @@ export const FeedView: React.FC<FeedViewProps> = ({
                 <span>返回</span>
               </button>
 
-              <span className="rounded-full bg-black/35 px-2.5 py-1 font-mono text-[11px] text-white/90 backdrop-blur-md">
+              <span className="max-w-[120px] truncate rounded-full bg-black/35 px-2.5 py-1 font-mono text-[11px] text-white/90 backdrop-blur-md">
                 {activeCategoryName ? `${activeCategoryName} · ` : ""}
                 {currentIndex + 1}/{videos.length}
               </span>
+
+              {videos.length > 1 && (
+                <div className="flex items-center gap-0.5 rounded-full bg-black/35 p-0.5 backdrop-blur-md">
+                  <button
+                    type="button"
+                    onClick={goPrev}
+                    className="flex h-6 w-6 items-center justify-center rounded-full text-white/90 transition hover:bg-white/20 active:scale-90"
+                    title="上一条 (↑ / W / 滚轮上滑)"
+                  >
+                    <ChevronUp className="h-3.5 w-3.5" />
+                  </button>
+                  <button
+                    type="button"
+                    onClick={goNext}
+                    className="flex h-6 w-6 items-center justify-center rounded-full text-white/90 transition hover:bg-white/20 active:scale-90"
+                    title="下一条 (↓ / S / 滚轮下滑)"
+                  >
+                    <ChevronDown className="h-3.5 w-3.5" />
+                  </button>
+                </div>
+              )}
             </div>
 
             <div className="pointer-events-auto flex items-center gap-1.5">
@@ -990,7 +1021,7 @@ export const FeedView: React.FC<FeedViewProps> = ({
           {!cleanMode && (
             <div
               onPointerDown={(e) => e.stopPropagation()}
-              className="absolute bottom-20 right-2.5 z-20 flex flex-col items-center gap-3.5"
+              className="absolute bottom-16 right-2.5 z-20 flex flex-col items-center gap-2.5"
             >
               {/* 收藏 */}
               <button
@@ -1491,38 +1522,30 @@ export const FeedView: React.FC<FeedViewProps> = ({
           )}
         </div>
 
-        {/* 桌面宽屏外侧极简悬浮上下切按钮（不遮挡手机画框） */}
-        <div className="ml-5 hidden flex-col items-center gap-3 sm:flex">
-          <button
-            type="button"
-            onClick={goPrev}
-            disabled={videos.length <= 1}
-            className="flex h-12 w-12 items-center justify-center rounded-full border border-white/10 bg-white/5 text-white/90 backdrop-blur-md transition hover:scale-105 hover:bg-white/15 active:scale-95 disabled:opacity-30"
-            title="上一条 (↑ / W / 滚轮上滑)"
-          >
-            <ChevronUp className="h-6 w-6" />
-          </button>
+        {/* 浏览器宽屏预览模式保留外侧上下按钮；桌面端紧凑手机窗口直接在顶部与手势切视频 */}
+        {!inTauri && (
+          <div className="ml-5 hidden flex-col items-center gap-3 sm:flex">
+            <button
+              type="button"
+              onClick={goPrev}
+              disabled={videos.length <= 1}
+              className="flex h-12 w-12 items-center justify-center rounded-full border border-white/10 bg-white/5 text-white/90 backdrop-blur-md transition hover:scale-105 hover:bg-white/15 active:scale-95 disabled:opacity-30"
+              title="上一条 (↑ / W / 滚轮上滑)"
+            >
+              <ChevronUp className="h-6 w-6" />
+            </button>
 
-          <button
-            type="button"
-            onClick={goNext}
-            disabled={videos.length <= 1}
-            className="flex h-12 w-12 items-center justify-center rounded-full border border-white/10 bg-white/5 text-white/90 backdrop-blur-md transition hover:scale-105 hover:bg-white/15 active:scale-95 disabled:opacity-30"
-            title="下一条 (↓ / S / 滚轮下滑)"
-          >
-            <ChevronDown className="h-6 w-6" />
-          </button>
-
-          <div className="mt-2 max-w-[74px] text-center text-[10px] leading-relaxed text-white/35">
-            滚轮 / 拖拽
-            <br />
-            单击暂停
-            <br />
-            双击收藏
-            <br />
-            长按 2x
+            <button
+              type="button"
+              onClick={goNext}
+              disabled={videos.length <= 1}
+              className="flex h-12 w-12 items-center justify-center rounded-full border border-white/10 bg-white/5 text-white/90 backdrop-blur-md transition hover:scale-105 hover:bg-white/15 active:scale-95 disabled:opacity-30"
+              title="下一条 (↓ / S / 滚轮下滑)"
+            >
+              <ChevronDown className="h-6 w-6" />
+            </button>
           </div>
-        </div>
+        )}
       </div>
     </div>
   );
