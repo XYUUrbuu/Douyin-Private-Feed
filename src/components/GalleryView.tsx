@@ -1,12 +1,14 @@
 import React, { useEffect, useMemo, useState } from "react";
 import {
   Check,
+  ChevronRight,
   CornerDownRight,
   Download,
   Film,
   Folder,
   FolderPlus,
   Heart,
+  Layers,
   Loader2,
   LogIn,
   Pencil,
@@ -171,6 +173,17 @@ export const GalleryView: React.FC<GalleryViewProps> = ({
     [categories]
   );
 
+  // 预计算每个一级分类下的子分类数量
+  const childCountMap = useMemo(() => {
+    const map = new Map<string, number>();
+    for (const cat of categories) {
+      if (cat.parent_id) {
+        map.set(cat.parent_id, (map.get(cat.parent_id) ?? 0) + 1);
+      }
+    }
+    return map;
+  }, [categories]);
+
   // 预计算每个分类的有效视频集合（一级分类包含其所有二级子分类的视频并集）
   const effectiveVideoSetMap = useMemo(() => {
     const map = new Map<string, Set<string>>();
@@ -257,13 +270,17 @@ export const GalleryView: React.FC<GalleryViewProps> = ({
     return getCategoryDisplayName(categories, selectedCategoryId) || null;
   }, [categories, selectedCategoryId]);
 
+  const activeRootStyle = activeRootCategory
+    ? getCategoryColorStyle(activeRootCategory.color)
+    : null;
+
   return (
     <div className="flex h-full flex-col bg-dy-bg">
       {/* 顶部工具栏 */}
-      <header className="flex shrink-0 flex-wrap items-center justify-between gap-3 border-b border-dy-border/80 bg-dy-bg/95 px-5 py-3 backdrop-blur">
+      <header className="flex shrink-0 flex-wrap items-center justify-between gap-3 border-b border-white/[0.06] bg-dy-bg/95 px-5 py-3 backdrop-blur-md">
         <div className="flex items-center gap-3">
-          <div className="flex items-center gap-2">
-            <div className="flex h-8 w-8 items-center justify-center rounded-lg bg-dy-accent text-white shadow-sm">
+          <div className="flex items-center gap-2.5">
+            <div className="flex h-8 w-8 items-center justify-center rounded-xl bg-gradient-to-br from-dy-accent to-rose-600 text-white shadow-lg shadow-dy-accent/25">
               <Film className="h-4 w-4" />
             </div>
             <div>
@@ -280,7 +297,7 @@ export const GalleryView: React.FC<GalleryViewProps> = ({
           <button
             onClick={onStartFeed}
             disabled={videos.length === 0}
-            className="ml-2 inline-flex items-center gap-1.5 rounded-full bg-dy-accent px-3.5 py-1.5 text-xs font-medium text-white transition hover:bg-dy-accent/90 disabled:opacity-40"
+            className="ml-1 inline-flex items-center gap-1.5 rounded-full bg-gradient-to-r from-dy-accent to-rose-500 px-3.5 py-1.5 text-xs font-medium text-white shadow-md shadow-dy-accent/25 transition hover:brightness-110 active:scale-[0.98] disabled:opacity-40"
           >
             <Play className="h-3.5 w-3.5 fill-current" />
             {activeCategoryLabel ? `刷「${activeCategoryLabel}」` : "进入上下刷"}
@@ -295,7 +312,7 @@ export const GalleryView: React.FC<GalleryViewProps> = ({
             missingCoverCount > 0 && (
               <button
                 onClick={onCacheMissingCovers}
-                className="inline-flex items-center gap-1.5 rounded-full border border-dy-border bg-dy-surface px-3 py-1 text-[11px] text-dy-muted transition hover:border-dy-accent/50 hover:text-dy-text"
+                className="inline-flex items-center gap-1.5 rounded-full border border-white/[0.08] bg-white/[0.04] px-3 py-1 text-[11px] text-dy-muted transition hover:border-dy-accent/50 hover:text-dy-text"
                 title="将尚未缓存到本地的远程封面下载到 covers/ 目录，防止链接过期变灰"
               >
                 <Download className="h-3 w-3 text-dy-accent" />
@@ -308,13 +325,13 @@ export const GalleryView: React.FC<GalleryViewProps> = ({
         {/* 右侧搜索与操作按钮 */}
         <div className="flex flex-1 items-center justify-end gap-2">
           <div className="relative w-full max-w-xs">
-            <Search className="pointer-events-none absolute left-3 top-1/2 h-4 w-4 -translate-y-1/2 text-dy-muted" />
+            <Search className="pointer-events-none absolute left-3 top-1/2 h-3.5 w-3.5 -translate-y-1/2 text-dy-muted" />
             <input
               type="text"
               value={searchQuery}
               onChange={(e) => onSearchChange(e.target.value)}
               placeholder="搜索你的作品标题、标签或备注..."
-              className="w-full rounded-full border border-dy-border bg-dy-surface py-1.5 pl-9 pr-4 text-xs text-dy-text placeholder:text-dy-muted focus:border-dy-accent/70 focus:outline-none"
+              className="w-full rounded-full border border-white/[0.08] bg-white/[0.04] py-1.5 pl-9 pr-4 text-xs text-dy-text placeholder:text-dy-muted/70 transition focus:border-dy-accent/60 focus:bg-white/[0.06] focus:outline-none"
             />
           </div>
 
@@ -322,16 +339,16 @@ export const GalleryView: React.FC<GalleryViewProps> = ({
             onClick={() =>
               onOpenCategoryManager(activeEditTarget?.id || null, null)
             }
-            className="inline-flex shrink-0 items-center gap-1.5 rounded-lg border border-dy-border bg-dy-surface px-3 py-1.5 text-xs text-dy-text transition hover:border-dy-accent/60 hover:bg-dy-card"
+            className="inline-flex shrink-0 items-center gap-1.5 rounded-xl border border-white/[0.08] bg-white/[0.04] px-3 py-1.5 text-xs font-medium text-dy-text transition hover:border-dy-accent/50 hover:bg-white/[0.08]"
             title="新建一级/二级分类并可视化编辑每个分类包含哪些视频"
           >
-            <Folder className="h-3.5 w-3.5 text-dy-accent" />
+            <Layers className="h-3.5 w-3.5 text-dy-accent" />
             管理分类
           </button>
 
           <button
             onClick={onOpenLogin}
-            className="inline-flex shrink-0 items-center gap-1.5 rounded-lg border border-dy-border bg-dy-surface px-3 py-1.5 text-xs text-dy-text transition hover:border-dy-muted/60 hover:bg-dy-card"
+            className="inline-flex shrink-0 items-center gap-1.5 rounded-xl border border-white/[0.08] bg-white/[0.04] px-3 py-1.5 text-xs text-dy-text transition hover:border-white/20 hover:bg-white/[0.08]"
             title="在内置 WebView2 中登录抖音以获取私密作品播放权限"
           >
             <LogIn className="h-3.5 w-3.5 text-dy-accent" />
@@ -340,7 +357,7 @@ export const GalleryView: React.FC<GalleryViewProps> = ({
 
           <button
             onClick={onOpenImport}
-            className="inline-flex shrink-0 items-center gap-1.5 rounded-lg border border-dy-border bg-dy-surface px-3 py-1.5 text-xs text-dy-text transition hover:border-dy-accent/60 hover:bg-dy-card"
+            className="inline-flex shrink-0 items-center gap-1.5 rounded-xl border border-white/[0.08] bg-white/[0.04] px-3 py-1.5 text-xs text-dy-text transition hover:border-dy-accent/50 hover:bg-white/[0.08]"
           >
             <RefreshCw className="h-3.5 w-3.5 text-dy-accent" />
             同步 / 导入
@@ -348,246 +365,332 @@ export const GalleryView: React.FC<GalleryViewProps> = ({
         </div>
       </header>
 
-      {/* 一级分类单选导航条（已移除收藏筛选，严格单选） + 排序条 */}
-      <div className="flex shrink-0 flex-wrap items-center justify-between gap-2 border-b border-dy-border/50 px-5 py-2.5">
-        <div className="flex min-w-0 flex-1 items-center gap-1.5 overflow-x-auto pb-0.5">
-          <div
-            role="radiogroup"
-            aria-label="一级分类筛选"
-            className="flex items-center gap-1.5"
-          >
-            <button
-              type="button"
-              role="radio"
-              aria-checked={selectedCategoryId === null}
-              onClick={() => {
-                onSelectCategory(null);
-                onSelectTag(null);
-              }}
-              className={`shrink-0 rounded-full px-3 py-1 text-xs font-medium transition ${
-                selectedCategoryId === null
-                  ? "bg-dy-text text-dy-bg ring-1 ring-white/20"
-                  : "bg-dy-surface text-dy-muted hover:text-dy-text"
-              }`}
-            >
-              全部 ({totalVideoCount})
-            </button>
-
-            {/* 一级分类胶囊（单选） */}
-            {rootCategories.map((cat) => {
-              const isSelected = activeRootCategory?.id === cat.id;
-              const style = getCategoryColorStyle(cat.color);
-              const count = effectiveVideoSetMap.get(cat.id)?.size ?? 0;
-              return (
-                <button
-                  key={cat.id}
-                  type="button"
-                  role="radio"
-                  aria-checked={isSelected}
-                  onClick={() => onSelectCategory(cat.id)}
-                  className={`inline-flex shrink-0 items-center gap-1.5 rounded-full px-3 py-1 text-xs font-medium transition ${
-                    isSelected
-                      ? style.pillActive
-                      : "bg-dy-surface text-dy-muted hover:bg-dy-card hover:text-dy-text"
-                  }`}
-                >
-                  <span className={`h-2 w-2 rounded-full ${style.dot}`} />
-                  <span>{cat.name}</span>
-                  <span className="font-mono text-[10px] opacity-75">
-                    {count}
-                  </span>
-                </button>
-              );
-            })}
-
-            {rootCategories.length > 0 && (
-              <button
-                type="button"
-                role="radio"
-                aria-checked={selectedCategoryId === UNCATEGORIZED_ID}
-                onClick={() => onSelectCategory(UNCATEGORIZED_ID)}
-                className={`shrink-0 rounded-full px-3 py-1 text-xs font-medium transition ${
-                  selectedCategoryId === UNCATEGORIZED_ID
-                    ? "bg-white/20 text-white ring-1 ring-white/30"
-                    : "bg-dy-surface text-dy-muted hover:text-dy-text"
-                }`}
-              >
-                未分类 ({uncategorizedCount})
-              </button>
-            )}
-          </div>
-
-          <button
-            type="button"
-            onClick={() => onOpenCategoryManager(null, null)}
-            className="inline-flex shrink-0 items-center gap-1 rounded-full border border-dashed border-dy-border px-2.5 py-1 text-[11px] text-dy-muted transition hover:border-dy-accent/60 hover:text-dy-text"
-          >
-            <Plus className="h-3 w-3" />
-            新建分类
-          </button>
-        </div>
-
-        {/* 排序选项 */}
-        <div className="flex shrink-0 items-center gap-1 text-xs text-dy-muted">
-          {(
-            [
-              { id: "newest", label: "最新" },
-              { id: "oldest", label: "最早" },
-              { id: "views", label: "常看" },
-            ] as const
-          ).map((opt) => (
-            <button
-              key={opt.id}
-              type="button"
-              onClick={() => onSortChange(opt.id)}
-              className={`rounded-md px-2.5 py-1 transition ${
-                sortMode === opt.id
-                  ? "bg-dy-card font-medium text-dy-text"
-                  : "hover:text-dy-text"
-              }`}
-            >
-              {opt.label}
-            </button>
-          ))}
-          <button
-            type="button"
-            onClick={() => onSortChange("shuffle")}
-            className={`inline-flex items-center gap-1 rounded-md px-2.5 py-1 transition ${
-              sortMode === "shuffle"
-                ? "bg-dy-card font-medium text-dy-text"
-                : "hover:text-dy-text"
-            }`}
-            title="随机乱序"
-          >
-            <Shuffle className="h-3 w-3" />
-            随机
-          </button>
-        </div>
-      </div>
-
-      {/* 二级分类单选条（选中某个一级分类后出现，最多两级，不可再建三级） */}
-      {activeRootCategory && (
-        <div className="flex shrink-0 flex-wrap items-center justify-between gap-2 border-b border-dy-border/40 bg-dy-surface/35 px-5 py-2">
-          <div className="flex min-w-0 flex-1 items-center gap-1.5 overflow-x-auto pb-0.5">
-            <span className="inline-flex shrink-0 items-center gap-1 text-[11px] text-dy-muted">
-              <CornerDownRight className="h-3.5 w-3.5 text-dy-muted/70" />
-              <span>{activeRootCategory.name} · 二级分类</span>
-            </span>
-
+      {/* 一级分类导航坞 + 二级分类悬浮玻璃坞 */}
+      <div className="shrink-0 border-b border-white/[0.06] bg-gradient-to-b from-[#1A1C2B]/90 to-[#161823]/95 px-5 py-2.5">
+        <div className="flex flex-wrap items-center justify-between gap-3">
+          {/* 一级分类单选胶囊轨道 */}
+          <div className="dpf-no-scrollbar flex min-w-0 flex-1 items-center gap-2 overflow-x-auto py-0.5">
             <div
               role="radiogroup"
-              aria-label={`${activeRootCategory.name}二级分类筛选`}
+              aria-label="一级分类筛选"
               className="flex items-center gap-1.5"
             >
               <button
                 type="button"
                 role="radio"
-                aria-checked={selectedCategoryId === activeRootCategory.id}
-                onClick={() => onSelectCategory(activeRootCategory.id)}
-                className={`shrink-0 rounded-full px-2.5 py-0.5 text-[11px] font-medium transition ${
-                  selectedCategoryId === activeRootCategory.id
-                    ? "bg-dy-text text-dy-bg ring-1 ring-white/20"
-                    : "bg-dy-bg/80 text-dy-muted hover:text-dy-text"
+                aria-checked={selectedCategoryId === null}
+                onClick={() => {
+                  onSelectCategory(null);
+                  onSelectTag(null);
+                }}
+                className={`group inline-flex shrink-0 items-center gap-2 rounded-full px-3.5 py-1.5 text-xs font-medium transition-all duration-200 active:scale-[0.97] ${
+                  selectedCategoryId === null
+                    ? "bg-white text-[#12141E] shadow-[0_2px_14px_rgba(255,255,255,0.22)]"
+                    : "border border-white/[0.07] bg-white/[0.035] text-dy-muted hover:border-white/[0.14] hover:bg-white/[0.07] hover:text-dy-text"
                 }`}
               >
-                全部 ({effectiveVideoSetMap.get(activeRootCategory.id)?.size ?? 0})
+                <span>全部</span>
+                <span
+                  className={`rounded-full px-1.5 py-0.5 font-mono text-[10px] leading-none ${
+                    selectedCategoryId === null
+                      ? "bg-black/10 text-[#12141E]/80"
+                      : "bg-white/[0.06] text-dy-muted group-hover:text-dy-text"
+                  }`}
+                >
+                  {totalVideoCount}
+                </span>
               </button>
 
-              {activeSubCategories.map((sub) => {
-                const isSelected = selectedCategoryId === sub.id;
-                const style = getCategoryColorStyle(sub.color);
-                const count = effectiveVideoSetMap.get(sub.id)?.size ?? 0;
+              {rootCategories.length > 0 && (
+                <span className="mx-0.5 h-4 w-px shrink-0 bg-white/[0.08]" />
+              )}
+
+              {/* 一级分类胶囊（严格单选） */}
+              {rootCategories.map((cat) => {
+                const isSelected = activeRootCategory?.id === cat.id;
+                const style = getCategoryColorStyle(cat.color);
+                const count = effectiveVideoSetMap.get(cat.id)?.size ?? 0;
+                const subCount = childCountMap.get(cat.id) ?? 0;
                 return (
                   <button
-                    key={sub.id}
+                    key={cat.id}
                     type="button"
                     role="radio"
                     aria-checked={isSelected}
-                    onClick={() => onSelectCategory(sub.id)}
-                    className={`inline-flex shrink-0 items-center gap-1.5 rounded-full px-2.5 py-0.5 text-[11px] font-medium transition ${
+                    onClick={() => onSelectCategory(cat.id)}
+                    className={`group inline-flex shrink-0 items-center gap-2 rounded-full px-3.5 py-1.5 text-xs font-medium transition-all duration-200 active:scale-[0.97] ${
                       isSelected
                         ? style.pillActive
-                        : "bg-dy-bg/80 text-dy-muted hover:bg-dy-card hover:text-dy-text"
+                        : "border border-white/[0.07] bg-white/[0.035] text-dy-muted hover:border-white/[0.15] hover:bg-white/[0.07] hover:text-white"
                     }`}
                   >
-                    <span className={`h-1.5 w-1.5 rounded-full ${style.dot}`} />
-                    <span>{sub.name}</span>
-                    <span className="font-mono text-[10px] opacity-75">
+                    <span
+                      className={`h-2 w-2 rounded-full transition-transform duration-200 ${style.dot} ${
+                        isSelected
+                          ? `scale-110 ${style.dotGlow}`
+                          : "opacity-80 group-hover:opacity-100"
+                      }`}
+                    />
+                    <span className="tracking-wide">{cat.name}</span>
+                    {subCount > 0 && (
+                      <span
+                        className={`inline-flex items-center gap-0.5 rounded-full px-1.5 py-0.5 text-[9px] leading-none ${
+                          isSelected
+                            ? "bg-white/15 text-white/90"
+                            : "bg-white/[0.05] text-dy-muted/80"
+                        }`}
+                        title={`包含 ${subCount} 个二级分类`}
+                      >
+                        <Layers className="h-2.5 w-2.5" />
+                        {subCount}
+                      </span>
+                    )}
+                    <span
+                      className={`font-mono text-[10px] leading-none ${
+                        isSelected
+                          ? "text-white/90"
+                          : "text-dy-muted/75 group-hover:text-dy-text"
+                      }`}
+                    >
                       {count}
                     </span>
                   </button>
                 );
               })}
 
-              {activeSubCategories.length > 0 &&
-                (activeRootDirectOnlyCount > 0 ||
-                  selectedCategoryId ===
-                    makeSubUncategorizedId(activeRootCategory.id)) && (
-                <button
-                  type="button"
-                  role="radio"
-                  aria-checked={
-                    selectedCategoryId ===
-                    makeSubUncategorizedId(activeRootCategory.id)
-                  }
-                  onClick={() =>
-                    onSelectCategory(
-                      makeSubUncategorizedId(activeRootCategory.id)
-                    )
-                  }
-                  className={`shrink-0 rounded-full px-2.5 py-0.5 text-[11px] font-medium transition ${
-                    selectedCategoryId ===
-                    makeSubUncategorizedId(activeRootCategory.id)
-                      ? "bg-white/20 text-white ring-1 ring-white/30"
-                      : "bg-dy-bg/80 text-dy-muted hover:text-dy-text"
-                  }`}
-                >
-                  未细分 ({activeRootDirectOnlyCount})
-                </button>
+              {rootCategories.length > 0 && (
+                <>
+                  <span className="mx-0.5 h-4 w-px shrink-0 bg-white/[0.08]" />
+                  <button
+                    type="button"
+                    role="radio"
+                    aria-checked={selectedCategoryId === UNCATEGORIZED_ID}
+                    onClick={() => onSelectCategory(UNCATEGORIZED_ID)}
+                    className={`group inline-flex shrink-0 items-center gap-1.5 rounded-full px-3 py-1.5 text-xs font-medium transition-all duration-200 active:scale-[0.97] ${
+                      selectedCategoryId === UNCATEGORIZED_ID
+                        ? "bg-white/15 text-white ring-1 ring-white/35 shadow-[0_0_16px_-4px_rgba(255,255,255,0.28)]"
+                        : "border border-white/[0.06] bg-white/[0.025] text-dy-muted hover:border-white/[0.14] hover:bg-white/[0.06] hover:text-dy-text"
+                    }`}
+                  >
+                    <span>未分类</span>
+                    <span className="font-mono text-[10px] opacity-75">
+                      {uncategorizedCount}
+                    </span>
+                  </button>
+                </>
               )}
             </div>
 
             <button
               type="button"
-              onClick={() =>
-                onOpenCategoryManager(
-                  activeRootCategory.id,
-                  activeRootCategory.id
-                )
-              }
-              className="inline-flex shrink-0 items-center gap-1 rounded-full border border-dashed border-dy-border px-2.5 py-0.5 text-[11px] text-dy-muted transition hover:border-dy-accent/60 hover:text-dy-text"
-              title={`在「${activeRootCategory.name}」下新建二级分类（最多两级）`}
+              onClick={() => onOpenCategoryManager(null, null)}
+              className="inline-flex shrink-0 items-center gap-1 rounded-full border border-dashed border-white/15 bg-white/[0.02] px-3 py-1.5 text-[11px] font-medium text-dy-muted transition hover:border-dy-accent/60 hover:bg-dy-accent/10 hover:text-white active:scale-[0.97]"
             >
-              <Plus className="h-3 w-3" />
-              新建二级分类
+              <Plus className="h-3 w-3 text-dy-accent" />
+              新建分类
             </button>
           </div>
 
-          {activeEditTarget && (
+          {/* 排序分段控制器 */}
+          <div className="flex shrink-0 items-center gap-0.5 rounded-xl border border-white/[0.07] bg-white/[0.03] p-0.5 text-xs text-dy-muted">
+            {(
+              [
+                { id: "newest", label: "最新" },
+                { id: "oldest", label: "最早" },
+                { id: "views", label: "常看" },
+              ] as const
+            ).map((opt) => (
+              <button
+                key={opt.id}
+                type="button"
+                onClick={() => onSortChange(opt.id)}
+                className={`rounded-lg px-2.5 py-1 text-[11px] transition ${
+                  sortMode === opt.id
+                    ? "bg-white/[0.12] font-medium text-white shadow-sm"
+                    : "hover:text-dy-text"
+                }`}
+              >
+                {opt.label}
+              </button>
+            ))}
             <button
               type="button"
-              onClick={() => onOpenCategoryManager(activeEditTarget.id, null)}
-              className="inline-flex shrink-0 items-center gap-1 rounded-full border border-dy-accent/50 bg-dy-accent/10 px-2.5 py-0.5 text-[11px] font-medium text-dy-accent transition hover:bg-dy-accent hover:text-white"
+              onClick={() => onSortChange("shuffle")}
+              className={`inline-flex items-center gap-1 rounded-lg px-2.5 py-1 text-[11px] transition ${
+                sortMode === "shuffle"
+                  ? "bg-white/[0.12] font-medium text-white shadow-sm"
+                  : "hover:text-dy-text"
+              }`}
+              title="随机乱序"
             >
-              <Pencil className="h-3 w-3" />
-              编辑「{activeEditTarget.name}」内视频
+              <Shuffle className="h-3 w-3" />
+              随机
             </button>
-          )}
+          </div>
         </div>
-      )}
+
+        {/* 二级分类悬浮玻璃坞（选中任意一级分类后顺滑展开，最多两级） */}
+        {activeRootCategory && activeRootStyle && (
+          <div
+            key={activeRootCategory.id}
+            style={{
+              backgroundImage: `linear-gradient(105deg, ${activeRootStyle.hex}18 0%, rgba(25, 28, 43, 0.88) 38%, rgba(22, 24, 35, 0.92) 100%)`,
+              borderColor: `${activeRootStyle.hex}33`,
+            }}
+            className="dpf-subbar-in mt-2.5 flex flex-wrap items-center justify-between gap-2.5 rounded-2xl border px-3.5 py-2 shadow-[0_8px_28px_-12px_rgba(0,0,0,0.7)] backdrop-blur-md"
+          >
+            <div className="dpf-no-scrollbar flex min-w-0 flex-1 items-center gap-2 overflow-x-auto py-0.5">
+              {/* 左侧父级锚点面包屑 */}
+              <div className="inline-flex shrink-0 items-center gap-1.5 rounded-lg bg-black/25 px-2.5 py-1 ring-1 ring-white/[0.07]">
+                <span
+                  className={`h-2 w-2 rounded-full ${activeRootStyle.dot} ${activeRootStyle.dotGlow}`}
+                />
+                <span className="max-w-[110px] truncate text-[11px] font-semibold text-white/95">
+                  {activeRootCategory.name}
+                </span>
+                <ChevronRight className="h-3 w-3 text-white/35" />
+                <span className="text-[10px] font-medium tracking-wider text-dy-muted">
+                  二级
+                </span>
+              </div>
+
+              <div
+                role="radiogroup"
+                aria-label={`${activeRootCategory.name}二级分类筛选`}
+                className="flex items-center gap-1.5"
+              >
+                <button
+                  type="button"
+                  role="radio"
+                  aria-checked={selectedCategoryId === activeRootCategory.id}
+                  onClick={() => onSelectCategory(activeRootCategory.id)}
+                  className={`inline-flex shrink-0 items-center gap-1.5 rounded-full px-3 py-1 text-[11px] font-medium transition-all duration-150 active:scale-[0.97] ${
+                    selectedCategoryId === activeRootCategory.id
+                      ? "bg-white text-[#12141E] shadow-[0_2px_10px_rgba(255,255,255,0.2)]"
+                      : "border border-white/[0.07] bg-black/25 text-dy-muted hover:border-white/[0.15] hover:bg-white/[0.08] hover:text-white"
+                  }`}
+                >
+                  <span>全部</span>
+                  <span
+                    className={`font-mono text-[10px] ${
+                      selectedCategoryId === activeRootCategory.id
+                        ? "text-[#12141E]/75"
+                        : "opacity-70"
+                    }`}
+                  >
+                    {effectiveVideoSetMap.get(activeRootCategory.id)?.size ?? 0}
+                  </span>
+                </button>
+
+                {activeSubCategories.map((sub) => {
+                  const isSelected = selectedCategoryId === sub.id;
+                  const style = getCategoryColorStyle(sub.color);
+                  const count = effectiveVideoSetMap.get(sub.id)?.size ?? 0;
+                  return (
+                    <button
+                      key={sub.id}
+                      type="button"
+                      role="radio"
+                      aria-checked={isSelected}
+                      onClick={() => onSelectCategory(sub.id)}
+                      className={`group inline-flex shrink-0 items-center gap-1.5 rounded-full px-3 py-1 text-[11px] font-medium transition-all duration-150 active:scale-[0.97] ${
+                        isSelected
+                          ? style.subPillActive
+                          : "border border-white/[0.07] bg-black/25 text-dy-muted hover:border-white/[0.16] hover:bg-white/[0.08] hover:text-white"
+                      }`}
+                    >
+                      <span
+                        className={`h-1.5 w-1.5 rounded-full transition-transform ${style.dot} ${
+                          isSelected
+                            ? `scale-125 ${style.dotGlow}`
+                            : "opacity-80 group-hover:opacity-100"
+                        }`}
+                      />
+                      <span>{sub.name}</span>
+                      <span
+                        className={`font-mono text-[10px] ${
+                          isSelected ? "text-white/90" : "opacity-65"
+                        }`}
+                      >
+                        {count}
+                      </span>
+                    </button>
+                  );
+                })}
+
+                {activeSubCategories.length > 0 &&
+                  (activeRootDirectOnlyCount > 0 ||
+                    selectedCategoryId ===
+                      makeSubUncategorizedId(activeRootCategory.id)) && (
+                    <button
+                      type="button"
+                      role="radio"
+                      aria-checked={
+                        selectedCategoryId ===
+                        makeSubUncategorizedId(activeRootCategory.id)
+                      }
+                      onClick={() =>
+                        onSelectCategory(
+                          makeSubUncategorizedId(activeRootCategory.id)
+                        )
+                      }
+                      className={`inline-flex shrink-0 items-center gap-1.5 rounded-full px-3 py-1 text-[11px] font-medium transition-all duration-150 active:scale-[0.97] ${
+                        selectedCategoryId ===
+                        makeSubUncategorizedId(activeRootCategory.id)
+                          ? "bg-white/15 text-white ring-1 ring-white/35"
+                          : "border border-white/[0.06] bg-black/25 text-dy-muted hover:border-white/[0.15] hover:text-white"
+                      }`}
+                    >
+                      <span>未细分</span>
+                      <span className="font-mono text-[10px] opacity-75">
+                        {activeRootDirectOnlyCount}
+                      </span>
+                    </button>
+                  )}
+              </div>
+
+              <button
+                type="button"
+                onClick={() =>
+                  onOpenCategoryManager(
+                    activeRootCategory.id,
+                    activeRootCategory.id
+                  )
+                }
+                className="inline-flex shrink-0 items-center gap-1 rounded-full border border-dashed border-white/15 bg-black/20 px-2.5 py-1 text-[11px] font-medium text-dy-muted transition hover:border-dy-accent/60 hover:bg-dy-accent/15 hover:text-white active:scale-[0.97]"
+                title={`在「${activeRootCategory.name}」下新建二级分类（最多两级）`}
+              >
+                <Plus className="h-3 w-3 text-dy-accent" />
+                新建二级分类
+              </button>
+            </div>
+
+            {activeEditTarget && (
+              <button
+                type="button"
+                onClick={() => onOpenCategoryManager(activeEditTarget.id, null)}
+                className="inline-flex shrink-0 items-center gap-1.5 rounded-full border border-white/10 bg-white/[0.06] px-3 py-1 text-[11px] font-medium text-white/90 transition hover:border-dy-accent/70 hover:bg-dy-accent hover:text-white active:scale-[0.97]"
+              >
+                <Pencil className="h-3 w-3" />
+                <span>编辑「{activeEditTarget.name}」</span>
+              </button>
+            )}
+          </div>
+        )}
+      </div>
 
       {/* 已有标签次级筛选行（有标签时才展示，保持界面清爽） */}
       {allTags.length > 0 && (
-        <div className="flex shrink-0 flex-wrap items-center gap-1.5 border-b border-dy-border/30 bg-dy-bg/60 px-5 py-1.5">
-          <span className="text-[11px] text-dy-muted/80">标签：</span>
+        <div className="dpf-no-scrollbar flex shrink-0 items-center gap-1.5 overflow-x-auto border-b border-white/[0.04] bg-dy-bg/70 px-5 py-1.5">
+          <span className="shrink-0 text-[11px] text-dy-muted/75">标签</span>
           {allTags.map((tag) => (
             <button
               key={tag}
               onClick={() => onSelectTag(selectedTag === tag ? null : tag)}
-              className={`rounded-full px-2.5 py-0.5 text-[11px] transition ${
+              className={`shrink-0 rounded-full px-2.5 py-0.5 text-[11px] transition ${
                 selectedTag === tag
-                  ? "bg-dy-text font-medium text-dy-bg"
-                  : "bg-dy-surface/80 text-dy-muted hover:text-dy-text"
+                  ? "bg-white font-medium text-[#12141E]"
+                  : "bg-white/[0.04] text-dy-muted hover:bg-white/[0.08] hover:text-dy-text"
               }`}
             >
               #{tag}
@@ -600,8 +703,10 @@ export const GalleryView: React.FC<GalleryViewProps> = ({
       <main className="flex-1 overflow-y-auto px-5 py-4">
         {videos.length === 0 ? (
           <div className="flex h-full flex-col items-center justify-center gap-3 text-center text-dy-muted">
-            <Sparkles className="h-8 w-8 opacity-40" />
-            <p className="text-sm">
+            <div className="flex h-14 w-14 items-center justify-center rounded-2xl border border-white/[0.08] bg-white/[0.03]">
+              <Sparkles className="h-6 w-6 text-dy-accent/70" />
+            </div>
+            <p className="text-sm text-dy-text/90">
               {activeCategoryLabel
                 ? `分类「${activeCategoryLabel}」里还没有视频`
                 : "没有找到匹配的作品"}
@@ -613,7 +718,7 @@ export const GalleryView: React.FC<GalleryViewProps> = ({
                   onClick={() =>
                     onOpenCategoryManager(activeEditTarget.id, null)
                   }
-                  className="inline-flex items-center gap-1.5 rounded-lg bg-dy-accent px-3.5 py-1.5 text-xs font-medium text-white hover:bg-dy-accent/90"
+                  className="inline-flex items-center gap-1.5 rounded-xl bg-gradient-to-r from-dy-accent to-rose-500 px-4 py-2 text-xs font-medium text-white shadow-md shadow-dy-accent/25 transition hover:brightness-110"
                 >
                   <FolderPlus className="h-3.5 w-3.5" />
                   往「{activeEditTarget.name}」添加视频
@@ -625,7 +730,7 @@ export const GalleryView: React.FC<GalleryViewProps> = ({
                   onSelectCategory(null);
                   onSelectTag(null);
                 }}
-                className="rounded-lg bg-dy-surface px-3 py-1.5 text-xs text-dy-text hover:bg-dy-card"
+                className="rounded-xl border border-white/[0.08] bg-white/[0.05] px-4 py-2 text-xs text-dy-text transition hover:bg-white/[0.1]"
               >
                 查看全部作品
               </button>
@@ -638,6 +743,9 @@ export const GalleryView: React.FC<GalleryViewProps> = ({
                 PLACEHOLDER_GRADIENTS[index % PLACEHOLDER_GRADIENTS.length];
               const cardBadges = videoBadgesMap.get(video.aweme_id) || [];
               const firstBadge = cardBadges[0];
+              const firstBadgeStyle = firstBadge
+                ? getCategoryColorStyle(firstBadge.color)
+                : null;
               const isMenuOpen = quickAssignVideoId === video.aweme_id;
 
               return (
@@ -647,7 +755,7 @@ export const GalleryView: React.FC<GalleryViewProps> = ({
                   className="group relative cursor-pointer select-none"
                 >
                   {/* 3:4 竖版圆角封面卡片 */}
-                  <div className="relative aspect-[3/4] w-full overflow-hidden rounded-xl bg-dy-card ring-1 ring-white/5 transition duration-200 group-hover:scale-[1.02] group-hover:ring-dy-accent/60">
+                  <div className="relative aspect-[3/4] w-full overflow-hidden rounded-xl bg-dy-card ring-1 ring-white/[0.07] transition duration-200 group-hover:scale-[1.02] group-hover:ring-dy-accent/60">
                     <CoverImage
                       video={video}
                       dataDir={dataDir}
@@ -657,24 +765,22 @@ export const GalleryView: React.FC<GalleryViewProps> = ({
                     {/* 底部渐变遮罩，保证左下角文字清晰 */}
                     <div className="pointer-events-none absolute inset-x-0 bottom-0 h-20 bg-gradient-to-t from-black/80 via-black/30 to-transparent" />
 
-                    {/* 左上角分类角标（父/子自动合并为 `一级 / 二级`） */}
-                    {firstBadge ? (
-                      <span className="absolute left-2 top-2 inline-flex max-w-[74%] items-center gap-1 rounded bg-black/65 px-1.5 py-0.5 text-[10px] font-medium text-white/95 backdrop-blur-sm">
+                    {/* 左上角毛玻璃分类角标（父/子自动合并为 `一级 / 二级`） */}
+                    {firstBadge && firstBadgeStyle ? (
+                      <span className="absolute left-2 top-2 inline-flex max-w-[76%] items-center gap-1.5 rounded-full border border-white/15 bg-black/60 px-2 py-0.5 text-[10px] font-medium text-white/95 shadow-sm backdrop-blur-md">
                         <span
-                          className={`h-1.5 w-1.5 shrink-0 rounded-full ${
-                            getCategoryColorStyle(firstBadge.color).dot
-                          }`}
+                          className={`h-1.5 w-1.5 shrink-0 rounded-full ${firstBadgeStyle.dot} ${firstBadgeStyle.dotGlow}`}
                         />
                         <span className="truncate">{firstBadge.label}</span>
                         {cardBadges.length > 1 && (
-                          <span className="shrink-0 opacity-75">
+                          <span className="shrink-0 rounded-full bg-white/15 px-1 font-mono text-[9px] text-white/85">
                             +{cardBadges.length - 1}
                           </span>
                         )}
                       </span>
                     ) : (
                       video.badge && (
-                        <span className="absolute left-2 top-2 rounded bg-black/55 px-1.5 py-0.5 text-[11px] font-medium text-white/95 backdrop-blur-sm">
+                        <span className="absolute left-2 top-2 rounded-full border border-white/15 bg-black/55 px-2 py-0.5 text-[10px] font-medium text-white/95 backdrop-blur-md">
                           {video.badge}
                         </span>
                       )
@@ -689,9 +795,9 @@ export const GalleryView: React.FC<GalleryViewProps> = ({
                           isMenuOpen ? null : video.aweme_id
                         );
                       }}
-                      className={`absolute right-2 top-2 z-10 flex h-7 w-7 items-center justify-center rounded-full bg-black/60 text-white backdrop-blur-sm transition hover:bg-dy-accent ${
+                      className={`absolute right-2 top-2 z-10 flex h-7 w-7 items-center justify-center rounded-full border border-white/15 bg-black/60 text-white backdrop-blur-md transition hover:border-dy-accent hover:bg-dy-accent ${
                         isMenuOpen
-                          ? "opacity-100 ring-1 ring-white/40"
+                          ? "opacity-100 ring-2 ring-dy-accent/60"
                           : "opacity-0 group-hover:opacity-100"
                       }`}
                       title="快捷归入 / 移出分类"
@@ -717,20 +823,23 @@ export const GalleryView: React.FC<GalleryViewProps> = ({
 
                     {/* 悬停播放图标 */}
                     <div className="pointer-events-none absolute inset-0 flex items-center justify-center bg-black/15 opacity-0 transition group-hover:opacity-100">
-                      <div className="flex h-11 w-11 items-center justify-center rounded-full bg-black/55 text-white backdrop-blur-sm">
+                      <div className="flex h-11 w-11 items-center justify-center rounded-full border border-white/15 bg-black/55 text-white backdrop-blur-md">
                         <Play className="ml-0.5 h-5 w-5 fill-current" />
                       </div>
                     </div>
                   </div>
 
-                  {/* 快捷归组浮层菜单（支持一级 + 缩进二级分类） */}
+                  {/* 快捷归组毛玻璃浮层菜单（支持一级 + 缩进二级分类） */}
                   {isMenuOpen && (
                     <div
                       onClick={(e) => e.stopPropagation()}
-                      className="absolute right-1 top-10 z-30 w-48 rounded-xl border border-dy-border bg-dy-surface/95 p-1.5 shadow-2xl backdrop-blur-md"
+                      className="dpf-pop-in absolute right-0 top-10 z-30 w-56 rounded-2xl border border-white/[0.12] bg-[#161826]/95 p-2 shadow-[0_20px_50px_rgba(0,0,0,0.72)] backdrop-blur-xl"
                     >
-                      <div className="px-2 py-1 text-[10px] font-medium text-dy-muted">
-                        选择所属分类（最多两级）
+                      <div className="flex items-center justify-between px-2 py-1 text-[10px] font-medium tracking-wide text-dy-muted">
+                        <span>归入分类</span>
+                        <span className="rounded bg-white/[0.06] px-1.5 py-0.5 text-[9px] text-dy-muted/80">
+                          最多两级
+                        </span>
                       </div>
                       {rootCategories.length === 0 ? (
                         <button
@@ -739,13 +848,13 @@ export const GalleryView: React.FC<GalleryViewProps> = ({
                             setQuickAssignVideoId(null);
                             onOpenCategoryManager(null, null);
                           }}
-                          className="flex w-full items-center gap-1.5 rounded-lg px-2 py-1.5 text-xs text-dy-accent hover:bg-dy-card"
+                          className="mt-1 flex w-full items-center justify-center gap-1.5 rounded-xl border border-dashed border-dy-accent/50 bg-dy-accent/10 px-2.5 py-2 text-xs font-medium text-dy-accent transition hover:bg-dy-accent hover:text-white"
                         >
                           <Plus className="h-3.5 w-3.5" />
                           去新建第一个分类
                         </button>
                       ) : (
-                        <div className="max-h-52 space-y-0.5 overflow-y-auto">
+                        <div className="mt-1 max-h-60 space-y-1 overflow-y-auto pr-0.5">
                           {rootCategories.map((root) => {
                             const rootIncluded =
                               effectiveVideoSetMap
@@ -757,7 +866,10 @@ export const GalleryView: React.FC<GalleryViewProps> = ({
                               root.id
                             );
                             return (
-                              <div key={root.id} className="space-y-0.5">
+                              <div
+                                key={root.id}
+                                className="rounded-xl bg-white/[0.025] p-1"
+                              >
                                 <button
                                   type="button"
                                   onClick={() =>
@@ -768,76 +880,85 @@ export const GalleryView: React.FC<GalleryViewProps> = ({
                                   }
                                   className={`flex w-full items-center justify-between gap-2 rounded-lg px-2 py-1.5 text-left text-xs transition ${
                                     rootIncluded
-                                      ? "bg-dy-card text-white"
-                                      : "text-dy-muted hover:bg-dy-card/60 hover:text-dy-text"
+                                      ? rootStyle.treeActive
+                                      : "text-dy-muted hover:bg-white/[0.06] hover:text-white"
                                   }`}
                                 >
-                                  <span className="flex min-w-0 items-center gap-1.5">
+                                  <span className="flex min-w-0 items-center gap-2">
                                     <span
-                                      className={`h-2 w-2 shrink-0 rounded-full ${rootStyle.dot}`}
+                                      className={`h-2 w-2 shrink-0 rounded-full ${rootStyle.dot} ${
+                                        rootIncluded ? rootStyle.dotGlow : ""
+                                      }`}
                                     />
                                     <span className="truncate font-medium">
                                       {root.name}
                                     </span>
                                   </span>
                                   {rootIncluded && (
-                                    <Check className="h-3.5 w-3.5 shrink-0 text-dy-accent" />
+                                    <Check className="h-3.5 w-3.5 shrink-0 text-white" />
                                   )}
                                 </button>
 
-                                {children.map((sub) => {
-                                  const subIncluded = sub.video_ids.includes(
-                                    video.aweme_id
-                                  );
-                                  const subStyle = getCategoryColorStyle(
-                                    sub.color
-                                  );
-                                  return (
-                                    <button
-                                      key={sub.id}
-                                      type="button"
-                                      onClick={() =>
-                                        onToggleVideoInCategory(
-                                          video.aweme_id,
-                                          sub.id
-                                        )
-                                      }
-                                      className={`flex w-full items-center justify-between gap-2 rounded-lg py-1 pl-5 pr-2 text-left text-[11px] transition ${
-                                        subIncluded
-                                          ? "bg-dy-card/85 text-white"
-                                          : "text-dy-muted hover:bg-dy-card/50 hover:text-dy-text"
-                                      }`}
-                                    >
-                                      <span className="flex min-w-0 items-center gap-1.5">
-                                        <CornerDownRight className="h-3 w-3 shrink-0 opacity-50" />
-                                        <span
-                                          className={`h-1.5 w-1.5 shrink-0 rounded-full ${subStyle.dot}`}
-                                        />
-                                        <span className="truncate">
-                                          {sub.name}
-                                        </span>
-                                      </span>
-                                      {subIncluded && (
-                                        <Check className="h-3 w-3 shrink-0 text-dy-accent" />
-                                      )}
-                                    </button>
-                                  );
-                                })}
+                                {children.length > 0 && (
+                                  <div className="ml-3 mt-1 space-y-0.5 border-l border-white/[0.08] pl-2">
+                                    {children.map((sub) => {
+                                      const subIncluded =
+                                        sub.video_ids.includes(video.aweme_id);
+                                      const subStyle = getCategoryColorStyle(
+                                        sub.color
+                                      );
+                                      return (
+                                        <button
+                                          key={sub.id}
+                                          type="button"
+                                          onClick={() =>
+                                            onToggleVideoInCategory(
+                                              video.aweme_id,
+                                              sub.id
+                                            )
+                                          }
+                                          className={`flex w-full items-center justify-between gap-2 rounded-lg px-2 py-1 text-left text-[11px] transition ${
+                                            subIncluded
+                                              ? subStyle.treeActive
+                                              : "text-dy-muted hover:bg-white/[0.05] hover:text-white"
+                                          }`}
+                                        >
+                                          <span className="flex min-w-0 items-center gap-1.5">
+                                            <CornerDownRight className="h-3 w-3 shrink-0 opacity-40" />
+                                            <span
+                                              className={`h-1.5 w-1.5 shrink-0 rounded-full ${subStyle.dot} ${
+                                                subIncluded
+                                                  ? subStyle.dotGlow
+                                                  : ""
+                                              }`}
+                                            />
+                                            <span className="truncate">
+                                              {sub.name}
+                                            </span>
+                                          </span>
+                                          {subIncluded && (
+                                            <Check className="h-3 w-3 shrink-0 text-white" />
+                                          )}
+                                        </button>
+                                      );
+                                    })}
+                                  </div>
+                                )}
                               </div>
                             );
                           })}
                         </div>
                       )}
-                      <div className="mt-1 border-t border-dy-border/60 pt-1">
+                      <div className="mt-1.5 border-t border-white/[0.07] pt-1.5">
                         <button
                           type="button"
                           onClick={() => {
                             setQuickAssignVideoId(null);
                             onOpenCategoryManager(null, null);
                           }}
-                          className="flex w-full items-center gap-1.5 rounded-lg px-2 py-1 text-[11px] text-dy-muted hover:bg-dy-card hover:text-dy-text"
+                          className="flex w-full items-center gap-1.5 rounded-lg px-2 py-1.5 text-[11px] text-dy-muted transition hover:bg-white/[0.06] hover:text-white"
                         >
-                          <Folder className="h-3 w-3" />
+                          <Folder className="h-3 w-3 text-dy-accent" />
                           打开分类管理...
                         </button>
                       </div>
