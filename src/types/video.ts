@@ -32,6 +32,48 @@ export interface DataPaths {
   webview_profile_dir: string;
 }
 
+export interface ExtractedVideo {
+  aweme_id: string;
+  title: string;
+  cover_url?: string | null;
+  created_at?: string | null;
+  source?: string | null;
+}
+
+export interface ExtractResult {
+  ok: boolean;
+  error?: string | null;
+  url: string;
+  page_title: string;
+  is_private_page: boolean;
+  dom_count: number;
+  captured_count: number;
+  items: ExtractedVideo[];
+}
+
+export interface CoverTask {
+  aweme_id: string;
+  cover_url: string;
+}
+
+export interface CoverDownloaded {
+  aweme_id: string;
+  cover_local: string;
+}
+
+export interface CoverBatchResult {
+  downloaded: CoverDownloaded[];
+  failed: string[];
+  skipped: number;
+}
+
+export interface CoverProgressEvent {
+  completed: number;
+  total: number;
+  aweme_id: string;
+  ok: boolean;
+}
+
 /** 从抖音分享文案或链接中提取 15-22 位数字视频 ID */
 export function extractAwemeId(input: string): string | null {
   const trimmed = input.trim();

@@ -1,11 +1,33 @@
-import { invoke } from "@tauri-apps/api/core";
-import { DataPaths, VideoItem } from "../types/video";
+import { convertFileSrc, invoke } from "@tauri-apps/api/core";
+import { listen, UnlistenFn } from "@tauri-apps/api/event";
+import {
+  CoverBatchResult,
+  CoverProgressEvent,
+  CoverTask,
+  DataPaths,
+  ExtractResult,
+  VideoItem,
+} from "../types/video";
 
 const LOCAL_STORAGE_KEY = "douyin_private_feed_videos_v1";
 
 /** 检测当前是否运行在 Tauri 桌面环境中（而非普通浏览器 npm run dev） */
 export function isTauriRuntime(): boolean {
   return typeof window !== "undefined" && "__TAURI_INTERNALS__" in window;
+}
+
+/** 将作品的本地封面相对路径（covers/{id}.jpg）解析为 WebView 可直接加载的 asset URL */
+export function resolveCoverSrc(
+  video: VideoItem,
+  dataDir?: string | null
+): string | undefined {
+  if (video.cover_local && dataDir && isTauriRuntime()) {
+    const normalizedRoot = dataDir.replace(/[\\/]+$/, "");
+    const normalizedRel = video.cover_local.replace(/^[\\/]+/, "");
+    const fullPath = `${normalizedRoot}/${normalizedRel}`.replace(/\\/g, "/");
+    return convertFileSrc(fullPath);
+  }
+  return video.cover_url || undefined;
 }
 
 export async function loadVideos(): Promise<VideoItem[]> {
@@ -40,6 +62,55 @@ export async function openDouyinLoginWindow(): Promise<void> {
     return;
   }
   window.open("https://www.douyin.com/", "_blank", "noopener,noreferrer");
+}
+
+export async function openDouyinPrivatePage(): Promise<void> {
+  if (isTauriRuntime()) {
+    await invoke("open_douyin_private_page");
+    return;
+  }
+  window.open(
+    "https://www.douyin.com/user/self?showTab=private",
+    "_blank",
+    "noopener,noreferrer"
+  );
+}
+
+export async function extractVideosFromLoginWindow(): Promise<ExtractResult> {
+  if (!isTauriRuntime()) {
+    throw new Error("页面自动提取仅在 Tauri 桌面应用中可用");
+  }
+  return await invoke<ExtractResult>("extract_videos_from_login_window");
+}
+
+export async function downloadCover(
+  awemeId: string,
+  coverUrl: string
+): Promise<string> {
+  if (!isTauriRuntime()) {
+    throw new Error("本地封面缓存仅在 Tauri 桌面应用中可用");
+  }
+  return await invoke<string>("download_cover", { awemeId, coverUrl });
+}
+
+export async function downloadCoversBatch(
+  items: CoverTask[]
+): Promise<CoverBatchResult> {
+  if (!isTauriRuntime()) {
+    return { downloaded: [], failed: [], skipped: 0 };
+  }
+  return await invoke<CoverBatchResult>("download_covers_batch", { items });
+}
+
+export async function listenCoverProgress(
+  handler: (event: CoverProgressEvent) => void
+): Promise<UnlistenFn> {
+  if (!isTauriRuntime()) {
+    return () => {};
+  }
+  return await listen<CoverProgressEvent>("cover-download-progress", (e) => {
+    handler(e.payload);
+  });
 }
 
 export async function openVideoWindow(

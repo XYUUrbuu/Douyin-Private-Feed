@@ -1,24 +1,30 @@
-import React from "react";
+import React, { useEffect, useState } from "react";
 import {
+  Download,
+  Film,
   Heart,
+  Loader2,
+  LogIn,
   Play,
-  Plus,
+  RefreshCw,
   Search,
   Shuffle,
-  LogIn,
-  Film,
   Sparkles,
 } from "lucide-react";
+import { resolveCoverSrc } from "../lib/tauriBridge";
 import { SortMode, VideoItem } from "../types/video";
 
 interface GalleryViewProps {
   videos: VideoItem[];
   allTags: string[];
+  dataDir?: string | null;
   searchQuery: string;
   selectedTag: string | null;
   onlyFavorites: boolean;
   sortMode: SortMode;
   isDemoMode: boolean;
+  missingCoverCount: number;
+  coverSyncProgress: { completed: number; total: number } | null;
   onSearchChange: (q: string) => void;
   onSelectTag: (tag: string | null) => void;
   onToggleOnlyFavorites: () => void;
@@ -28,6 +34,7 @@ interface GalleryViewProps {
   onOpenImport: () => void;
   onOpenLogin: () => void;
   onStartFeed: () => void;
+  onCacheMissingCovers: () => void;
 }
 
 const PLACEHOLDER_GRADIENTS = [
@@ -39,14 +46,62 @@ const PLACEHOLDER_GRADIENTS = [
   "from-fuchsia-950/80 via-slate-900 to-slate-950/90",
 ];
 
+const CoverImage: React.FC<{
+  video: VideoItem;
+  dataDir?: string | null;
+  gradient: string;
+}> = ({ video, dataDir, gradient }) => {
+  const localOrRemoteSrc = resolveCoverSrc(video, dataDir);
+  const [src, setSrc] = useState<string | undefined>(localOrRemoteSrc);
+  const [failed, setFailed] = useState(false);
+
+  useEffect(() => {
+    setSrc(localOrRemoteSrc);
+    setFailed(false);
+  }, [localOrRemoteSrc]);
+
+  if (!src || failed) {
+    return (
+      <div
+        className={`flex h-full w-full flex-col items-center justify-center bg-gradient-to-br ${gradient} p-4 text-center`}
+      >
+        <Film className="mb-2 h-8 w-8 text-white/25 transition group-hover:scale-110 group-hover:text-white/50" />
+        <span className="font-mono text-[10px] text-white/35">
+          ID: {video.aweme_id.slice(-6)}
+        </span>
+      </div>
+    );
+  }
+
+  return (
+    <img
+      src={src}
+      alt={video.title}
+      loading="lazy"
+      referrerPolicy="no-referrer"
+      onError={() => {
+        if (video.cover_local && video.cover_url && src !== video.cover_url) {
+          setSrc(video.cover_url);
+        } else {
+          setFailed(true);
+        }
+      }}
+      className="h-full w-full object-cover"
+    />
+  );
+};
+
 export const GalleryView: React.FC<GalleryViewProps> = ({
   videos,
   allTags,
+  dataDir,
   searchQuery,
   selectedTag,
   onlyFavorites,
   sortMode,
   isDemoMode,
+  missingCoverCount,
+  coverSyncProgress,
   onSearchChange,
   onSelectTag,
   onToggleOnlyFavorites,
@@ -56,6 +111,7 @@ export const GalleryView: React.FC<GalleryViewProps> = ({
   onOpenImport,
   onOpenLogin,
   onStartFeed,
+  onCacheMissingCovers,
 }) => {
   return (
     <div className="flex h-full flex-col bg-dy-bg">
@@ -84,6 +140,24 @@ export const GalleryView: React.FC<GalleryViewProps> = ({
             <Play className="h-3.5 w-3.5 fill-current" />
             进入上下刷
           </button>
+
+          {coverSyncProgress ? (
+            <div className="inline-flex items-center gap-1.5 rounded-full border border-dy-accent/30 bg-dy-accent/10 px-3 py-1 text-[11px] text-dy-text">
+              <Loader2 className="h-3 w-3 animate-spin text-dy-accent" />
+              缓存封面 {coverSyncProgress.completed} / {coverSyncProgress.total}
+            </div>
+          ) : (
+            missingCoverCount > 0 && (
+              <button
+                onClick={onCacheMissingCovers}
+                className="inline-flex items-center gap-1.5 rounded-full border border-dy-border bg-dy-surface px-3 py-1 text-[11px] text-dy-muted transition hover:border-dy-accent/50 hover:text-dy-text"
+                title="将尚未缓存到本地的远程封面下载到 covers/ 目录，防止链接过期变灰"
+              >
+                <Download className="h-3 w-3 text-dy-accent" />
+                补全本地封面 ({missingCoverCount})
+              </button>
+            )
+          )}
         </div>
 
         {/* 右侧搜索与操作按钮 */}
@@ -110,10 +184,10 @@ export const GalleryView: React.FC<GalleryViewProps> = ({
 
           <button
             onClick={onOpenImport}
-            className="inline-flex shrink-0 items-center gap-1.5 rounded-lg border border-dy-border bg-dy-surface px-3 py-1.5 text-xs text-dy-text transition hover:border-dy-muted/60 hover:bg-dy-card"
+            className="inline-flex shrink-0 items-center gap-1.5 rounded-lg border border-dy-border bg-dy-surface px-3 py-1.5 text-xs text-dy-text transition hover:border-dy-accent/60 hover:bg-dy-card"
           >
-            <Plus className="h-3.5 w-3.5" />
-            导入作品
+            <RefreshCw className="h-3.5 w-3.5 text-dy-accent" />
+            同步 / 导入
           </button>
         </div>
       </header>
@@ -216,7 +290,6 @@ export const GalleryView: React.FC<GalleryViewProps> = ({
             {videos.map((video, index) => {
               const gradient =
                 PLACEHOLDER_GRADIENTS[index % PLACEHOLDER_GRADIENTS.length];
-              const coverSrc = video.cover_local || video.cover_url;
 
               return (
                 <div
@@ -226,28 +299,16 @@ export const GalleryView: React.FC<GalleryViewProps> = ({
                 >
                   {/* 3:4 竖版圆角封面卡片 */}
                   <div className="relative aspect-[3/4] w-full overflow-hidden rounded-xl bg-dy-card ring-1 ring-white/5 transition duration-200 group-hover:scale-[1.02] group-hover:ring-dy-accent/60">
-                    {coverSrc ? (
-                      <img
-                        src={coverSrc}
-                        alt={video.title}
-                        loading="lazy"
-                        className="h-full w-full object-cover"
-                      />
-                    ) : (
-                      <div
-                        className={`flex h-full w-full flex-col items-center justify-center bg-gradient-to-br ${gradient} p-4 text-center`}
-                      >
-                        <Film className="mb-2 h-8 w-8 text-white/25 transition group-hover:scale-110 group-hover:text-white/50" />
-                        <span className="font-mono text-[10px] text-white/35">
-                          ID: {video.aweme_id.slice(-6)}
-                        </span>
-                      </div>
-                    )}
+                    <CoverImage
+                      video={video}
+                      dataDir={dataDir}
+                      gradient={gradient}
+                    />
 
                     {/* 底部渐变遮罩，保证左下角文字清晰 */}
                     <div className="pointer-events-none absolute inset-x-0 bottom-0 h-20 bg-gradient-to-t from-black/80 via-black/30 to-transparent" />
 
-                    {/* 左上角自定义角标（对应截图中“共创”位置） */}
+                    {/* 左上角自定义角标 */}
                     {video.badge && (
                       <span className="absolute left-2 top-2 rounded bg-black/55 px-1.5 py-0.5 text-[11px] font-medium text-white/95 backdrop-blur-sm">
                         {video.badge}

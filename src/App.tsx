@@ -1,19 +1,23 @@
-import React, { useEffect, useMemo, useState } from "react";
+import React, { useEffect, useMemo, useRef, useState } from "react";
 import { GalleryView } from "./components/GalleryView";
 import { FeedView } from "./components/FeedView";
 import { ImportModal } from "./components/ImportModal";
 import { MOCK_VIDEOS } from "./data/mockVideos";
 import {
+  downloadCoversBatch,
+  getDataPaths,
+  listenCoverProgress,
   loadVideos,
   openDouyinLoginWindow,
   openVideoWindow,
   saveVideos,
 } from "./lib/tauriBridge";
-import { SortMode, VideoItem, ViewMode } from "./types/video";
+import { CoverTask, DataPaths, SortMode, VideoItem, ViewMode } from "./types/video";
 
 export default function App() {
   const [videos, setVideos] = useState<VideoItem[]>([]);
   const [isDemoMode, setIsDemoMode] = useState(true);
+  const [dataPaths, setDataPaths] = useState<DataPaths | null>(null);
   const [viewMode, setViewMode] = useState<ViewMode>("gallery");
   const [currentIndex, setCurrentIndex] = useState(0);
 
@@ -24,12 +28,19 @@ export default function App() {
   const [sortMode, setSortMode] = useState<SortMode>("newest");
   const [shuffleSeed, setShuffleSeed] = useState(0);
 
-  // 弹窗与提示状态
+  // 弹窗、封面缓存进度与提示状态
   const [isImportOpen, setIsImportOpen] = useState(false);
+  const [coverSyncProgress, setCoverSyncProgress] = useState<{
+    completed: number;
+    total: number;
+  } | null>(null);
   const [toast, setToast] = useState<{
     message: string;
     type: "info" | "error";
   } | null>(null);
+
+  const videosRef = useRef<VideoItem[]>(videos);
+  videosRef.current = videos;
 
   const showToast = (message: string, type: "info" | "error" = "info") => {
     setToast({ message, type });
@@ -37,12 +48,16 @@ export default function App() {
 
   useEffect(() => {
     if (!toast) return;
-    const timer = window.setTimeout(() => setToast(null), 4000);
+    const timer = window.setTimeout(() => setToast(null), 4500);
     return () => window.clearTimeout(timer);
   }, [toast]);
 
-  // 启动时从本地 JSON 加载作品库；为空时先展示示例数据方便预览
+  // 启动时读取数据路径与本地 JSON 作品库
   useEffect(() => {
+    getDataPaths()
+      .then((paths) => setDataPaths(paths))
+      .catch(() => {});
+
     loadVideos()
       .then((loaded) => {
         if (loaded.length > 0) {
@@ -59,21 +74,45 @@ export default function App() {
       });
   }, []);
 
+  // 监听封面批量缓存进度
+  useEffect(() => {
+    let unlisten: (() => void) | null = null;
+    listenCoverProgress((evt) => {
+      setCoverSyncProgress({ completed: evt.completed, total: evt.total });
+    }).then((fn) => {
+      unlisten = fn;
+    });
+    return () => {
+      unlisten?.();
+    };
+  }, []);
+
   const persistVideos = (next: VideoItem[], demo = false) => {
     setVideos(next);
     setIsDemoMode(demo);
     if (!demo) {
-      saveVideos(next).catch((err) =>
-        console.error("Failed to persist videos:", err)
-      );
+      saveVideos(next).catch((err) => {
+        console.error("Failed to persist videos:", err);
+        showToast(`保存作品库失败: ${String(err)}`, "error");
+      });
     }
   };
+
+  const existingIdSet = useMemo(
+    () => new Set(isDemoMode ? [] : videos.map((v) => v.aweme_id)),
+    [videos, isDemoMode]
+  );
 
   const allTags = useMemo(() => {
     const tagSet = new Set<string>();
     videos.forEach((v) => v.tags.forEach((t) => tagSet.add(t)));
     return Array.from(tagSet);
   }, [videos]);
+
+  const missingCoverCount = useMemo(() => {
+    if (isDemoMode) return 0;
+    return videos.filter((v) => v.cover_url && !v.cover_local).length;
+  }, [videos, isDemoMode]);
 
   const filteredVideos = useMemo(() => {
     const q = searchQuery.trim().toLowerCase();
@@ -98,7 +137,6 @@ export default function App() {
     } else if (sortMode === "views") {
       sorted.sort((a, b) => b.view_count - a.view_count);
     } else if (sortMode === "shuffle") {
-      // 确定性洗牌，点击「随机」时通过 shuffleSeed 刷新顺序
       for (let i = sorted.length - 1; i > 0; i--) {
         const j = Math.abs((i * 31 + shuffleSeed * 17) % (i + 1));
         [sorted[i], sorted[j]] = [sorted[j], sorted[i]];
@@ -106,6 +144,41 @@ export default function App() {
     }
     return sorted;
   }, [videos, searchQuery, selectedTag, onlyFavorites, sortMode, shuffleSeed]);
+
+  const runCoverCache = async (sourceVideos: VideoItem[]) => {
+    const tasks: CoverTask[] = sourceVideos
+      .filter((v) => v.cover_url && !v.cover_local)
+      .map((v) => ({ aweme_id: v.aweme_id, cover_url: v.cover_url! }));
+
+    if (tasks.length === 0) return;
+
+    setCoverSyncProgress({ completed: 0, total: tasks.length });
+    try {
+      const result = await downloadCoversBatch(tasks);
+      if (result.downloaded.length > 0) {
+        const map = new Map(
+          result.downloaded.map((d) => [d.aweme_id, d.cover_local])
+        );
+        const updated = videosRef.current.map((v) => {
+          const local = map.get(v.aweme_id);
+          return local ? { ...v, cover_local: local } : v;
+        });
+        persistVideos(updated, false);
+      }
+      const newlySaved = result.downloaded.length - result.skipped;
+      if (result.failed.length > 0) {
+        showToast(
+          `封面缓存完成：成功 ${result.downloaded.length} 条（新下载 ${newlySaved}），失败 ${result.failed.length} 条`
+        );
+      } else {
+        showToast(`本地封面缓存完成：共就绪 ${result.downloaded.length} 条`);
+      }
+    } catch (err) {
+      showToast(`批量缓存封面失败: ${String(err)}`, "error");
+    } finally {
+      setCoverSyncProgress(null);
+    }
+  };
 
   const handleSortChange = (mode: SortMode) => {
     setSortMode(mode);
@@ -122,17 +195,50 @@ export default function App() {
     persistVideos(next, isDemoMode);
   };
 
-  const handleImportVideos = (newItems: VideoItem[]) => {
+  const handleImportVideos = (newItems: VideoItem[], autoCacheCovers = false) => {
     const base = isDemoMode ? [] : videos;
-    const existingIds = new Set(base.map((v) => v.aweme_id));
-    const uniqueNew = newItems.filter((item) => !existingIds.has(item.aweme_id));
-    const merged = [...uniqueNew, ...base];
+    const byId = new Map(base.map((v) => [v.aweme_id, v]));
+    const added: VideoItem[] = [];
+    let updatedCount = 0;
+
+    for (const incoming of newItems) {
+      const existing = byId.get(incoming.aweme_id);
+      if (existing) {
+        // 已存在的作品保留用户的收藏/标签/观看次数/备注，但补全最新封面与更完整标题
+        const nextCoverUrl = incoming.cover_url || existing.cover_url;
+        const nextTitle =
+          existing.title.startsWith("私密作品 ") && incoming.title
+            ? incoming.title
+            : existing.title;
+        if (nextCoverUrl !== existing.cover_url || nextTitle !== existing.title) {
+          byId.set(incoming.aweme_id, {
+            ...existing,
+            title: nextTitle,
+            cover_url: nextCoverUrl,
+          });
+          updatedCount += 1;
+        }
+      } else {
+        added.push(incoming);
+      }
+    }
+
+    const merged = [...added, ...Array.from(byId.values())];
     persistVideos(merged, false);
-    showToast(
-      uniqueNew.length > 0
-        ? `已导入 ${uniqueNew.length} 条作品并保存到本地`
-        : "所选作品已存在于作品库中"
-    );
+
+    if (added.length > 0 || updatedCount > 0) {
+      showToast(
+        `同步完成：新增 ${added.length} 条${
+          updatedCount > 0 ? `，更新 ${updatedCount} 条元数据` : ""
+        }`
+      );
+    } else {
+      showToast("所选作品均已在作品库中");
+    }
+
+    if (autoCacheCovers) {
+      void runCoverCache(merged);
+    }
   };
 
   const handleSelectVideo = (index: number) => {
@@ -142,9 +248,7 @@ export default function App() {
 
   const handleOpenLoginWindow = () => {
     openDouyinLoginWindow()
-      .then(() =>
-        showToast("已打开内置抖音登录窗口，登录态将持久化保存")
-      )
+      .then(() => showToast("已打开内置抖音登录窗口，登录态将持久化保存"))
       .catch((err) => {
         console.error("Failed to open login window:", err);
         showToast(`打开登录窗口失败: ${String(err)}`, "error");
@@ -152,7 +256,6 @@ export default function App() {
   };
 
   const handleOpenPlayerWindow = (video: VideoItem) => {
-    // 累加本地观看次数
     const next = videos.map((v) =>
       v.aweme_id === video.aweme_id
         ? { ...v, view_count: v.view_count + 1 }
@@ -171,11 +274,14 @@ export default function App() {
         <GalleryView
           videos={filteredVideos}
           allTags={allTags}
+          dataDir={dataPaths?.data_dir}
           searchQuery={searchQuery}
           selectedTag={selectedTag}
           onlyFavorites={onlyFavorites}
           sortMode={sortMode}
           isDemoMode={isDemoMode}
+          missingCoverCount={missingCoverCount}
+          coverSyncProgress={coverSyncProgress}
           onSearchChange={setSearchQuery}
           onSelectTag={setSelectedTag}
           onToggleOnlyFavorites={() => setOnlyFavorites((v) => !v)}
@@ -185,11 +291,15 @@ export default function App() {
           onOpenImport={() => setIsImportOpen(true)}
           onOpenLogin={handleOpenLoginWindow}
           onStartFeed={() => handleSelectVideo(0)}
+          onCacheMissingCovers={() => void runCoverCache(videos)}
         />
       ) : (
         <FeedView
           videos={filteredVideos}
-          currentIndex={Math.min(currentIndex, Math.max(0, filteredVideos.length - 1))}
+          currentIndex={Math.min(
+            currentIndex,
+            Math.max(0, filteredVideos.length - 1)
+          )}
           onChangeIndex={setCurrentIndex}
           onBackToGallery={() => setViewMode("gallery")}
           onToggleFavorite={(id) => handleToggleFavorite(id)}
@@ -199,6 +309,7 @@ export default function App() {
 
       <ImportModal
         isOpen={isImportOpen}
+        existingIds={existingIdSet}
         onClose={() => setIsImportOpen(false)}
         onImport={handleImportVideos}
       />
