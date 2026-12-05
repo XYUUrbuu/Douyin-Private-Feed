@@ -127,3 +127,76 @@ export async function openVideoWindow(
     "noopener,noreferrer"
   );
 }
+
+export interface FeedBounds {
+  x: number;
+  y: number;
+  width: number;
+  height: number;
+}
+
+export interface FeedPlayerEvent {
+  action: "next" | "prev" | "escape" | "ended" | "playing" | "paused" | "muted" | "unmuted" | "ready" | string;
+}
+
+export async function mountFeedPlayer(
+  awemeId: string,
+  bounds: FeedBounds,
+  loopSingle: boolean,
+  muted: boolean
+): Promise<void> {
+  if (!isTauriRuntime()) return;
+  await invoke("mount_feed_player", {
+    awemeId,
+    x: bounds.x,
+    y: bounds.y,
+    width: bounds.width,
+    height: bounds.height,
+    loopSingle,
+    muted,
+  });
+}
+
+export async function updateFeedPlayerBounds(bounds: FeedBounds): Promise<void> {
+  if (!isTauriRuntime()) return;
+  await invoke("update_feed_player_bounds", {
+    x: bounds.x,
+    y: bounds.y,
+    width: bounds.width,
+    height: bounds.height,
+  });
+}
+
+export async function hideFeedPlayer(): Promise<void> {
+  if (!isTauriRuntime()) return;
+  await invoke("hide_feed_player");
+}
+
+export async function setFeedPlayerOptions(
+  loopSingle: boolean,
+  muted: boolean
+): Promise<void> {
+  if (!isTauriRuntime()) return;
+  await invoke("set_feed_player_options", { loopSingle, muted });
+}
+
+export async function toggleFeedPlayerPlay(): Promise<void> {
+  if (!isTauriRuntime()) return;
+  await invoke("toggle_feed_player_play");
+}
+
+export async function reloadFeedPlayer(): Promise<void> {
+  if (!isTauriRuntime()) return;
+  await invoke("reload_feed_player");
+}
+
+export async function listenFeedPlayerEvent(
+  handler: (event: FeedPlayerEvent) => void
+): Promise<UnlistenFn> {
+  if (!isTauriRuntime()) {
+    return () => {};
+  }
+  return await listen<FeedPlayerEvent>("feed-player-event", (e) => {
+    handler(e.payload);
+  });
+}
