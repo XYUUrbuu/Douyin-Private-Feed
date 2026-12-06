@@ -849,6 +849,8 @@ pub const DOUYIN_RESOLVER_INIT_SCRIPT: &str = r#"
 
   const cache = (window.__DPF_RESOLVED_MAP__ = window.__DPF_RESOLVED_MAP__ || {});
   let sigSeq = 0;
+  let trackedTargetId = null;
+  let trackedSince = 0;
 
   // 彻底静音并阻止后台解析窗口播放任何声音
   try {
@@ -871,11 +873,43 @@ pub const DOUYIN_RESOLVER_INIT_SCRIPT: &str = r#"
     } catch (_) {}
   }
 
+  function isJunkMediaUrl(u) {
+    if (typeof u !== "string") return true;
+    const low = u.toLowerCase();
+    if (!low.startsWith("http://") && !low.startsWith("https://")) return true;
+    return (
+      low.includes("bytednsdoc.com") ||
+      low.includes("bytegoofy.com") ||
+      low.includes("fe-static") ||
+      low.includes("douyin_pc_client") ||
+      low.includes("/obj/douyin-") ||
+      low.includes("login_guide") ||
+      low.includes("login-guide") ||
+      low.includes("empty_video") ||
+      low.includes("placeholder")
+    );
+  }
+
+  function isTrustedDouyinVideoUrl(u) {
+    if (isJunkMediaUrl(u)) return false;
+    const low = u.toLowerCase();
+    return (
+      low.includes("douyinvod.com") ||
+      low.includes("bytevcloudcdn.com") ||
+      low.includes("zjcdn.com") ||
+      low.includes("toutiaovod.com") ||
+      low.includes("snssdk.com") ||
+      low.includes("amemv.com") ||
+      low.includes("video-web-cn.douyin.com") ||
+      low.includes("/aweme/v1/play")
+    );
+  }
+
   function cleanUrls(list) {
     if (!Array.isArray(list)) return [];
     const out = [];
     for (const u of list) {
-      if (typeof u === "string" && (u.startsWith("http://") || u.startsWith("https://"))) {
+      if (typeof u === "string" && !isJunkMediaUrl(u)) {
         if (!out.includes(u)) out.push(u);
       }
     }
@@ -883,26 +917,47 @@ pub const DOUYIN_RESOLVER_INIT_SCRIPT: &str = r#"
   }
 
   function sortVideoUrls(urls) {
-    // 优先直连 douyinvod / bytevcloudcdn 节点，减少 302 跳转延迟
     const score = (u) => {
-      if (u.includes("douyinvod.com") || u.includes("bytevcloudcdn.com")) return 0;
-      if (u.includes("snssdk.com") || u.includes("amemv.com")) return 1;
-      return 2;
+      const low = u.toLowerCase();
+      if (
+        low.includes("douyinvod.com") ||
+        low.includes("bytevcloudcdn.com") ||
+        low.includes("zjcdn.com") ||
+        low.includes("toutiaovod.com")
+      ) {
+        return 0;
+      }
+      if (low.includes("snssdk.com") || low.includes("amemv.com")) return 1;
+      if (low.includes("video-web-cn.douyin.com")) return 2;
+      return 3;
     };
     return [...urls].sort((a, b) => score(a) - score(b));
   }
 
-  function extractFromAwemeDetail(item) {
+  function currentTargetId() {
+    const m =
+      location.href.match(/\/video\/(\d{15,22})/) ||
+      location.href.match(/\/note\/(\d{15,22})/) ||
+      location.href.match(/modal_id=(\d{15,22})/);
+    const id = m ? m[1] : null;
+    if (id && id !== trackedTargetId) {
+      trackedTargetId = id;
+      trackedSince = Date.now();
+    }
+    return id;
+  }
+
+  function extractFromAwemeDetail(item, expectedId) {
     if (!item || typeof item !== "object") return null;
     const rawId = item.aweme_id || item.awemeId;
     if (!rawId) return null;
     const awemeId = String(rawId).trim();
     if (!/^\d{15,22}$/.test(awemeId)) return null;
+    if (expectedId && awemeId !== expectedId) return null;
 
     const title = String(item.desc || item.title || "").trim();
     const durationMs = Number(item.duration || item.video?.duration || 0);
 
-    // 1. 图文作品（aweme_type === 68 或含多张 images 且无有效视频流）
     const rawImages = Array.isArray(item.images) ? item.images : [];
     const imageUrls = [];
     for (const img of rawImages) {
@@ -921,7 +976,6 @@ pub const DOUYIN_RESOLVER_INIT_SCRIPT: &str = r#"
         []
     );
 
-    // 2. 视频流提取：优先 H.264/AVC 高码率 MP4，再补充其它清晰度与 play_addr
     const video = item.video || {};
     const h264Urls = [];
     const otherUrls = [];
@@ -933,6 +987,8 @@ pub const DOUYIN_RESOLVER_INIT_SCRIPT: &str = r#"
 
     for (const br of bitRates) {
       const addr = br?.play_addr || br?.playAddr;
+      const dataSize = Number(addr?.data_size || addr?.dataSize || 0);
+      if (dataSize > 0 && dataSize < 8192) continue;
       const urls = cleanUrls(addr?.url_list || addr?.urlList || []);
       const isHevc =
         Number(br?.is_bytevc1 ?? br?.isBytevc1 ?? 0) === 1 ||
@@ -951,7 +1007,7 @@ pub const DOUYIN_RESOLVER_INIT_SCRIPT: &str = r#"
     const playAddr = cleanUrls(
       video?.play_addr?.url_list || video?.playAddr?.urlList || []
     );
-    const playApi = typeof video?.playApi === "string" && video.playApi.startsWith("http")
+    const playApi = typeof video?.playApi === "string" && !isJunkMediaUrl(video.playApi)
       ? [video.playApi]
       : [];
 
@@ -1000,13 +1056,14 @@ pub const DOUYIN_RESOLVER_INIT_SCRIPT: &str = r#"
   }
 
   function walkAndExtract(obj, targetId, depth) {
-    if (!obj || typeof obj !== "object" || depth > 7) return;
+    if (!obj || typeof obj !== "object" || depth > 7 || !targetId) return;
     if (Array.isArray(obj)) {
       for (const el of obj) {
         if (el && typeof el === "object") {
           const id = String(el.aweme_id || el.awemeId || "");
-          if (id && (!targetId || id === targetId) && (el.video || el.images)) {
-            extractFromAwemeDetail(el);
+          if (id === targetId && (el.video || el.images)) {
+            extractFromAwemeDetail(el, targetId);
+            return;
           } else {
             walkAndExtract(el, targetId, depth + 1);
           }
@@ -1016,17 +1073,17 @@ pub const DOUYIN_RESOLVER_INIT_SCRIPT: &str = r#"
     }
 
     const id = String(obj.aweme_id || obj.awemeId || "");
-    if (id && (!targetId || id === targetId) && (obj.video || obj.images)) {
-      extractFromAwemeDetail(obj);
+    if (id === targetId && (obj.video || obj.images)) {
+      extractFromAwemeDetail(obj, targetId);
       return;
     }
 
     if (obj.aweme_detail) {
-      extractFromAwemeDetail(obj.aweme_detail);
+      extractFromAwemeDetail(obj.aweme_detail, targetId);
       return;
     }
     if (obj.awemeDetail) {
-      extractFromAwemeDetail(obj.awemeDetail);
+      extractFromAwemeDetail(obj.awemeDetail, targetId);
       return;
     }
 
@@ -1037,25 +1094,41 @@ pub const DOUYIN_RESOLVER_INIT_SCRIPT: &str = r#"
     }
   }
 
-  function currentTargetId() {
-    const m =
-      location.href.match(/\/video\/(\d{15,22})/) ||
-      location.href.match(/\/note\/(\d{15,22})/) ||
-      location.href.match(/modal_id=(\d{15,22})/);
-    return m ? m[1] : null;
+  function isDetailApiUrl(reqUrl) {
+    if (!reqUrl) return false;
+    const s = String(reqUrl);
+    if (!s.includes("/aweme/v1/web/")) return false;
+    if (
+      s.includes("/aweme/related") ||
+      s.includes("/aweme/feed") ||
+      s.includes("/tab/feed") ||
+      s.includes("/module/feed") ||
+      s.includes("/channel/feed") ||
+      s.includes("/aweme/favorite") ||
+      s.includes("/general/search")
+    ) {
+      return false;
+    }
+    return (
+      s.includes("/aweme/detail") ||
+      s.includes("/aweme/post") ||
+      s.includes("/aweme/private")
+    );
   }
 
   function inspectNetworkJson(json, reqUrl) {
     try {
       const targetId = currentTargetId();
+      if (!targetId) return;
       if (json?.aweme_detail) {
-        extractFromAwemeDetail(json.aweme_detail);
+        extractFromAwemeDetail(json.aweme_detail, targetId);
         return;
       }
       if (Array.isArray(json?.aweme_list)) {
         for (const item of json.aweme_list) {
-          if (!targetId || String(item?.aweme_id || item?.awemeId) === targetId) {
-            extractFromAwemeDetail(item);
+          if (String(item?.aweme_id || item?.awemeId) === targetId) {
+            extractFromAwemeDetail(item, targetId);
+            return;
           }
         }
         return;
@@ -1073,7 +1146,7 @@ pub const DOUYIN_RESOLVER_INIT_SCRIPT: &str = r#"
       const resp = await origFetch.apply(this, args);
       try {
         const reqUrl = typeof args[0] === "string" ? args[0] : args[0]?.url || "";
-        if (reqUrl.includes("/aweme/v1/web/aweme/")) {
+        if (isDetailApiUrl(reqUrl)) {
           resp
             .clone()
             .json()
@@ -1094,7 +1167,7 @@ pub const DOUYIN_RESOLVER_INIT_SCRIPT: &str = r#"
   };
   XMLHttpRequest.prototype.send = function (...args) {
     try {
-      if (this.__dpf_r_url && this.__dpf_r_url.includes("/aweme/v1/web/aweme/")) {
+      if (this.__dpf_r_url && isDetailApiUrl(this.__dpf_r_url)) {
         this.addEventListener("load", function () {
           try {
             if (this.responseType === "" || this.responseType === "text") {
@@ -1109,11 +1182,56 @@ pub const DOUYIN_RESOLVER_INIT_SCRIPT: &str = r#"
     return origSend.apply(this, args);
   };
 
+  function inspectPlayerFiber(targetId) {
+    try {
+      const roots = document.querySelectorAll('[data-e2e="feed-active-video"], .xgplayer, video');
+      for (const el of roots) {
+        const key = Object.keys(el).find(
+          (k) => k.startsWith("__reactFiber$") || k.startsWith("__reactProps$")
+        );
+        if (!key) continue;
+        let node = el[key];
+        for (let depth = 0; depth < 12 && node; depth++) {
+          const props = node.memoizedProps || node.pendingProps || node;
+          const candidates = [
+            props?.awemeInfo,
+            props?.awemeDetail,
+            props?.aweme_detail,
+            props?.aweme,
+            props?.item,
+            props?.videoInfo,
+            props?.data,
+          ];
+          for (const c of candidates) {
+            if (!c || typeof c !== "object") continue;
+            const id = String(c.awemeId || c.aweme_id || "");
+            if (id === targetId && (c.video || c.images)) {
+              const res = extractFromAwemeDetail(c, targetId);
+              if (res) return true;
+            }
+          }
+          node = node.return;
+        }
+      }
+    } catch (_) {}
+    return false;
+  }
+
   function scanDomFallback() {
     const targetId = currentTargetId();
+
+    // 持续保持静音暂停
+    try {
+      document.querySelectorAll("video, audio").forEach((m) => {
+        m.muted = true;
+        m.volume = 0;
+        if (!m.paused) m.pause();
+      });
+    } catch (_) {}
+
     if (!targetId || cache[targetId]) return;
 
-    // 1. SSR _ROUTER_DATA / RENDER_DATA
+    // 1. SSR _ROUTER_DATA / RENDER_DATA（严格匹配 targetId）
     try {
       if (window._ROUTER_DATA) {
         walkAndExtract(window._ROUTER_DATA, targetId, 0);
@@ -1127,17 +1245,39 @@ pub const DOUYIN_RESOLVER_INIT_SCRIPT: &str = r#"
       }
     } catch (_) {}
 
-    // 2. 检查页面内 <video><source src="https://...">
+    // 2. 主播放器 React Fiber（严格匹配 targetId）
+    if (inspectPlayerFiber(targetId)) return;
+
+    // 3. 兜底 DOM <video>：等待 >= 5000ms 让官方 detail 接口优先返回，并严格过滤推荐/宣传 2 秒视频
+    if (Date.now() - trackedSince < 5000) return;
+
     try {
+      const stageRoot =
+        document.querySelector('[data-e2e="feed-active-video"]') ||
+        document.querySelector(".xgplayer");
+      if (!stageRoot) return;
+
       const urls = [];
-      document.querySelectorAll("video, video source").forEach((el) => {
+      stageRoot.querySelectorAll("video, video source").forEach((el) => {
+        if (
+          el.closest('[data-e2e="related-video-list"]') ||
+          el.closest("aside") ||
+          el.closest('[class*="login"]') ||
+          el.closest('[class*="guide"]') ||
+          el.closest('[class*="recommend"]')
+        ) {
+          return;
+        }
         const s = el.getAttribute("src") || el.currentSrc || "";
-        if (s && s.startsWith("http") && !s.startsWith("blob:")) {
+        if (s && !s.startsWith("blob:") && isTrustedDouyinVideoUrl(s)) {
           if (!urls.includes(s)) urls.push(s);
         }
       });
       if (urls.length > 0) {
-        const v = document.querySelector("video");
+        const v = stageRoot.querySelector("video");
+        if (!v || (v.videoWidth > 0 && (v.videoWidth < 180 || v.videoHeight < 180))) {
+          return;
+        }
         cache[targetId] = {
           aweme_id: targetId,
           media_type: "video",
@@ -1153,20 +1293,13 @@ pub const DOUYIN_RESOLVER_INIT_SCRIPT: &str = r#"
         notifyResolved(targetId);
       }
     } catch (_) {}
-
-    // 3. 持续保持静音暂停
-    try {
-      document.querySelectorAll("video, audio").forEach((m) => {
-        m.muted = true;
-        m.volume = 0;
-        if (!m.paused) m.pause();
-      });
-    } catch (_) {}
   }
 
   window.__DPF_GET_RESOLVED__ = function (id) {
     if (!cache[id]) scanDomFallback();
-    return cache[id] || null;
+    const hit = cache[id];
+    if (hit && String(hit.aweme_id) === String(id)) return hit;
+    return null;
   };
 
   if (document.readyState === "loading") {
@@ -1174,7 +1307,7 @@ pub const DOUYIN_RESOLVER_INIT_SCRIPT: &str = r#"
   } else {
     scanDomFallback();
   }
-  setInterval(scanDomFallback, 300);
+  setInterval(scanDomFallback, 350);
 })();
 "#;
 

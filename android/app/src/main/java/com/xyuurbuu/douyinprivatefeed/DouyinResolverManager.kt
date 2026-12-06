@@ -50,6 +50,8 @@ class DouyinResolverManager(
         fun onResolved(awemeId: String, payloadJson: String) {
             try {
                 val obj = JSONObject(payloadJson)
+                val payloadId = obj.optString("aweme_id", "").trim()
+                if (payloadId.isEmpty() || payloadId != awemeId) return
                 cache[awemeId] = CachedEntry(obj, System.currentTimeMillis())
                 waiters.remove(awemeId)?.complete(obj)
             } catch (_: Exception) {
@@ -128,6 +130,7 @@ class DouyinResolverManager(
         val js = "(function(){try{var d=window.__DPF_GET_RESOLVED__&&window.__DPF_GET_RESOLVED__('$awemeId');return d?JSON.stringify(d):'null';}catch(e){return 'null';}})()"
         wv.evaluateJavascript(js) { raw ->
             val obj = parseEvalJsonObject(raw) ?: return@evaluateJavascript
+            if (obj.optString("aweme_id", "").trim() != awemeId) return@evaluateJavascript
             cache[awemeId] = CachedEntry(obj, System.currentTimeMillis())
             waiters.remove(awemeId)?.complete(obj)
         }
@@ -170,7 +173,9 @@ class DouyinResolverManager(
 
             withContext(Dispatchers.Main) {
                 val wv = ensureWebViewOnMain()
+                wv.stopLoading()
                 if (forceRefresh) {
+                    cache.remove(cleanId)
                     wv.evaluateJavascript(
                         "try{if(window.__DPF_RESOLVED_MAP__)delete window.__DPF_RESOLVED_MAP__['$cleanId'];}catch(_){}",
                         null

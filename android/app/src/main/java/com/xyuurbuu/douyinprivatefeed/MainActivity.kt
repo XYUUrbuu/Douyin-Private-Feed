@@ -6,10 +6,13 @@ import android.content.ClipData
 import android.content.ClipboardManager
 import android.content.Context
 import android.content.Intent
+import android.content.pm.ActivityInfo
+import android.content.res.Configuration
 import android.graphics.Color
 import android.net.Uri
 import android.os.Bundle
 import android.util.Log
+import android.view.HapticFeedbackConstants
 import android.view.ViewGroup
 import android.view.WindowManager
 import android.webkit.ConsoleMessage
@@ -31,6 +34,7 @@ import androidx.activity.result.contract.ActivityResultContracts
 import androidx.appcompat.app.AppCompatActivity
 import androidx.core.view.ViewCompat
 import androidx.core.view.WindowInsetsCompat
+import androidx.core.view.WindowInsetsControllerCompat
 import androidx.webkit.WebViewAssetLoader
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -84,6 +88,9 @@ class MainActivity : AppCompatActivity() {
     @SuppressLint("SetJavaScriptEnabled")
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+
+        // 默认竖屏浏览画廊，进入横屏播放时按需切至传感器横屏
+        requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_PORTRAIT
 
         // 全面屏沉浸式暗色系统栏（兼容 Android 8 ~ Android 16 Edge-to-Edge）
         enableEdgeToEdge(
@@ -261,6 +268,41 @@ class MainActivity : AppCompatActivity() {
         })
 
         mainWebView.loadUrl("https://$APP_HOST/index.html")
+    }
+
+    override fun onConfigurationChanged(newConfig: Configuration) {
+        super.onConfigurationChanged(newConfig)
+        val isLandscape = newConfig.orientation == Configuration.ORIENTATION_LANDSCAPE
+        if (::rootContainer.isInitialized) {
+            ViewCompat.requestApplyInsets(rootContainer)
+        }
+        emitToJs(
+            "android-orientation-change",
+            JSONObject().put("landscape", isLandscape).toString()
+        )
+    }
+
+    private fun applyOrientationAndSystemBars(mode: String) {
+        val controller = WindowInsetsControllerCompat(window, window.decorView)
+        when (mode) {
+            "landscape" -> {
+                requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE
+                controller.systemBarsBehavior =
+                    WindowInsetsControllerCompat.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE
+                controller.hide(WindowInsetsCompat.Type.systemBars())
+            }
+            "sensor" -> {
+                requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED
+                controller.show(WindowInsetsCompat.Type.systemBars())
+            }
+            else -> {
+                requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_PORTRAIT
+                controller.show(WindowInsetsCompat.Type.systemBars())
+            }
+        }
+        if (::rootContainer.isInitialized) {
+            ViewCompat.requestApplyInsets(rootContainer)
+        }
     }
 
     override fun onPause() {
@@ -442,6 +484,21 @@ class MainActivity : AppCompatActivity() {
                     } else {
                         window.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
                     }
+                }
+                "null"
+            }
+
+            "set_screen_orientation" -> {
+                val mode = args.optString("orientation", "portrait")
+                runOnUiThread {
+                    applyOrientationAndSystemBars(mode)
+                }
+                "null"
+            }
+
+            "haptic_tick" -> {
+                runOnUiThread {
+                    window.decorView.performHapticFeedback(HapticFeedbackConstants.CLOCK_TICK)
                 }
                 "null"
             }

@@ -48,7 +48,15 @@ class LocalMediaProxyTest {
                             }
                         }
                         val out = s.getOutputStream()
-                        if (range != null && range.startsWith("bytes=")) {
+                        if (reqLine.contains("/bad-html")) {
+                            val html = "<html>blocked</html>".toByteArray()
+                            val hdr = "HTTP/1.1 200 OK\r\n" +
+                                "Content-Type: text/html; charset=utf-8\r\n" +
+                                "Content-Length: ${html.size}\r\n" +
+                                "Connection: close\r\n\r\n"
+                            out.write(hdr.toByteArray())
+                            out.write(html)
+                        } else if (range != null && range.startsWith("bytes=")) {
                             val nums = range.removePrefix("bytes=").split("-")
                             val start = nums[0].toInt()
                             val end = nums.getOrNull(1)?.takeIf { it.isNotEmpty() }?.toInt()
@@ -135,6 +143,19 @@ class LocalMediaProxyTest {
             .build()
         client.newCall(badReq).execute().use { resp ->
             assertTrue(resp.code == 400 || resp.code == 404)
+        }
+    }
+
+    @Test
+    fun skipsHtmlStubUrlAndFallsBackToValidVideoStream() {
+        val badUrl = "http://127.0.0.1:${upstreamServer.localPort}/bad-html"
+        val goodUrl = "http://127.0.0.1:${upstreamServer.localPort}/video.mp4"
+        val proxyUrl = proxy.register(listOf(badUrl, goodUrl), "video/mp4", cookieHeader = null)
+
+        client.newCall(Request.Builder().url(proxyUrl).build()).execute().use { resp ->
+            assertEquals(200, resp.code)
+            assertEquals("video/mp4", resp.header("Content-Type"))
+            assertArrayEquals(upstreamPayload, resp.body!!.bytes())
         }
     }
 }

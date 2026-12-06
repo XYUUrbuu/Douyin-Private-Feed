@@ -516,6 +516,51 @@ export async function setKeepScreenOn(keepOn: boolean): Promise<void> {
   }
 }
 
+export type ScreenOrientationMode = "portrait" | "landscape" | "sensor";
+
+/** 切换 Android 原生横屏/竖屏及沉浸式隐藏系统栏（桌面端静默忽略） */
+export async function setScreenOrientation(
+  orientation: ScreenOrientationMode
+): Promise<void> {
+  if (!isAndroidApp()) return;
+  try {
+    await invokeAndroid<void>(
+      "set_screen_orientation",
+      { orientation },
+      5000
+    );
+  } catch {
+    // 忽略非关键错误
+  }
+}
+
+/** 触发 Android 轻触震动反馈（如长按进入倍速 / 切换 1.5x·2.0x·3.0x 档位） */
+export function triggerHapticTick(): void {
+  if (isAndroidApp()) {
+    invokeAndroid<void>("haptic_tick", {}, 2000).catch(() => {});
+    return;
+  }
+  try {
+    navigator.vibrate?.(12);
+  } catch {
+    // 忽略不支持震动的设备
+  }
+}
+
+export function listenAndroidOrientationChange(
+  handler: (landscape: boolean) => void
+): () => void {
+  if (!isAndroidApp()) return () => {};
+  return subscribeAndroidEvent<{ landscape?: boolean }>(
+    "android-orientation-change",
+    (payload) => {
+      if (typeof payload?.landscape === "boolean") {
+        handler(payload.landscape);
+      }
+    }
+  );
+}
+
 /** 跨平台可靠复制文本 */
 export async function copyTextReliable(text: string): Promise<boolean> {
   if (isAndroidApp()) {

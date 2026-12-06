@@ -15,6 +15,7 @@ import {
   Folder,
   Heart,
   Loader2,
+  Lock,
   LogIn,
   Maximize2,
   Minimize2,
@@ -25,12 +26,14 @@ import {
   Plus,
   RefreshCw,
   Repeat,
+  Rewind,
   RotateCw,
   Shuffle,
   SkipBack,
   SkipForward,
   Smartphone,
   Tag,
+  Unlock,
   Volume2,
   VolumeX,
   X,
@@ -40,12 +43,15 @@ import {
   hideFeedPlayer,
   isAndroidApp,
   isTauriRuntime,
+  listenAndroidOrientationChange,
   prefetchVideoMedia,
   ResolvedMedia,
   resolveCoverSrc,
   resolveVideoMedia,
   setKeepScreenOn,
+  setScreenOrientation,
   setWindowMode,
+  triggerHapticTick,
 } from "../lib/tauriBridge";
 import {
   CategoryItem,
@@ -126,10 +132,17 @@ export const FeedView: React.FC<FeedViewProps> = ({
 }) => {
   const inTauri = isTauriRuntime();
   const onAndroid = isAndroidApp();
+  const [mobileLandscape, setMobileLandscape] = useState(false);
+  const [landscapeLocked, setLandscapeLocked] = useState(false);
+  const [lockBtnVisible, setLockBtnVisible] = useState(false);
+  const lockTimerRef = useRef<number | null>(null);
+
+  const isMobileLandscape = onAndroid && mobileLandscape;
   const isTheater = playerMode === "theater" && !onAndroid;
+  const isCinemaLayout = isTheater || isMobileLandscape;
   const currentVideo = videos[currentIndex];
 
-  // 影院横屏模式 HUD 自动隐藏状态（播放中鼠标静止 2.4 秒后自动隐去，保持画面纯净）
+  // 影院横屏模式（含安卓横屏）HUD 自动隐藏状态
   const [hudVisible, setHudVisible] = useState(true);
   const hudTimerRef = useRef<number | null>(null);
   const controlsHoveredRef = useRef(false);
@@ -144,9 +157,24 @@ export const FeedView: React.FC<FeedViewProps> = ({
   const [volume, setVolume] = useState(0.9);
   const [showVolumeSlider, setShowVolumeSlider] = useState(false);
   const [playbackRate, setPlaybackRate] = useState<number>(1);
-  const [mouseHoldSpeeding, setMouseHoldSpeeding] = useState(false);
+  // 触摸/鼠标长按变速：默认 2.0x，按住上滑 3.0x，按住下滑 1.5x
+  const [mouseHoldSpeedRate, setMouseHoldSpeedRate] = useState<number | null>(
+    null
+  );
   const [rightKeyHoldSpeeding, setRightKeyHoldSpeeding] = useState(false);
-  const isHoldSpeeding = mouseHoldSpeeding || rightKeyHoldSpeeding;
+  const activeHoldRate: number | null =
+    mouseHoldSpeedRate !== null
+      ? mouseHoldSpeedRate
+      : rightKeyHoldSpeeding
+      ? 2
+      : null;
+
+  // 横向手指拖拽快进/后退实时预览状态
+  const [gestureSeek, setGestureSeek] = useState<{
+    startTime: number;
+    targetTime: number;
+    duration: number;
+  } | null>(null);
   const [rotation, setRotation] = useState<number>(() => {
     const raw = currentVideo?.rotation ?? 0;
     return ((raw % 360) + 360) % 360;
@@ -195,13 +223,22 @@ export const FeedView: React.FC<FeedViewProps> = ({
   const retryCountRef = useRef(0);
   const resolveSeqRef = useRef(0);
 
-  // 手势区分：单击暂停 / 双击红心 / 长按 2x / 上下拖拽切视频
+  // 手势区分：单击 / 双击 / 长按变速（上拖 3x、下拖 1.5x） / 横向拖画面快进后退 / 竖向拖拽切视频
   const lastTapRef = useRef(0);
   const singleTapTimerRef = useRef<number | null>(null);
   const holdTimerRef = useRef<number | null>(null);
+  const gestureModeRef = useRef<
+    "idle" | "hold_speed" | "seek" | "swipe_video" | "ignored_drag"
+  >("idle");
+  const dragStartXRef = useRef<number | null>(null);
   const dragStartYRef = useRef<number | null>(null);
-  const dragMovedRef = useRef(false);
-  const holdActiveRef = useRef(false);
+  const lastPointerYRef = useRef<number>(0);
+  const holdAnchorYRef = useRef<number>(0);
+  const holdSpeedRateRef = useRef<number | null>(null);
+  const seekStartXRef = useRef<number>(0);
+  const seekStartTimeRef = useRef<number>(0);
+  const seekTargetTimeRef = useRef<number | null>(null);
+  const lockedTapStartRef = useRef<{ x: number; y: number } | null>(null);
 
   // 长按 Right 键（ArrowRight）2.0x 倍速状态（严格区分短按快进 +5s 与长按 2x，屏蔽系统按键连发）
   const rightKeyDownRef = useRef(false);
@@ -231,7 +268,7 @@ export const FeedView: React.FC<FeedViewProps> = ({
     const ro = new ResizeObserver(syncSize);
     ro.observe(el);
     return () => ro.disconnect();
-  }, [currentVideo?.aweme_id, isTheater]);
+  }, [currentVideo?.aweme_id, isTheater, isMobileLandscape]);
 
   // 在影院模式下自动让桌面窗口精准贴合当前视频（含旋转后）的真实宽高比（且尽量大）
   const fitWindowToMediaDims = useCallback(
@@ -293,23 +330,102 @@ export const FeedView: React.FC<FeedViewProps> = ({
     }
   }, [currentVideo?.aweme_id, isTheater, isObstructed]);
 
+  const wakeLockBtn = useCallback((durationMs = 2800) => {
+    setLockBtnVisible(true);
+    if (lockTimerRef.current) {
+      window.clearTimeout(lockTimerRef.current);
+      lockTimerRef.current = null;
+    }
+    lockTimerRef.current = window.setTimeout(() => {
+      setLockBtnVisible(false);
+      lockTimerRef.current = null;
+    }, durationMs);
+  }, []);
+
+  const toggleMobileLandscape = useCallback(
+    (forceNext?: boolean) => {
+      if (!onAndroid) return;
+      const next = forceNext !== undefined ? forceNext : !mobileLandscape;
+      setMobileLandscape(next);
+      setScreenOrientation(next ? "landscape" : "portrait").catch(() => {});
+      setActiveSheet(null);
+      setShowVolumeSlider(false);
+      setLandscapeLocked(false);
+      if (!next) {
+        setLockBtnVisible(false);
+        if (lockTimerRef.current) {
+          window.clearTimeout(lockTimerRef.current);
+          lockTimerRef.current = null;
+        }
+      } else {
+        setCleanMode(false);
+      }
+      setHudVisible(true);
+    },
+    [onAndroid, mobileLandscape]
+  );
+
+  const toggleLandscapeLock = useCallback(() => {
+    const next = !landscapeLocked;
+    setLandscapeLocked(next);
+    triggerHapticTick();
+    if (next) {
+      // 锁定即清屏：立即隐藏全部顶/底控栏，仅保留左侧锁标短暂提示后自动隐去
+      setActiveSheet(null);
+      setShowVolumeSlider(false);
+      setHudVisible(false);
+      if (hudTimerRef.current) {
+        window.clearTimeout(hudTimerRef.current);
+        hudTimerRef.current = null;
+      }
+      wakeLockBtn(1800);
+    } else {
+      setLockBtnVisible(false);
+      if (lockTimerRef.current) {
+        window.clearTimeout(lockTimerRef.current);
+        lockTimerRef.current = null;
+      }
+      setHudVisible(true);
+    }
+  }, [landscapeLocked, wakeLockBtn]);
+
+  // 监听原生屏幕方向回调（支持传感器旋转横屏左右切换）
+  useEffect(() => {
+    if (!onAndroid) return;
+    return listenAndroidOrientationChange((isLand) => {
+      setMobileLandscape(isLand);
+      if (!isLand) {
+        setLandscapeLocked(false);
+        setLockBtnVisible(false);
+      }
+    });
+  }, [onAndroid]);
+
   const wakeHud = useCallback(() => {
+    if (isMobileLandscape && landscapeLocked) {
+      wakeLockBtn(2800);
+      return;
+    }
     setHudVisible(true);
     if (hudTimerRef.current) {
       window.clearTimeout(hudTimerRef.current);
       hudTimerRef.current = null;
     }
-    if (!isTheater) return;
+    if (!isCinemaLayout) return;
     hudTimerRef.current = window.setTimeout(() => {
       if (!controlsHoveredRef.current) {
         setHudVisible(false);
       }
-    }, 2400);
-  }, [isTheater]);
+    }, isMobileLandscape ? 3000 : 2400);
+  }, [isCinemaLayout, isMobileLandscape, landscapeLocked, wakeLockBtn]);
 
   useEffect(() => {
-    if (!isTheater) {
+    if (!isCinemaLayout) {
       setHudVisible(true);
+      return;
+    }
+    if (isMobileLandscape && landscapeLocked) {
+      setHudVisible(false);
       return;
     }
     if (!isPlaying || activeSheet || mediaError || isResolving) {
@@ -327,7 +443,16 @@ export const FeedView: React.FC<FeedViewProps> = ({
         hudTimerRef.current = null;
       }
     };
-  }, [isTheater, isPlaying, activeSheet, mediaError, isResolving, wakeHud]);
+  }, [
+    isCinemaLayout,
+    isMobileLandscape,
+    landscapeLocked,
+    isPlaying,
+    activeSheet,
+    mediaError,
+    isResolving,
+    wakeHud,
+  ]);
 
   // 确保旧版嵌入式子 WebView 不会残留显示
   useEffect(() => {
@@ -420,15 +545,23 @@ export const FeedView: React.FC<FeedViewProps> = ({
     setNewTagInput("");
     setNoteDraft(currentVideo.note || "");
 
-    // 切集时重置长按倍速状态，避免切集后残留 2x
+    // 切集时重置长按倍速与手势拖拽状态，避免切集后残留
     if (rightHoldTimerRef.current) {
       window.clearTimeout(rightHoldTimerRef.current);
       rightHoldTimerRef.current = null;
     }
+    if (holdTimerRef.current) {
+      window.clearTimeout(holdTimerRef.current);
+      holdTimerRef.current = null;
+    }
     rightKeyDownRef.current = false;
     rightHoldActiveRef.current = false;
+    holdSpeedRateRef.current = null;
+    gestureModeRef.current = "idle";
+    seekTargetTimeRef.current = null;
     setRightKeyHoldSpeeding(false);
-    setMouseHoldSpeeding(false);
+    setMouseHoldSpeedRate(null);
+    setGestureSeek(null);
 
     const targetId = currentVideo.aweme_id;
     const viewTimer = window.setTimeout(() => {
@@ -450,7 +583,7 @@ export const FeedView: React.FC<FeedViewProps> = ({
     }
   }, [isObstructed]);
 
-  // Android 生命周期钩子：切后台自动暂停媒体，播放中保持屏幕常亮，返回键优先收起底部抽屉
+  // Android 生命周期钩子：切后台自动暂停媒体，播放中保持屏幕常亮，退出播放自动恢复竖屏
   useEffect(() => {
     window.__DPF_PAUSE_MEDIA__ = () => {
       videoRef.current?.pause();
@@ -458,7 +591,11 @@ export const FeedView: React.FC<FeedViewProps> = ({
     };
     return () => {
       delete window.__DPF_PAUSE_MEDIA__;
+      if (lockTimerRef.current) window.clearTimeout(lockTimerRef.current);
+      if (singleTapTimerRef.current) window.clearTimeout(singleTapTimerRef.current);
+      if (holdTimerRef.current) window.clearTimeout(holdTimerRef.current);
       setKeepScreenOn(false).catch(() => {});
+      setScreenOrientation("portrait").catch(() => {});
     };
   }, []);
 
@@ -478,6 +615,14 @@ export const FeedView: React.FC<FeedViewProps> = ({
         setShowVolumeSlider(false);
         return true;
       }
+      if (isMobileLandscape) {
+        if (landscapeLocked) {
+          wakeLockBtn(2800);
+          return true;
+        }
+        toggleMobileLandscape(false);
+        return true;
+      }
       if (cleanMode) {
         setCleanMode(false);
         return true;
@@ -487,10 +632,19 @@ export const FeedView: React.FC<FeedViewProps> = ({
     return () => {
       backHandlerRef.current = null;
     };
-  }, [backHandlerRef, activeSheet, showVolumeSlider, cleanMode]);
+  }, [
+    backHandlerRef,
+    activeSheet,
+    showVolumeSlider,
+    isMobileLandscape,
+    landscapeLocked,
+    wakeLockBtn,
+    toggleMobileLandscape,
+    cleanMode,
+  ]);
 
   // 同步音量、静音与倍速到原生 <video> / <audio>
-  const effectiveRate = isHoldSpeeding ? 2 : playbackRate;
+  const effectiveRate = activeHoldRate ?? playbackRate;
 
   useEffect(() => {
     const v = videoRef.current;
@@ -735,75 +889,213 @@ export const FeedView: React.FC<FeedViewProps> = ({
     }
   };
 
-  // 手机屏幕主体指针手势：支持上下拖拽切视频、长按 2x 倍速、单击暂停、双击点赞
+  // 统一指针手势状态机：
+  // 1) 横屏锁屏态：屏蔽误触，轻点仅唤醒左侧锁图标
+  // 2) 长按 320ms 触发 2.0x 倍速，按住往上拖切 3.0x、往下拖切 1.5x，松开恢复原倍速
+  // 3) 横向拖画面：实时快进 / 后退进度预览，松手精准跳转
+  // 4) 竖屏竖向拖拽：上下切换上一条 / 下一条视频
+  // 5) 点击：横屏下双击暂停/播放、单击显隐控栏；竖屏下单击暂停/播放、双击红心收藏
   const handleStagePointerDown = (e: React.PointerEvent<HTMLDivElement>) => {
-    if (e.button !== 0 || activeSheet) return;
+    if (!e.isPrimary || e.button !== 0 || activeSheet) return;
+
+    if (isMobileLandscape && landscapeLocked) {
+      lockedTapStartRef.current = { x: e.clientX, y: e.clientY };
+      return;
+    }
+
+    try {
+      e.currentTarget.setPointerCapture(e.pointerId);
+    } catch {
+      // 忽略部分环境不支持 pointerCapture 的情况
+    }
+
+    gestureModeRef.current = "idle";
+    dragStartXRef.current = e.clientX;
     dragStartYRef.current = e.clientY;
-    dragMovedRef.current = false;
-    holdActiveRef.current = false;
+    lastPointerYRef.current = e.clientY;
+    holdAnchorYRef.current = e.clientY;
+    holdSpeedRateRef.current = null;
+    seekTargetTimeRef.current = null;
 
     if (holdTimerRef.current) window.clearTimeout(holdTimerRef.current);
     holdTimerRef.current = window.setTimeout(() => {
-      if (!dragMovedRef.current && media?.media_type === "video") {
-        holdActiveRef.current = true;
-        setMouseHoldSpeeding(true);
+      holdTimerRef.current = null;
+      if (
+        gestureModeRef.current === "idle" &&
+        media?.media_type === "video"
+      ) {
+        gestureModeRef.current = "hold_speed";
+        holdAnchorYRef.current = lastPointerYRef.current;
+        holdSpeedRateRef.current = 2;
+        setMouseHoldSpeedRate(2);
+        triggerHapticTick();
       }
-    }, 360);
+    }, 320);
   };
 
   const handleStagePointerMove = (e: React.PointerEvent<HTMLDivElement>) => {
-    if (dragStartYRef.current === null) return;
+    if (!e.isPrimary) return;
+    lastPointerYRef.current = e.clientY;
+
+    if (isMobileLandscape && landscapeLocked) {
+      return;
+    }
+    if (dragStartXRef.current === null || dragStartYRef.current === null) {
+      return;
+    }
+
+    // 已进入长按变速态：按住往上拖 -> 3.0x，居中 -> 2.0x，往下拖 -> 1.5x
+    if (gestureModeRef.current === "hold_speed") {
+      const holdDy = e.clientY - holdAnchorYRef.current;
+      const nextRate = holdDy <= -36 ? 3 : holdDy >= 36 ? 1.5 : 2;
+      if (nextRate !== holdSpeedRateRef.current) {
+        holdSpeedRateRef.current = nextRate;
+        setMouseHoldSpeedRate(nextRate);
+        triggerHapticTick();
+      }
+      return;
+    }
+
+    const dx = e.clientX - dragStartXRef.current;
     const dy = e.clientY - dragStartYRef.current;
-    if (Math.abs(dy) > 12) {
-      dragMovedRef.current = true;
+
+    // 尚未锁定手势轴时，超过 14px 死区立即取消长按计时器并判定横向快进 vs 竖向切集
+    if (gestureModeRef.current === "idle") {
+      if (Math.hypot(dx, dy) < 14) return;
       if (holdTimerRef.current) {
         window.clearTimeout(holdTimerRef.current);
         holdTimerRef.current = null;
       }
-      if (holdActiveRef.current) {
-        holdActiveRef.current = false;
-        setMouseHoldSpeeding(false);
+
+      const v = videoRef.current;
+      const canHorizontalSeek =
+        media?.media_type === "video" &&
+        !!v &&
+        Number.isFinite(v.duration) &&
+        v.duration > 0;
+
+      if (Math.abs(dx) >= Math.abs(dy) * 1.15 && canHorizontalSeek && v) {
+        gestureModeRef.current = "seek";
+        seekStartXRef.current = e.clientX;
+        seekStartTimeRef.current = v.currentTime;
+        seekTargetTimeRef.current = v.currentTime;
+        setGestureSeek({
+          startTime: v.currentTime,
+          targetTime: v.currentTime,
+          duration: v.duration,
+        });
+      } else if (!isMobileLandscape) {
+        gestureModeRef.current = "swipe_video";
+      } else {
+        gestureModeRef.current = "ignored_drag";
       }
-      // 阻尼手感，跟随手指/鼠标上下拖
+    }
+
+    if (gestureModeRef.current === "seek") {
+      const v = videoRef.current;
+      if (!v || !Number.isFinite(v.duration) || v.duration <= 0) return;
+      const stageW = Math.max(stageSize.w || window.innerWidth || 360, 240);
+      const fullSpanSec =
+        v.duration <= 60
+          ? v.duration
+          : Math.min(Math.max(v.duration * 0.45, 60), 180);
+      const deltaSec = ((e.clientX - seekStartXRef.current) / stageW) * fullSpanSec;
+      const targetTime = Math.max(
+        0,
+        Math.min(v.duration, seekStartTimeRef.current + deltaSec)
+      );
+      seekTargetTimeRef.current = targetTime;
+      setGestureSeek({
+        startTime: seekStartTimeRef.current,
+        targetTime,
+        duration: v.duration,
+      });
+      return;
+    }
+
+    if (gestureModeRef.current === "swipe_video") {
       setDragOffsetY(Math.max(-130, Math.min(130, dy * 0.48)));
     }
   };
 
   const handleStagePointerUp = (e: React.PointerEvent<HTMLDivElement>) => {
+    if (!e.isPrimary) return;
+    if (isMobileLandscape && landscapeLocked) {
+      const start = lockedTapStartRef.current;
+      lockedTapStartRef.current = null;
+      if (start && Math.hypot(e.clientX - start.x, e.clientY - start.y) < 18) {
+        wakeLockBtn(2800);
+      }
+      return;
+    }
+
     if (holdTimerRef.current) {
       window.clearTimeout(holdTimerRef.current);
       holdTimerRef.current = null;
     }
 
+    try {
+      if (e.currentTarget.hasPointerCapture(e.pointerId)) {
+        e.currentTarget.releasePointerCapture(e.pointerId);
+      }
+    } catch {
+      // 忽略
+    }
+
+    const mode = gestureModeRef.current;
     const startY = dragStartYRef.current;
+    gestureModeRef.current = "idle";
+    dragStartXRef.current = null;
     dragStartYRef.current = null;
 
-    if (holdActiveRef.current) {
-      holdActiveRef.current = false;
-      setMouseHoldSpeeding(false);
+    if (mode === "hold_speed") {
+      holdSpeedRateRef.current = null;
+      setMouseHoldSpeedRate(null);
       setDragOffsetY(0);
       return;
     }
 
-    if (dragMovedRef.current && startY !== null) {
-      const dy = e.clientY - startY;
+    if (mode === "seek") {
+      const target = seekTargetTimeRef.current;
+      seekTargetTimeRef.current = null;
+      setGestureSeek(null);
+      const v = videoRef.current;
+      if (target !== null && v && Number.isFinite(v.duration) && v.duration > 0) {
+        v.currentTime = target;
+        setCurrentTime(target);
+      }
+      return;
+    }
+
+    if (mode === "swipe_video") {
+      const dy = startY !== null ? e.clientY - startY : 0;
       setDragOffsetY(0);
       if (dy < -65) goNext();
       else if (dy > 65) goPrev();
       return;
     }
 
+    if (mode === "ignored_drag") {
+      setDragOffsetY(0);
+      return;
+    }
+
     setDragOffsetY(0);
 
-    // 区分单击暂停 vs 双击红心
+    // 区分单击 vs 双击：
+    // 横屏状态下双击才会暂停/播放，单击仅切换控栏显隐；竖屏下单击暂停、双击红心
     const now = Date.now();
-    if (now - lastTapRef.current < 260) {
+    if (now - lastTapRef.current < 270) {
       lastTapRef.current = 0;
       if (singleTapTimerRef.current) {
         window.clearTimeout(singleTapTimerRef.current);
         singleTapTimerRef.current = null;
       }
-      spawnHeart(e.clientX, e.clientY);
+      if (isMobileLandscape) {
+        togglePlayPause();
+      } else {
+        spawnHeart(e.clientX, e.clientY);
+      }
     } else {
       lastTapRef.current = now;
       if (singleTapTimerRef.current) {
@@ -811,16 +1103,37 @@ export const FeedView: React.FC<FeedViewProps> = ({
       }
       singleTapTimerRef.current = window.setTimeout(() => {
         singleTapTimerRef.current = null;
-        togglePlayPause();
+        if (isMobileLandscape) {
+          setHudVisible((prev) => {
+            const next = !prev;
+            if (next) {
+              wakeHud();
+            } else if (hudTimerRef.current) {
+              window.clearTimeout(hudTimerRef.current);
+              hudTimerRef.current = null;
+            }
+            return next;
+          });
+        } else {
+          togglePlayPause();
+        }
       }, 240);
     }
   };
 
   const handleStagePointerCancel = () => {
-    if (holdTimerRef.current) window.clearTimeout(holdTimerRef.current);
+    if (holdTimerRef.current) {
+      window.clearTimeout(holdTimerRef.current);
+      holdTimerRef.current = null;
+    }
+    gestureModeRef.current = "idle";
+    dragStartXRef.current = null;
     dragStartYRef.current = null;
-    holdActiveRef.current = false;
-    setMouseHoldSpeeding(false);
+    holdSpeedRateRef.current = null;
+    seekTargetTimeRef.current = null;
+    lockedTapStartRef.current = null;
+    setMouseHoldSpeedRate(null);
+    setGestureSeek(null);
     setDragOffsetY(0);
   };
 
@@ -935,7 +1248,9 @@ export const FeedView: React.FC<FeedViewProps> = ({
   }
 
   const coverSrc = resolveCoverSrc(currentVideo, dataDir);
-  const progressPct = duration > 0 ? Math.min(100, (currentTime / duration) * 100) : 0;
+  const displayTime = gestureSeek ? gestureSeek.targetTime : currentTime;
+  const progressPct =
+    duration > 0 ? Math.min(100, (displayTime / duration) * 100) : 0;
   const suggestedTags = allTags
     .filter((t) => !currentVideo.tags.includes(t))
     .slice(0, 10);
@@ -1246,15 +1561,99 @@ export const FeedView: React.FC<FeedViewProps> = ({
               </div>
             )}
 
-            {/* 长按 2.0x 倍速提示胶囊 */}
-            {isHoldSpeeding && (
+            {/* 长按变速提示胶囊（2.0x 默认，按住上拖 3.0x，按住下拖 1.5x） */}
+            {activeHoldRate !== null && (
               <div
-                style={{ top: "calc(56px + var(--dpf-sat, 0px))" }}
-                className="pointer-events-none absolute left-1/2 z-30 -translate-x-1/2"
+                style={{
+                  top: isMobileLandscape
+                    ? "20px"
+                    : "calc(56px + var(--dpf-sat, 0px))",
+                }}
+                className="pointer-events-none absolute left-1/2 z-30 flex -translate-x-1/2 flex-col items-center gap-1.5"
               >
-                <div className="inline-flex items-center gap-1.5 rounded-full bg-black/65 px-3.5 py-1 text-xs font-medium text-white shadow-lg backdrop-blur-md">
+                <div className="inline-flex items-center gap-1.5 rounded-full border border-white/15 bg-black/75 px-4 py-1.5 text-xs font-semibold text-white shadow-xl backdrop-blur-md">
                   <FastForward className="h-3.5 w-3.5 text-dy-accent" />
-                  2.0x 倍速播放中
+                  <span className="font-mono tabular-nums">
+                    {activeHoldRate.toFixed(1)}x
+                  </span>
+                  <span>倍速播放中</span>
+                </div>
+                {mouseHoldSpeedRate !== null && (
+                  <div className="inline-flex items-center gap-1 rounded-full bg-black/60 px-2.5 py-0.5 text-[10px] font-medium text-white/65 backdrop-blur-md">
+                    <span
+                      className={
+                        activeHoldRate === 3
+                          ? "font-semibold text-dy-accent"
+                          : ""
+                      }
+                    >
+                      ↑ 3.0x
+                    </span>
+                    <span className="opacity-35">·</span>
+                    <span
+                      className={
+                        activeHoldRate === 2
+                          ? "font-semibold text-white"
+                          : ""
+                      }
+                    >
+                      2.0x
+                    </span>
+                    <span className="opacity-35">·</span>
+                    <span
+                      className={
+                        activeHoldRate === 1.5
+                          ? "font-semibold text-dy-accent"
+                          : ""
+                      }
+                    >
+                      ↓ 1.5x
+                    </span>
+                  </div>
+                )}
+              </div>
+            )}
+
+            {/* 横向拖拽画面实时快进 / 后退预览卡片 */}
+            {gestureSeek && (
+              <div className="pointer-events-none absolute inset-0 z-30 flex items-center justify-center">
+                <div className="flex min-w-[180px] flex-col items-center gap-2 rounded-2xl border border-white/15 bg-black/75 px-5 py-3.5 shadow-2xl backdrop-blur-xl">
+                  <div className="flex items-center gap-1.5 text-xs font-semibold">
+                    {gestureSeek.targetTime >= gestureSeek.startTime ? (
+                      <FastForward className="h-4 w-4 text-dy-accent" />
+                    ) : (
+                      <Rewind className="h-4 w-4 text-dy-accent" />
+                    )}
+                    <span className="font-mono text-dy-accent tabular-nums">
+                      {gestureSeek.targetTime >= gestureSeek.startTime
+                        ? "+"
+                        : "-"}
+                      {formatTime(
+                        Math.abs(gestureSeek.targetTime - gestureSeek.startTime)
+                      )}
+                    </span>
+                  </div>
+                  <div className="font-mono text-sm font-semibold tabular-nums text-white">
+                    {formatTime(gestureSeek.targetTime)}
+                    <span className="mx-1 text-white/40">/</span>
+                    <span className="text-white/65">
+                      {formatTime(gestureSeek.duration)}
+                    </span>
+                  </div>
+                  <div className="h-1.5 w-36 overflow-hidden rounded-full bg-white/20">
+                    <div
+                      style={{
+                        width: `${Math.min(
+                          100,
+                          Math.max(
+                            0,
+                            (gestureSeek.targetTime / gestureSeek.duration) * 100
+                          )
+                        )}%`,
+                      }}
+                      className="h-full rounded-full bg-dy-accent"
+                    />
+                  </div>
                 </div>
               </div>
             )}
@@ -1271,33 +1670,100 @@ export const FeedView: React.FC<FeedViewProps> = ({
             ))}
           </div>
 
-          {/* 顶部状态栏：横屏影院模式（自动隐藏桌面影院顶栏） vs 手机上下刷模式 */}
-          {isTheater ? (
+          {/* 横屏左侧锁屏清屏按钮（安卓横屏专属：点击即锁屏清屏，再点解锁恢复） */}
+          {isMobileLandscape && (
+            <div
+              style={{ left: "calc(18px + var(--dpf-sal, 0px))" }}
+              className={`absolute top-1/2 z-30 flex -translate-y-1/2 items-center gap-2 transition-opacity duration-200 ${
+                landscapeLocked
+                  ? lockBtnVisible
+                    ? "opacity-100"
+                    : "pointer-events-none opacity-0"
+                  : hudVisible
+                  ? "opacity-100"
+                  : "pointer-events-none opacity-0"
+              }`}
+            >
+              <button
+                type="button"
+                onPointerDown={(e) => e.stopPropagation()}
+                onClick={(e) => {
+                  e.stopPropagation();
+                  toggleLandscapeLock();
+                }}
+                aria-label={landscapeLocked ? "解除横屏锁定" : "锁屏并清屏"}
+                title={landscapeLocked ? "点击解锁" : "锁屏清屏"}
+                className={`flex h-11 w-11 items-center justify-center rounded-full backdrop-blur-md transition-all duration-200 active:scale-90 ${
+                  landscapeLocked
+                    ? "bg-dy-accent/85 text-white ring-2 ring-white/40 shadow-xl"
+                    : "bg-black/55 text-white/95 ring-1 ring-white/20 shadow-lg hover:bg-black/75"
+                }`}
+              >
+                {landscapeLocked ? (
+                  <Lock className="h-5 w-5" />
+                ) : (
+                  <Unlock className="h-5 w-5" />
+                )}
+              </button>
+              {landscapeLocked && lockBtnVisible && (
+                <span className="pointer-events-none rounded-full border border-white/15 bg-black/65 px-2.5 py-1 text-[11px] font-medium text-white/90 backdrop-blur-md">
+                  已锁屏 · 点锁解锁
+                </span>
+              )}
+            </div>
+          )}
+
+          {/* 顶部状态栏：横屏影院模式（桌面影院 / 安卓横屏） vs 手机竖屏上下刷模式 */}
+          {isCinemaLayout ? (
             <div
               onPointerDown={(e) => e.stopPropagation()}
               onMouseEnter={() => {
-                controlsHoveredRef.current = true;
-                setHudVisible(true);
+                if (isTheater) {
+                  controlsHoveredRef.current = true;
+                  setHudVisible(true);
+                }
               }}
               onMouseLeave={() => {
-                controlsHoveredRef.current = false;
-                wakeHud();
+                if (isTheater) {
+                  controlsHoveredRef.current = false;
+                  wakeHud();
+                }
               }}
+              style={
+                isMobileLandscape
+                  ? {
+                      paddingLeft: "max(16px, var(--dpf-sal, 0px))",
+                      paddingRight: "max(16px, var(--dpf-sar, 0px))",
+                    }
+                  : undefined
+              }
               className={`pointer-events-none absolute inset-x-0 top-0 z-30 flex items-center justify-between gap-3 bg-gradient-to-b from-black/80 via-black/40 to-transparent px-4 pb-8 pt-3.5 transition-opacity duration-200 ${
-                cleanMode || !hudVisible
-                  ? "opacity-0 hover:opacity-100"
+                cleanMode || landscapeLocked || !hudVisible
+                  ? isTheater
+                    ? "opacity-0 hover:opacity-100"
+                    : "pointer-events-none opacity-0"
                   : "opacity-100"
               }`}
             >
-              <div className="pointer-events-auto flex min-w-0 items-center gap-2.5">
+              <div
+                className={`flex min-w-0 items-center gap-2.5 ${
+                  landscapeLocked || (!isTheater && !hudVisible)
+                    ? "pointer-events-none"
+                    : "pointer-events-auto"
+                }`}
+              >
                 <button
                   type="button"
-                  onClick={onBackToGallery}
+                  onClick={() =>
+                    isMobileLandscape
+                      ? toggleMobileLandscape(false)
+                      : onBackToGallery()
+                  }
                   className="inline-flex h-8 shrink-0 items-center gap-1.5 rounded-full bg-black/50 px-3 text-xs font-medium text-white backdrop-blur-md transition hover:bg-black/75 active:scale-95"
-                  title="返回画廊 (Esc)"
+                  title={isMobileLandscape ? "退出横屏返回竖屏" : "返回画廊 (Esc)"}
                 >
                   <ArrowLeft className="h-3.5 w-3.5" />
-                  <span>返回</span>
+                  <span>{isMobileLandscape ? "竖屏" : "返回"}</span>
                 </button>
 
                 <span className="shrink-0 rounded-full bg-black/45 px-2.5 py-1 font-mono text-[11px] text-white/85 backdrop-blur-md">
@@ -1313,29 +1779,49 @@ export const FeedView: React.FC<FeedViewProps> = ({
                 </h2>
               </div>
 
-              <div className="pointer-events-auto flex shrink-0 items-center gap-1.5">
-                <button
-                  type="button"
-                  onClick={() => onChangePlayerMode("feed")}
-                  className="inline-flex h-8 items-center gap-1.5 rounded-full bg-black/50 px-3 text-[11px] font-medium text-white/90 backdrop-blur-md transition hover:bg-black/75 active:scale-95"
-                  title="切换为紧凑 9:16 手机竖屏上下刷模式"
-                >
-                  <Smartphone className="h-3.5 w-3.5 text-dy-accent" />
-                  <span>上下刷模式</span>
-                </button>
+              <div
+                className={`flex shrink-0 items-center gap-1.5 ${
+                  landscapeLocked || (!isTheater && !hudVisible)
+                    ? "pointer-events-none"
+                    : "pointer-events-auto"
+                }`}
+              >
+                {isMobileLandscape ? (
+                  <button
+                    type="button"
+                    onClick={() => toggleMobileLandscape(false)}
+                    className="inline-flex h-8 items-center gap-1.5 rounded-full bg-black/50 px-3 text-[11px] font-medium text-white/90 backdrop-blur-md transition hover:bg-black/75 active:scale-95"
+                    title="退出横屏返回竖屏上下刷"
+                  >
+                    <Smartphone className="h-3.5 w-3.5 text-dy-accent" />
+                    <span>退出横屏</span>
+                  </button>
+                ) : (
+                  <>
+                    <button
+                      type="button"
+                      onClick={() => onChangePlayerMode("feed")}
+                      className="inline-flex h-8 items-center gap-1.5 rounded-full bg-black/50 px-3 text-[11px] font-medium text-white/90 backdrop-blur-md transition hover:bg-black/75 active:scale-95"
+                      title="切换为紧凑 9:16 手机竖屏上下刷模式"
+                    >
+                      <Smartphone className="h-3.5 w-3.5 text-dy-accent" />
+                      <span>上下刷模式</span>
+                    </button>
 
-                <button
-                  type="button"
-                  onClick={() => setCleanMode((v) => !v)}
-                  className="flex h-8 w-8 items-center justify-center rounded-full bg-black/50 text-white backdrop-blur-md transition hover:bg-black/75 active:scale-95"
-                  title={cleanMode ? "退出清屏 (C)" : "纯净清屏 (C)"}
-                >
-                  {cleanMode ? (
-                    <Eye className="h-3.5 w-3.5" />
-                  ) : (
-                    <EyeOff className="h-3.5 w-3.5" />
-                  )}
-                </button>
+                    <button
+                      type="button"
+                      onClick={() => setCleanMode((v) => !v)}
+                      className="flex h-8 w-8 items-center justify-center rounded-full bg-black/50 text-white backdrop-blur-md transition hover:bg-black/75 active:scale-95"
+                      title={cleanMode ? "退出清屏 (C)" : "纯净清屏 (C)"}
+                    >
+                      {cleanMode ? (
+                        <Eye className="h-3.5 w-3.5" />
+                      ) : (
+                        <EyeOff className="h-3.5 w-3.5" />
+                      )}
+                    </button>
+                  </>
+                )}
               </div>
             </div>
           ) : (
@@ -1385,6 +1871,18 @@ export const FeedView: React.FC<FeedViewProps> = ({
               </div>
 
               <div className="pointer-events-auto flex items-center gap-1.5">
+                {onAndroid && (
+                  <button
+                    type="button"
+                    onClick={() => toggleMobileLandscape(true)}
+                    className="flex h-8 items-center justify-center gap-1 rounded-full bg-black/40 px-2.5 text-[11px] font-medium text-white backdrop-blur-md transition hover:bg-black/65 active:scale-95"
+                    title="切换横屏全屏播放"
+                  >
+                    <Monitor className="h-3.5 w-3.5 text-dy-accent" />
+                    <span>横屏</span>
+                  </button>
+                )}
+
                 <button
                   type="button"
                   onClick={() => rotateMedia(90)}
@@ -1410,59 +1908,61 @@ export const FeedView: React.FC<FeedViewProps> = ({
                   {playbackRate === 1 ? "1.0x" : `${playbackRate}x`}
                 </button>
 
-                <div className="relative">
-                  <button
-                    type="button"
-                    onClick={(e) => {
-                      e.stopPropagation();
-                      setShowVolumeSlider((v) => !v);
-                    }}
-                    onDoubleClick={(e) => {
-                      e.stopPropagation();
-                      setMuted((v) => !v);
-                    }}
-                    className={`flex h-8 w-8 items-center justify-center rounded-full backdrop-blur-md transition active:scale-95 ${
-                      muted
-                        ? "bg-amber-500/30 text-amber-200"
-                        : "bg-black/40 text-white hover:bg-black/65"
-                    }`}
-                    title={muted ? "已静音 (M)" : "音量调节 (M 静音)"}
-                  >
-                    {muted || volume === 0 ? (
-                      <VolumeX className="h-3.5 w-3.5" />
-                    ) : (
-                      <Volume2 className="h-3.5 w-3.5" />
-                    )}
-                  </button>
-
-                  {showVolumeSlider && (
-                    <div
-                      onClick={(e) => e.stopPropagation()}
-                      className="absolute right-0 top-10 z-30 flex flex-col items-center gap-2 rounded-2xl border border-white/15 bg-[#161823]/95 px-2.5 py-3 shadow-2xl backdrop-blur-xl"
+                {!onAndroid && (
+                  <div className="relative">
+                    <button
+                      type="button"
+                      onClick={(e) => {
+                        e.stopPropagation();
+                        setShowVolumeSlider((v) => !v);
+                      }}
+                      onDoubleClick={(e) => {
+                        e.stopPropagation();
+                        setMuted((v) => !v);
+                      }}
+                      className={`flex h-8 w-8 items-center justify-center rounded-full backdrop-blur-md transition active:scale-95 ${
+                        muted
+                          ? "bg-amber-500/30 text-amber-200"
+                          : "bg-black/40 text-white hover:bg-black/65"
+                      }`}
+                      title={muted ? "已静音 (M)" : "音量调节 (M 静音)"}
                     >
-                      <input
-                        type="range"
-                        min={0}
-                        max={1}
-                        step={0.05}
-                        value={muted ? 0 : volume}
-                        onChange={(e) => {
-                          const val = Number(e.target.value);
-                          setVolume(val);
-                          setMuted(val === 0);
-                        }}
-                        className="h-20 w-1.5 cursor-pointer accent-dy-accent [writing-mode:vertical-lr] [direction:rtl]"
-                      />
-                      <button
-                        type="button"
-                        onClick={() => setMuted((v) => !v)}
-                        className="text-[10px] text-dy-muted hover:text-white"
+                      {muted || volume === 0 ? (
+                        <VolumeX className="h-3.5 w-3.5" />
+                      ) : (
+                        <Volume2 className="h-3.5 w-3.5" />
+                      )}
+                    </button>
+
+                    {showVolumeSlider && (
+                      <div
+                        onClick={(e) => e.stopPropagation()}
+                        className="absolute right-0 top-10 z-30 flex flex-col items-center gap-2 rounded-2xl border border-white/15 bg-[#161823]/95 px-2.5 py-3 shadow-2xl backdrop-blur-xl"
                       >
-                        {muted ? "取消静音" : "静音"}
-                      </button>
-                    </div>
-                  )}
-                </div>
+                        <input
+                          type="range"
+                          min={0}
+                          max={1}
+                          step={0.05}
+                          value={muted ? 0 : volume}
+                          onChange={(e) => {
+                            const val = Number(e.target.value);
+                            setVolume(val);
+                            setMuted(val === 0);
+                          }}
+                          className="h-20 w-1.5 cursor-pointer accent-dy-accent [writing-mode:vertical-lr] [direction:rtl]"
+                        />
+                        <button
+                          type="button"
+                          onClick={() => setMuted((v) => !v)}
+                          className="text-[10px] text-dy-muted hover:text-white"
+                        >
+                          {muted ? "取消静音" : "静音"}
+                        </button>
+                      </div>
+                    )}
+                  </div>
+                )}
 
                 <button
                   type="button"
@@ -1480,8 +1980,8 @@ export const FeedView: React.FC<FeedViewProps> = ({
             </div>
           )}
 
-          {/* 手机端经典右侧悬浮操作栏（仅紧凑上下刷模式展示） */}
-          {!isTheater && !cleanMode && (
+          {/* 手机端经典右侧悬浮操作栏（仅竖屏上下刷模式展示） */}
+          {!isCinemaLayout && !cleanMode && (
             <div
               onPointerDown={(e) => e.stopPropagation()}
               style={{ bottom: "calc(68px + var(--dpf-sab, 0px))" }}
@@ -1641,8 +2141,8 @@ export const FeedView: React.FC<FeedViewProps> = ({
             </div>
           )}
 
-          {/* 手机端经典左下角文案、分类与标签浮层（仅紧凑上下刷模式展示） */}
-          {!isTheater && !cleanMode && (
+          {/* 手机端经典左下角文案、分类与标签浮层（仅竖屏上下刷模式展示） */}
+          {!isCinemaLayout && !cleanMode && (
             <div
               onPointerDown={(e) => e.stopPropagation()}
               style={{ paddingBottom: "calc(28px + var(--dpf-sab, 0px))" }}
@@ -1709,19 +2209,33 @@ export const FeedView: React.FC<FeedViewProps> = ({
             </div>
           )}
 
-          {/* 底部控制区：横屏桌面影院控制栏 vs 手机端极简底部进度条 */}
-          {isTheater ? (
-            !cleanMode && (
+          {/* 底部控制区：横屏影院控制栏（桌面影院 / 安卓横屏） vs 手机竖屏极简底部进度条 */}
+          {isCinemaLayout ? (
+            !cleanMode &&
+            !landscapeLocked && (
               <div
                 onPointerDown={(e) => e.stopPropagation()}
                 onMouseEnter={() => {
-                  controlsHoveredRef.current = true;
-                  setHudVisible(true);
+                  if (isTheater) {
+                    controlsHoveredRef.current = true;
+                    setHudVisible(true);
+                  }
                 }}
                 onMouseLeave={() => {
-                  controlsHoveredRef.current = false;
-                  wakeHud();
+                  if (isTheater) {
+                    controlsHoveredRef.current = false;
+                    wakeHud();
+                  }
                 }}
+                style={
+                  isMobileLandscape
+                    ? {
+                        paddingLeft: "max(16px, var(--dpf-sal, 0px))",
+                        paddingRight: "max(16px, var(--dpf-sar, 0px))",
+                        paddingBottom: "max(12px, var(--dpf-sab, 0px))",
+                      }
+                    : undefined
+                }
                 className={`absolute inset-x-0 bottom-0 z-30 bg-gradient-to-t from-black/85 via-black/50 to-transparent px-4 pb-3 pt-10 transition-opacity duration-200 ${
                   hudVisible ? "opacity-100" : "pointer-events-none opacity-0"
                 }`}
@@ -1812,34 +2326,36 @@ export const FeedView: React.FC<FeedViewProps> = ({
                       </span>
                     )}
 
-                    <div className="ml-2 flex items-center gap-1.5">
-                      <button
-                        type="button"
-                        onClick={() => setMuted((v) => !v)}
-                        className="flex h-7 w-7 items-center justify-center rounded-full text-white/85 transition hover:bg-white/15 hover:text-white"
-                        title={muted ? "取消静音 (M)" : "静音 (M)"}
-                      >
-                        {muted || volume === 0 ? (
-                          <VolumeX className="h-4 w-4 text-amber-300" />
-                        ) : (
-                          <Volume2 className="h-4 w-4" />
-                        )}
-                      </button>
-                      <input
-                        type="range"
-                        min={0}
-                        max={1}
-                        step={0.05}
-                        value={muted ? 0 : volume}
-                        onChange={(e) => {
-                          const val = Number(e.target.value);
-                          setVolume(val);
-                          setMuted(val === 0);
-                        }}
-                        className="h-1 w-20 cursor-pointer accent-dy-accent"
-                        title="调节音量"
-                      />
-                    </div>
+                    {!isMobileLandscape && (
+                      <div className="ml-2 flex items-center gap-1.5">
+                        <button
+                          type="button"
+                          onClick={() => setMuted((v) => !v)}
+                          className="flex h-7 w-7 items-center justify-center rounded-full text-white/85 transition hover:bg-white/15 hover:text-white"
+                          title={muted ? "取消静音 (M)" : "静音 (M)"}
+                        >
+                          {muted || volume === 0 ? (
+                            <VolumeX className="h-4 w-4 text-amber-300" />
+                          ) : (
+                            <Volume2 className="h-4 w-4" />
+                          )}
+                        </button>
+                        <input
+                          type="range"
+                          min={0}
+                          max={1}
+                          step={0.05}
+                          value={muted ? 0 : volume}
+                          onChange={(e) => {
+                            const val = Number(e.target.value);
+                            setVolume(val);
+                            setMuted(val === 0);
+                          }}
+                          className="h-1 w-20 cursor-pointer accent-dy-accent"
+                          title="调节音量"
+                        />
+                      </div>
+                    )}
                   </div>
 
                   <div className="flex items-center gap-1.5">
@@ -2001,13 +2517,13 @@ export const FeedView: React.FC<FeedViewProps> = ({
             )
           )}
 
-          {/* 抽屉面板（影院模式靠右侧悬浮卡片，手机上下刷模式底部上滑抽屉） */}
+          {/* 抽屉面板（影院/横屏模式靠右侧悬浮卡片，竖屏上下刷模式底部上滑抽屉） */}
           {activeSheet && (
             <div
               onPointerDown={(e) => e.stopPropagation()}
               onClick={() => setActiveSheet(null)}
               className={`absolute inset-0 z-40 flex bg-black/50 backdrop-blur-[2px] ${
-                isTheater
+                isCinemaLayout
                   ? "items-end justify-end p-4"
                   : "flex-col justify-end"
               }`}
@@ -2015,17 +2531,17 @@ export const FeedView: React.FC<FeedViewProps> = ({
               <div
                 onClick={(e) => e.stopPropagation()}
                 style={
-                  !isTheater
+                  !isCinemaLayout
                     ? { paddingBottom: "calc(16px + var(--dpf-sab, 0px))" }
                     : undefined
                 }
                 className={`overflow-y-auto border border-white/15 bg-[#161823]/95 p-4 text-dy-text shadow-2xl backdrop-blur-xl ${
-                  isTheater
-                    ? "dpf-pop-in max-h-[80%] w-80 max-w-[92vw] rounded-2xl"
+                  isCinemaLayout
+                    ? "dpf-pop-in max-h-[82%] w-80 max-w-[92vw] rounded-2xl"
                     : "dpf-sheet-up max-h-[72%] rounded-t-3xl border-b-0 border-x-0"
                 }`}
               >
-                {!isTheater && (
+                {!isCinemaLayout && (
                   <div className="mx-auto mb-3 h-1 w-10 rounded-full bg-white/20" />
                 )}
 
@@ -2269,7 +2785,25 @@ export const FeedView: React.FC<FeedViewProps> = ({
                         {rotation}°
                       </span>
                     </button>
-                    {!onAndroid && (
+                    {onAndroid ? (
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setActiveSheet(null);
+                          toggleMobileLandscape();
+                        }}
+                        className="flex w-full items-center gap-2.5 rounded-xl bg-dy-card/80 px-3.5 py-2.5 text-xs text-white hover:bg-dy-card"
+                      >
+                        {isMobileLandscape ? (
+                          <Smartphone className="h-4 w-4 text-dy-accent" />
+                        ) : (
+                          <Monitor className="h-4 w-4 text-dy-accent" />
+                        )}
+                        {isMobileLandscape
+                          ? "退出横屏恢复竖屏上下刷"
+                          : "切换横屏全屏播放"}
+                      </button>
+                    ) : (
                       <button
                         type="button"
                         onClick={() => {

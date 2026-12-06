@@ -231,7 +231,17 @@ async fn handle_connection(mut socket: TcpStream, inner: Arc<ProxyInner>) -> Res
         }
 
         if let Ok(resp) = req.send().await {
-            if resp.status().is_success() {
+            let ct_low = resp
+                .headers()
+                .get(reqwest::header::CONTENT_TYPE)
+                .and_then(|v| v.to_str().ok())
+                .unwrap_or("")
+                .to_ascii_lowercase();
+            let bad_non_media = (default_mime.starts_with("video/") || default_mime.starts_with("audio/"))
+                && (ct_low.contains("text/html")
+                    || ct_low.contains("application/json")
+                    || ct_low.contains("text/plain"));
+            if resp.status().is_success() && !bad_non_media {
                 upstream_resp = Some(resp);
                 break;
             }

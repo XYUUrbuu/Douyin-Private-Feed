@@ -120,7 +120,12 @@ class LocalMediaProxy(private val coversDir: File) {
         return try {
             val cm = CookieManager.getInstance()
             val merged = LinkedHashMap<String, String>()
-            for (u in listOf("https://www.douyin.com/", "https://video-web-cn.douyin.com/")) {
+            for (u in listOf(
+                "https://www.douyin.com/",
+                "https://douyin.com/",
+                "https://video-web-cn.douyin.com/",
+                "https://www.iesdouyin.com/"
+            )) {
                 val raw = cm.getCookie(u) ?: continue
                 for (part in raw.split(";")) {
                     val idx = part.indexOf('=')
@@ -249,7 +254,7 @@ class LocalMediaProxy(private val coversDir: File) {
         headOnly: Boolean,
         out: OutputStream
     ) {
-        val liveCookie = entry.cookieHeader ?: collectDouyinCookieHeader()
+        val liveCookie = collectDouyinCookieHeader() ?: entry.cookieHeader
         var chosenResp: Response? = null
 
         for (url in entry.urls) {
@@ -260,7 +265,7 @@ class LocalMediaProxy(private val coversDir: File) {
                 .header("Referer", "https://www.douyin.com/")
                 .header("Accept", "*/*")
 
-            if (!liveCookie.isNullOrEmpty() && host.endsWith("douyin.com")) {
+            if (!liveCookie.isNullOrEmpty() && (host.endsWith("douyin.com") || host.endsWith("iesdouyin.com"))) {
                 builder.header("Cookie", liveCookie)
             }
             if (!rangeHeader.isNullOrEmpty()) {
@@ -269,7 +274,11 @@ class LocalMediaProxy(private val coversDir: File) {
 
             try {
                 val resp = httpClient.newCall(builder.build()).execute()
-                if (resp.isSuccessful) {
+                val rawCt = resp.header("Content-Type")?.lowercase().orEmpty()
+                val isUnexpectedNonMedia =
+                    (entry.defaultMime.startsWith("video/") || entry.defaultMime.startsWith("audio/")) &&
+                        (rawCt.contains("text/html") || rawCt.contains("application/json") || rawCt.contains("text/plain"))
+                if (resp.isSuccessful && !isUnexpectedNonMedia) {
                     chosenResp = resp
                     break
                 } else {
