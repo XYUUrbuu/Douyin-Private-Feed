@@ -93,6 +93,7 @@ interface GalleryViewProps {
   onOpenLogin: () => void;
   onStartFeed: () => void;
   onCacheMissingCovers: () => void;
+  backHandlerRef?: React.MutableRefObject<(() => boolean) | null>;
 }
 
 const PLACEHOLDER_GRADIENTS = [
@@ -181,12 +182,23 @@ export const GalleryView: React.FC<GalleryViewProps> = ({
   onOpenLogin,
   onStartFeed,
   onCacheMissingCovers,
+  backHandlerRef,
 }) => {
-  // 左侧分类树侧边栏开关与折叠状态
-  const [sidebarOpen, setSidebarOpen] = useState(true);
+  // 左侧分类树侧边栏开关（宽屏桌面默认常驻展开，手机端默认收起为抽屉）
+  const [sidebarOpen, setSidebarOpen] = useState(
+    () => (typeof window !== "undefined" ? window.innerWidth >= 768 : true)
+  );
   const [collapsedRootIds, setCollapsedRootIds] = useState<Set<string>>(
     () => new Set()
   );
+
+  // 选中分类时：在窄屏手机上自动收起抽屉，立即呈现筛选结果
+  const selectCategoryAndCloseMobileDrawer = (categoryId: string | null) => {
+    onSelectCategory(categoryId);
+    if (typeof window !== "undefined" && window.innerWidth < 768) {
+      setSidebarOpen(false);
+    }
+  };
 
   // 侧栏内联新建一级分类
   const [creatingRoot, setCreatingRoot] = useState(false);
@@ -254,6 +266,44 @@ export const GalleryView: React.FC<GalleryViewProps> = ({
       window.removeEventListener("keydown", onKeyDown);
     };
   }, [quickAssignMenu, batchTargetMenuOpen, sidebarActionMenu]);
+
+  // Android 返回键在画廊内的逐层收起逻辑（菜单 -> 手机抽屉 -> 批量模式）
+  useEffect(() => {
+    if (!backHandlerRef) return;
+    backHandlerRef.current = () => {
+      if (quickAssignMenu || batchTargetMenuOpen || sidebarActionMenu) {
+        setQuickAssignMenu(null);
+        setBatchTargetMenuOpen(false);
+        setSidebarActionMenu(null);
+        return true;
+      }
+      if (
+        sidebarOpen &&
+        typeof window !== "undefined" &&
+        window.innerWidth < 768
+      ) {
+        setSidebarOpen(false);
+        return true;
+      }
+      if (batchMode) {
+        setBatchMode(false);
+        setBatchSelectedIds(new Set());
+        setBatchTargetMenuOpen(false);
+        return true;
+      }
+      return false;
+    };
+    return () => {
+      backHandlerRef.current = null;
+    };
+  }, [
+    backHandlerRef,
+    quickAssignMenu,
+    batchTargetMenuOpen,
+    sidebarActionMenu,
+    sidebarOpen,
+    batchMode,
+  ]);
 
   // 退出批量模式时清空已选集合
   const toggleBatchMode = () => {
@@ -496,69 +546,109 @@ export const GalleryView: React.FC<GalleryViewProps> = ({
 
   return (
     <div className="flex h-full flex-col bg-dy-bg text-dy-text">
-      {/* 精简顶部栏（单行清爽布局） */}
-      <header className="flex h-14 shrink-0 items-center justify-between gap-3 border-b border-white/[0.06] bg-[#141621] px-4">
-        <div className="flex min-w-0 items-center gap-2.5">
-          <button
-            type="button"
-            onClick={() => setSidebarOpen((v) => !v)}
-            className="flex h-8 w-8 shrink-0 items-center justify-center rounded-lg text-dy-muted transition hover:bg-white/[0.07] hover:text-white"
-            title={sidebarOpen ? "收起左侧分类栏" : "展开左侧分类栏"}
-          >
-            {sidebarOpen ? (
-              <PanelLeftClose className="h-4 w-4" />
-            ) : (
-              <PanelLeft className="h-4 w-4" />
-            )}
-          </button>
+      {/* 精简顶部栏（桌面端单行清爽布局；手机端自动适配两行零溢出） */}
+      <header className="dpf-safe-top-padded flex shrink-0 flex-col gap-2 border-b border-white/[0.06] bg-[#141621] px-3 pb-2.5 md:h-14 md:flex-row md:items-center md:justify-between md:gap-3 md:px-4 md:py-0">
+        <div className="flex min-w-0 items-center justify-between gap-2 md:justify-start md:gap-2.5">
+          <div className="flex min-w-0 items-center gap-2">
+            <button
+              type="button"
+              onClick={() => setSidebarOpen((v) => !v)}
+              aria-label={sidebarOpen ? "收起左侧分类栏" : "展开左侧分类栏"}
+              className="flex h-9 w-9 shrink-0 items-center justify-center rounded-lg bg-white/[0.04] text-dy-muted transition hover:bg-white/[0.07] hover:text-white md:h-8 md:w-8 md:bg-transparent"
+              title={sidebarOpen ? "收起左侧分类栏" : "展开左侧分类栏"}
+            >
+              {sidebarOpen ? (
+                <PanelLeftClose className="h-4 w-4" />
+              ) : (
+                <PanelLeft className="h-4 w-4" />
+              )}
+            </button>
 
-          <div className="flex items-center gap-2">
-            <div className="flex h-7 w-7 shrink-0 items-center justify-center rounded-lg bg-dy-accent text-white">
-              <Film className="h-3.5 w-3.5" />
+            <div className="hidden items-center gap-2 sm:flex">
+              <div className="flex h-7 w-7 shrink-0 items-center justify-center rounded-lg bg-dy-accent text-white">
+                <Film className="h-3.5 w-3.5" />
+              </div>
+              <h1 className="text-sm font-semibold tracking-wide text-white">
+                私密作品库
+              </h1>
             </div>
-            <h1 className="hidden text-sm font-semibold tracking-wide text-white sm:block">
-              私密作品库
-            </h1>
+
+            <button
+              type="button"
+              onClick={onStartFeed}
+              disabled={videos.length === 0}
+              className="inline-flex shrink-0 items-center gap-1.5 rounded-full bg-dy-accent px-3 py-1.5 text-xs font-medium text-white transition hover:bg-dy-accent/90 active:scale-[0.98] disabled:opacity-40 md:ml-1 md:px-3.5"
+              title="以紧凑 9:16 手机竖屏窗口连续上下刷"
+            >
+              <Play className="h-3 w-3 fill-current" />
+              <span className="max-w-[118px] truncate sm:max-w-[140px]">
+                {activeCategoryLabel
+                  ? `刷「${activeCategoryLabel}」`
+                  : "进入上下刷"}
+              </span>
+            </button>
+
+            {coverSyncProgress ? (
+              <div className="hidden items-center gap-1.5 rounded-full border border-dy-accent/30 bg-dy-accent/10 px-2.5 py-1 text-[11px] text-dy-text md:inline-flex">
+                <Loader2 className="h-3 w-3 animate-spin text-dy-accent" />
+                缓存封面 {coverSyncProgress.completed}/{coverSyncProgress.total}
+              </div>
+            ) : (
+              missingCoverCount > 0 && (
+                <button
+                  type="button"
+                  onClick={onCacheMissingCovers}
+                  className="hidden items-center gap-1 rounded-full border border-white/[0.08] bg-white/[0.04] px-2.5 py-1 text-[11px] text-dy-muted transition hover:border-dy-accent/50 hover:text-white md:inline-flex"
+                  title="补全尚未缓存到本地的封面图"
+                >
+                  <Download className="h-3 w-3 text-dy-accent" />
+                  补封面 ({missingCoverCount})
+                </button>
+              )
+            )}
           </div>
 
-          <button
-            type="button"
-            onClick={onStartFeed}
-            disabled={videos.length === 0}
-            className="ml-1 inline-flex shrink-0 items-center gap-1.5 rounded-full bg-dy-accent px-3.5 py-1.5 text-xs font-medium text-white transition hover:bg-dy-accent/90 active:scale-[0.98] disabled:opacity-40"
-            title="以紧凑 9:16 手机竖屏窗口连续上下刷"
-          >
-            <Play className="h-3 w-3 fill-current" />
-            <span className="max-w-[140px] truncate">
-              {activeCategoryLabel
-                ? `上下刷「${activeCategoryLabel}」`
-                : "进入上下刷"}
-            </span>
-          </button>
+          {/* 手机端第一行右侧快捷工具按钮 */}
+          <div className="flex shrink-0 items-center gap-1.5 md:hidden">
+            <button
+              type="button"
+              onClick={toggleBatchMode}
+              aria-label={batchMode ? "退出批量归类" : "批量归类"}
+              className={`inline-flex h-8 items-center gap-1 rounded-lg px-2.5 text-[11px] font-medium transition ${
+                batchMode
+                  ? "bg-dy-accent text-white"
+                  : "border border-white/[0.08] bg-white/[0.04] text-dy-text"
+              }`}
+            >
+              <CheckSquare className="h-3.5 w-3.5" />
+              <span>{batchMode ? "完成" : "批量"}</span>
+            </button>
 
-          {coverSyncProgress ? (
-            <div className="hidden items-center gap-1.5 rounded-full border border-dy-accent/30 bg-dy-accent/10 px-2.5 py-1 text-[11px] text-dy-text md:inline-flex">
-              <Loader2 className="h-3 w-3 animate-spin text-dy-accent" />
-              缓存封面 {coverSyncProgress.completed}/{coverSyncProgress.total}
-            </div>
-          ) : (
-            missingCoverCount > 0 && (
-              <button
-                type="button"
-                onClick={onCacheMissingCovers}
-                className="hidden items-center gap-1 rounded-full border border-white/[0.08] bg-white/[0.04] px-2.5 py-1 text-[11px] text-dy-muted transition hover:border-dy-accent/50 hover:text-white md:inline-flex"
-                title="补全尚未缓存到本地的封面图"
-              >
-                <Download className="h-3 w-3 text-dy-accent" />
-                补封面 ({missingCoverCount})
-              </button>
-            )
-          )}
+            <button
+              type="button"
+              onClick={onOpenLogin}
+              aria-label="登录抖音"
+              className="inline-flex h-8 items-center gap-1 rounded-lg border border-white/[0.08] bg-white/[0.04] px-2.5 text-[11px] text-dy-text"
+            >
+              <LogIn className="h-3.5 w-3.5 text-dy-accent" />
+              <span>登录</span>
+            </button>
+
+            <button
+              type="button"
+              onClick={onOpenImport}
+              aria-label="同步与导入"
+              className="inline-flex h-8 items-center gap-1 rounded-lg border border-white/[0.08] bg-white/[0.04] px-2.5 text-[11px] text-dy-text"
+            >
+              <RefreshCw className="h-3.5 w-3.5 text-dy-accent" />
+              <span>同步</span>
+            </button>
+          </div>
         </div>
 
-        {/* 右侧搜索与工具按钮 */}
+        {/* 右侧搜索与桌面工具按钮 */}
         <div className="flex items-center gap-2">
-          <div className="relative w-48 sm:w-64">
+          <div className="relative min-w-0 flex-1 md:w-56 md:flex-none lg:w-64">
             <Search className="pointer-events-none absolute left-3 top-1/2 h-3.5 w-3.5 -translate-y-1/2 text-dy-muted" />
             <input
               type="text"
@@ -571,6 +661,7 @@ export const GalleryView: React.FC<GalleryViewProps> = ({
               <button
                 type="button"
                 onClick={() => onSearchChange("")}
+                aria-label="清空搜索"
                 className="absolute right-2 top-1/2 -translate-y-1/2 text-dy-muted hover:text-white"
               >
                 <X className="h-3.5 w-3.5" />
@@ -578,10 +669,29 @@ export const GalleryView: React.FC<GalleryViewProps> = ({
             )}
           </div>
 
+          {/* 手机端第二行右侧封面缓存入口 */}
+          {coverSyncProgress ? (
+            <div className="inline-flex shrink-0 items-center gap-1 rounded-lg border border-dy-accent/30 bg-dy-accent/10 px-2 py-1 text-[10px] text-dy-text md:hidden">
+              <Loader2 className="h-3 w-3 animate-spin text-dy-accent" />
+              {coverSyncProgress.completed}/{coverSyncProgress.total}
+            </div>
+          ) : (
+            missingCoverCount > 0 && (
+              <button
+                type="button"
+                onClick={onCacheMissingCovers}
+                className="inline-flex shrink-0 items-center gap-1 rounded-lg border border-white/[0.08] bg-white/[0.04] px-2.5 py-1.5 text-[11px] text-dy-muted md:hidden"
+              >
+                <Download className="h-3 w-3 text-dy-accent" />
+                补封面
+              </button>
+            )
+          )}
+
           <button
             type="button"
             onClick={toggleBatchMode}
-            className={`inline-flex shrink-0 items-center gap-1.5 rounded-lg px-3 py-1.5 text-xs font-medium transition ${
+            className={`hidden shrink-0 items-center gap-1.5 rounded-lg px-3 py-1.5 text-xs font-medium transition md:inline-flex ${
               batchMode
                 ? "bg-dy-accent text-white"
                 : "border border-white/[0.08] bg-white/[0.04] text-dy-text hover:bg-white/[0.08]"
@@ -595,7 +705,7 @@ export const GalleryView: React.FC<GalleryViewProps> = ({
           <button
             type="button"
             onClick={onOpenLogin}
-            className="inline-flex shrink-0 items-center gap-1.5 rounded-lg border border-white/[0.08] bg-white/[0.04] px-3 py-1.5 text-xs text-dy-text transition hover:bg-white/[0.08]"
+            className="hidden shrink-0 items-center gap-1.5 rounded-lg border border-white/[0.08] bg-white/[0.04] px-3 py-1.5 text-xs text-dy-text transition hover:bg-white/[0.08] md:inline-flex"
             title="登录抖音以获取私密作品播放权限"
           >
             <LogIn className="h-3.5 w-3.5 text-dy-accent" />
@@ -605,7 +715,7 @@ export const GalleryView: React.FC<GalleryViewProps> = ({
           <button
             type="button"
             onClick={onOpenImport}
-            className="inline-flex shrink-0 items-center gap-1.5 rounded-lg border border-white/[0.08] bg-white/[0.04] px-3 py-1.5 text-xs text-dy-text transition hover:bg-white/[0.08]"
+            className="hidden shrink-0 items-center gap-1.5 rounded-lg border border-white/[0.08] bg-white/[0.04] px-3 py-1.5 text-xs text-dy-text transition hover:bg-white/[0.08] md:inline-flex"
           >
             <RefreshCw className="h-3.5 w-3.5 text-dy-accent" />
             同步 / 导入
@@ -613,10 +723,32 @@ export const GalleryView: React.FC<GalleryViewProps> = ({
         </div>
       </header>
 
-      {/* 主体双栏：左侧极简两级分类树侧边栏 + 右侧视频画廊 */}
-      <div className="flex flex-1 overflow-hidden">
+      {/* 主体双栏：左侧极简两级分类树侧边栏（手机端为平滑遮罩抽屉） + 右侧视频画廊 */}
+      <div className="relative flex flex-1 overflow-hidden">
         {sidebarOpen && (
-          <aside className="flex w-[276px] shrink-0 flex-col border-r border-white/[0.07] bg-gradient-to-b from-[#141724] via-[#10121D] to-[#0D0F18]">
+          <div
+            onClick={() => setSidebarOpen(false)}
+            className="fixed inset-0 z-30 bg-black/60 backdrop-blur-[2px] md:hidden"
+          />
+        )}
+        {sidebarOpen && (
+          <aside className="dpf-safe-top dpf-safe-bottom fixed inset-y-0 left-0 z-40 flex w-[284px] max-w-[84vw] shrink-0 flex-col border-r border-white/[0.07] bg-gradient-to-b from-[#141724] via-[#10121D] to-[#0D0F18] shadow-2xl md:static md:inset-auto md:z-auto md:w-[276px] md:max-w-none md:pt-0 md:pb-0 md:shadow-none">
+            <div className="flex items-center justify-between border-b border-white/[0.06] px-4 py-2.5 md:hidden">
+              <div className="flex items-center gap-2">
+                <div className="flex h-6 w-6 items-center justify-center rounded-lg bg-dy-accent text-white">
+                  <Film className="h-3.5 w-3.5" />
+                </div>
+                <span className="text-xs font-semibold text-white">分类目录</span>
+              </div>
+              <button
+                type="button"
+                onClick={() => setSidebarOpen(false)}
+                aria-label="收起分类抽屉"
+                className="rounded-lg p-1.5 text-dy-muted hover:bg-white/[0.08] hover:text-white"
+              >
+                <X className="h-4 w-4" />
+              </button>
+            </div>
             <nav
               aria-label="分类导航"
               className="flex flex-1 flex-col overflow-hidden"
@@ -632,7 +764,7 @@ export const GalleryView: React.FC<GalleryViewProps> = ({
                   role="radio"
                   aria-checked={selectedCategoryId === null}
                   onClick={() => {
-                    onSelectCategory(null);
+                    selectCategoryAndCloseMobileDrawer(null);
                     onSelectTag(null);
                   }}
                   className={`group relative flex h-[70px] flex-col justify-between rounded-2xl p-3 text-left transition-all duration-150 active:scale-[0.97] ${
@@ -670,7 +802,9 @@ export const GalleryView: React.FC<GalleryViewProps> = ({
                     type="button"
                     role="radio"
                     aria-checked={selectedCategoryId === UNCATEGORIZED_ID}
-                    onClick={() => onSelectCategory(UNCATEGORIZED_ID)}
+                    onClick={() =>
+                      selectCategoryAndCloseMobileDrawer(UNCATEGORIZED_ID)
+                    }
                     className={`group relative flex h-[70px] flex-col justify-between rounded-2xl p-3 text-left transition-all duration-150 active:scale-[0.97] ${
                       selectedCategoryId === UNCATEGORIZED_ID
                         ? "bg-gradient-to-br from-amber-500/[0.22] via-amber-500/[0.12] to-white/[0.04] text-amber-50 ring-1 ring-amber-400/50 shadow-[0_10px_24px_-12px_rgba(251,191,36,0.38),inset_0_1px_0_rgba(255,255,255,0.16)]"
@@ -867,7 +1001,9 @@ export const GalleryView: React.FC<GalleryViewProps> = ({
                               type="button"
                               role="radio"
                               aria-checked={isRootDirectlySelected}
-                              onClick={() => onSelectCategory(root.id)}
+                              onClick={() =>
+                                selectCategoryAndCloseMobileDrawer(root.id)
+                              }
                               className="flex min-w-0 flex-1 items-center gap-2.5 text-left"
                             >
                               <span
@@ -1058,7 +1194,11 @@ export const GalleryView: React.FC<GalleryViewProps> = ({
                                         type="button"
                                         role="radio"
                                         aria-checked={isSubSelected}
-                                        onClick={() => onSelectCategory(sub.id)}
+                                        onClick={() =>
+                                          selectCategoryAndCloseMobileDrawer(
+                                            sub.id
+                                          )
+                                        }
                                         className="flex min-w-0 flex-1 items-center gap-2.5 text-left"
                                       >
                                         <span
@@ -1250,7 +1390,11 @@ export const GalleryView: React.FC<GalleryViewProps> = ({
                                     aria-checked={
                                       selectedCategoryId === subUncatId
                                     }
-                                    onClick={() => onSelectCategory(subUncatId)}
+                                    onClick={() =>
+                                      selectCategoryAndCloseMobileDrawer(
+                                        subUncatId
+                                      )
+                                    }
                                     className={`inline-flex h-7 flex-1 items-center justify-between gap-1.5 rounded-lg px-2.5 text-[11px] font-medium transition active:scale-[0.98] ${
                                       selectedCategoryId === subUncatId
                                         ? "bg-white/[0.16] text-white ring-1 ring-white/35"
@@ -1323,7 +1467,7 @@ export const GalleryView: React.FC<GalleryViewProps> = ({
         {/* 右侧主画廊区域 */}
         <div className="relative flex flex-1 flex-col overflow-hidden bg-dy-bg">
           {/* 内容区简洁上下文栏（面包屑 + 快捷编辑 + 排序） */}
-          <div className="flex shrink-0 flex-wrap items-center justify-between gap-2 border-b border-white/[0.05] px-5 py-2.5">
+          <div className="flex shrink-0 flex-wrap items-center justify-between gap-2 border-b border-white/[0.05] px-3 py-2 sm:px-5 sm:py-2.5">
             <div className="flex min-w-0 items-center gap-2">
               {activeRootCategory ? (
                 <div className="flex min-w-0 items-center gap-1.5 text-xs">
@@ -1474,7 +1618,10 @@ export const GalleryView: React.FC<GalleryViewProps> = ({
           )}
 
           {/* 封面卡片网格 */}
-          <main className="flex-1 overflow-y-auto px-5 py-4 pb-20">
+          <main
+            style={{ paddingBottom: "calc(80px + var(--dpf-sab, 0px))" }}
+            className="flex-1 overflow-y-auto px-2.5 py-3 sm:px-5 sm:py-4"
+          >
             {videos.length === 0 ? (
               <div className="flex h-full flex-col items-center justify-center gap-3 text-center text-dy-muted">
                 <Sparkles className="h-8 w-8 opacity-35" />
@@ -1511,10 +1658,10 @@ export const GalleryView: React.FC<GalleryViewProps> = ({
               </div>
             ) : (
               <div
-                className={`grid gap-x-3.5 gap-y-5 ${
+                className={`grid gap-x-2 gap-y-3.5 sm:gap-x-3.5 sm:gap-y-5 ${
                   sidebarOpen
-                    ? "grid-cols-2 sm:grid-cols-3 md:grid-cols-4 xl:grid-cols-5 2xl:grid-cols-6"
-                    : "grid-cols-2 sm:grid-cols-3 md:grid-cols-4 lg:grid-cols-5 xl:grid-cols-6"
+                    ? "grid-cols-3 sm:grid-cols-3 md:grid-cols-4 xl:grid-cols-5 2xl:grid-cols-6"
+                    : "grid-cols-3 sm:grid-cols-3 md:grid-cols-4 lg:grid-cols-5 xl:grid-cols-6"
                 }`}
               >
                 {videos.map((video, index) => {
@@ -1800,10 +1947,13 @@ export const GalleryView: React.FC<GalleryViewProps> = ({
 
           {/* 画廊底部悬浮「批量归类」操作条 */}
           {batchMode && (
-            <div className="pointer-events-none absolute inset-x-0 bottom-4 z-30 flex justify-center px-4">
+            <div
+              style={{ bottom: "calc(16px + var(--dpf-sab, 0px))" }}
+              className="pointer-events-none absolute inset-x-0 z-30 flex justify-center px-3 sm:px-4"
+            >
               <div
                 onClick={(e) => e.stopPropagation()}
-                className="dpf-pop-in pointer-events-auto relative flex flex-wrap items-center gap-2 rounded-2xl border border-white/[0.12] bg-[#181B28]/95 px-4 py-2.5 text-xs text-white shadow-2xl backdrop-blur-xl"
+                className="dpf-pop-in pointer-events-auto relative flex max-w-full flex-wrap items-center justify-center gap-1.5 rounded-2xl border border-white/[0.12] bg-[#181B28]/95 px-3 py-2 text-xs text-white shadow-2xl backdrop-blur-xl sm:gap-2 sm:px-4 sm:py-2.5"
               >
                 <span className="font-medium">
                   已选{" "}

@@ -2,19 +2,54 @@
 @tailwind components;
 @tailwind utilities;
 
+:root {
+  --dpf-sat: env(safe-area-inset-top, 0px);
+  --dpf-sab: env(safe-area-inset-bottom, 0px);
+  --dpf-sal: env(safe-area-inset-left, 0px);
+  --dpf-sar: env(safe-area-inset-right, 0px);
+}
+
 @layer base {
   html,
   body,
   #root {
     height: 100%;
+    height: 100dvh;
     overflow: hidden;
+    overscroll-behavior: none;
     color-scheme: dark;
+  }
+
+  button,
+  a,
+  [role="button"],
+  [role="radio"] {
+    -webkit-tap-highlight-color: transparent;
   }
 
   :where(a, button, input, select, textarea, [tabindex]):focus-visible {
     outline: 2px solid rgba(254, 44, 85, 0.9);
     outline-offset: 2px;
   }
+}
+
+.dpf-safe-top {
+  padding-top: var(--dpf-sat, env(safe-area-inset-top, 0px));
+}
+
+.dpf-safe-top-padded {
+  padding-top: calc(var(--dpf-sat, env(safe-area-inset-top, 0px)) + 8px);
+}
+
+.dpf-safe-bottom {
+  padding-bottom: var(--dpf-sab, env(safe-area-inset-bottom, 0px));
+}
+
+.dpf-touch-stage {
+  touch-action: none;
+  -webkit-touch-callout: none;
+  -webkit-user-select: none;
+  user-select: none;
 }
 
 /* 自定义深色滚动条 */

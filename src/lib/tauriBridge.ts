@@ -13,28 +13,183 @@ import {
 const LOCAL_STORAGE_KEY = "douyin_private_feed_videos_v1";
 const LOCAL_CATEGORIES_KEY = "douyin_private_feed_categories_v1";
 
-/** 检测当前是否运行在 Tauri 桌面环境中（而非普通浏览器 npm run dev） */
-export function isTauriRuntime(): boolean {
+interface AndroidBridgeApi {
+  invoke: (requestId: string, command: string, argsJson: string) => void;
+}
+
+declare global {
+  interface Window {
+    __DPF_ANDROID__?: AndroidBridgeApi;
+    __DPF_ANDROID_RESOLVE__?: (
+      requestId: string,
+      ok: boolean,
+      payloadJson: string
+    ) => void;
+    __DPF_ANDROID_EMIT__?: (eventName: string, payloadJson: string) => void;
+    __DPF_HANDLE_BACK__?: () => "handled" | "exit";
+    __DPF_PAUSE_MEDIA__?: () => void;
+  }
+}
+
+/** 是否运行在 Windows/桌面 Tauri 环境中 */
+export function isTauriDesktop(): boolean {
   return typeof window !== "undefined" && "__TAURI_INTERNALS__" in window;
 }
 
-/** 将作品的本地封面相对路径（covers/{id}.jpg）解析为 WebView 可直接加载的 asset URL */
+/** 是否运行在 Android 原生客户端壳中 */
+export function isAndroidApp(): boolean {
+  return typeof window !== "undefined" && typeof window.__DPF_ANDROID__?.invoke === "function";
+}
+
+/** 是否运行在任意原生客户端中（Tauri 桌面端或 Android 手机端） */
+export function isTauriRuntime(): boolean {
+  return isTauriDesktop() || isAndroidApp();
+}
+
+// ---------- Android 异步 RPC & 事件分发层 ----------
+let androidReqSeq = 0;
+const androidPending = new Map<
+  string,
+  { resolve: (v: unknown) => void; reject: (err: Error) => void }
+>();
+const androidEventListeners = new Map<string, Set<(payload: unknown) => void>>();
+
+function ensureAndroidHooksInstalled() {
+  if (typeof window === "undefined") return;
+  if (!window.__DPF_ANDROID_RESOLVE__) {
+    window.__DPF_ANDROID_RESOLVE__ = (
+      requestId: string,
+      ok: boolean,
+      payloadJson: string
+    ) => {
+      const pending = androidPending.get(requestId);
+      if (!pending) return;
+      androidPending.delete(requestId);
+      if (!ok) {
+        let msg = payloadJson || "Android 原生调用失败";
+        try {
+          const parsed = JSON.parse(payloadJson);
+          if (typeof parsed === "string") msg = parsed;
+        } catch {
+          // 保留纯文本错误
+        }
+        pending.reject(new Error(msg));
+        return;
+      }
+      if (!payloadJson || payloadJson === "null" || payloadJson === "undefined") {
+        pending.resolve(undefined);
+        return;
+      }
+      try {
+        pending.resolve(JSON.parse(payloadJson));
+      } catch {
+        pending.resolve(payloadJson);
+      }
+    };
+  }
+
+  if (!window.__DPF_ANDROID_EMIT__) {
+    window.__DPF_ANDROID_EMIT__ = (eventName: string, payloadJson: string) => {
+      const listeners = androidEventListeners.get(eventName);
+      if (!listeners || listeners.size === 0) return;
+      let parsed: unknown = payloadJson;
+      try {
+        parsed = JSON.parse(payloadJson);
+      } catch {
+        // 保留原始文本
+      }
+      for (const fn of Array.from(listeners)) {
+        try {
+          fn(parsed);
+        } catch (err) {
+          console.error(`Android event listener error [${eventName}]:`, err);
+        }
+      }
+    };
+  }
+}
+
+function invokeAndroid<T>(
+  command: string,
+  args: Record<string, unknown> = {},
+  timeoutMs = 30000
+): Promise<T> {
+  ensureAndroidHooksInstalled();
+  const bridge = window.__DPF_ANDROID__;
+  if (!bridge) {
+    return Promise.reject(new Error("Android 原生桥未就绪"));
+  }
+  const requestId = `a_${++androidReqSeq}_${Date.now()}`;
+  return new Promise<T>((resolve, reject) => {
+    const timer = window.setTimeout(() => {
+      if (androidPending.delete(requestId)) {
+        reject(new Error(`操作超时：${command}`));
+      }
+    }, timeoutMs);
+
+    androidPending.set(requestId, {
+      resolve: (val) => {
+        window.clearTimeout(timer);
+        resolve(val as T);
+      },
+      reject: (err) => {
+        window.clearTimeout(timer);
+        reject(err);
+      },
+    });
+
+    try {
+      bridge.invoke(requestId, command, JSON.stringify(args));
+    } catch (err) {
+      window.clearTimeout(timer);
+      androidPending.delete(requestId);
+      reject(err instanceof Error ? err : new Error(String(err)));
+    }
+  });
+}
+
+function subscribeAndroidEvent<T>(
+  eventName: string,
+  handler: (payload: T) => void
+): () => void {
+  ensureAndroidHooksInstalled();
+  let set = androidEventListeners.get(eventName);
+  if (!set) {
+    set = new Set();
+    androidEventListeners.set(eventName, set);
+  }
+  const wrapped = (payload: unknown) => handler(payload as T);
+  set.add(wrapped);
+  return () => {
+    set?.delete(wrapped);
+  };
+}
+
+/** 将作品的本地封面相对路径（covers/{id}.jpg）解析为 WebView 可直接加载的 URL */
 export function resolveCoverSrc(
   video: VideoItem,
   dataDir?: string | null
 ): string | undefined {
-  if (video.cover_local && dataDir && isTauriRuntime()) {
+  if (video.cover_local && dataDir) {
     const normalizedRoot = dataDir.replace(/[\\/]+$/, "");
     const normalizedRel = video.cover_local.replace(/^[\\/]+/, "");
-    const fullPath = `${normalizedRoot}/${normalizedRel}`.replace(/\\/g, "/");
-    return convertFileSrc(fullPath);
+    if (isAndroidApp() && /^https?:\/\//i.test(normalizedRoot)) {
+      return `${normalizedRoot}/${normalizedRel}`;
+    }
+    if (isTauriDesktop()) {
+      const fullPath = `${normalizedRoot}/${normalizedRel}`.replace(/\\/g, "/");
+      return convertFileSrc(fullPath);
+    }
   }
   return video.cover_url || undefined;
 }
 
 export async function loadVideos(): Promise<VideoItem[]> {
-  if (isTauriRuntime()) {
+  if (isTauriDesktop()) {
     return await invoke<VideoItem[]>("load_videos");
+  }
+  if (isAndroidApp()) {
+    return await invokeAndroid<VideoItem[]>("load_videos");
   }
   const raw = localStorage.getItem(LOCAL_STORAGE_KEY);
   if (!raw) return [];
@@ -46,16 +201,23 @@ export async function loadVideos(): Promise<VideoItem[]> {
 }
 
 export async function saveVideos(videos: VideoItem[]): Promise<void> {
-  if (isTauriRuntime()) {
+  if (isTauriDesktop()) {
     await invoke("save_videos", { videos });
+    return;
+  }
+  if (isAndroidApp()) {
+    await invokeAndroid<void>("save_videos", { videos });
     return;
   }
   localStorage.setItem(LOCAL_STORAGE_KEY, JSON.stringify(videos));
 }
 
 export async function loadCategories(): Promise<CategoryItem[]> {
-  if (isTauriRuntime()) {
+  if (isTauriDesktop()) {
     return await invoke<CategoryItem[]>("load_categories");
+  }
+  if (isAndroidApp()) {
+    return await invokeAndroid<CategoryItem[]>("load_categories");
   }
   const raw = localStorage.getItem(LOCAL_CATEGORIES_KEY);
   if (!raw) return [];
@@ -69,29 +231,46 @@ export async function loadCategories(): Promise<CategoryItem[]> {
 export async function saveCategories(
   categories: CategoryItem[]
 ): Promise<void> {
-  if (isTauriRuntime()) {
+  if (isTauriDesktop()) {
     await invoke("save_categories", { categories });
+    return;
+  }
+  if (isAndroidApp()) {
+    await invokeAndroid<void>("save_categories", { categories });
     return;
   }
   localStorage.setItem(LOCAL_CATEGORIES_KEY, JSON.stringify(categories));
 }
 
 export async function getDataPaths(): Promise<DataPaths | null> {
-  if (!isTauriRuntime()) return null;
-  return await invoke<DataPaths>("get_data_paths");
+  if (isTauriDesktop()) {
+    return await invoke<DataPaths>("get_data_paths");
+  }
+  if (isAndroidApp()) {
+    return await invokeAndroid<DataPaths>("get_data_paths");
+  }
+  return null;
 }
 
 export async function openDouyinLoginWindow(): Promise<void> {
-  if (isTauriRuntime()) {
+  if (isTauriDesktop()) {
     await invoke("open_douyin_login_window");
+    return;
+  }
+  if (isAndroidApp()) {
+    await invokeAndroid<void>("open_douyin_login_window");
     return;
   }
   window.open("https://www.douyin.com/", "_blank", "noopener,noreferrer");
 }
 
 export async function openDouyinPrivatePage(): Promise<void> {
-  if (isTauriRuntime()) {
+  if (isTauriDesktop()) {
     await invoke("open_douyin_private_page");
+    return;
+  }
+  if (isAndroidApp()) {
+    await invokeAndroid<void>("open_douyin_private_page");
     return;
   }
   window.open(
@@ -102,48 +281,82 @@ export async function openDouyinPrivatePage(): Promise<void> {
 }
 
 export async function extractVideosFromLoginWindow(): Promise<ExtractResult> {
-  if (!isTauriRuntime()) {
-    throw new Error("页面自动提取仅在 Tauri 桌面应用中可用");
+  if (isTauriDesktop()) {
+    return await invoke<ExtractResult>("extract_videos_from_login_window");
   }
-  return await invoke<ExtractResult>("extract_videos_from_login_window");
+  if (isAndroidApp()) {
+    return await invokeAndroid<ExtractResult>(
+      "extract_videos_from_login_window",
+      {},
+      15000
+    );
+  }
+  throw new Error("页面自动提取仅在桌面端或安卓客户端中可用");
 }
 
 export async function downloadCover(
   awemeId: string,
   coverUrl: string
 ): Promise<string> {
-  if (!isTauriRuntime()) {
-    throw new Error("本地封面缓存仅在 Tauri 桌面应用中可用");
+  if (isTauriDesktop()) {
+    return await invoke<string>("download_cover", { awemeId, coverUrl });
   }
-  return await invoke<string>("download_cover", { awemeId, coverUrl });
+  if (isAndroidApp()) {
+    return await invokeAndroid<string>("download_cover", { awemeId, coverUrl });
+  }
+  throw new Error("本地封面缓存仅在客户端中可用");
 }
 
 export async function downloadCoversBatch(
   items: CoverTask[]
 ): Promise<CoverBatchResult> {
-  if (!isTauriRuntime()) {
-    return { downloaded: [], failed: [], skipped: 0 };
+  if (isTauriDesktop()) {
+    return await invoke<CoverBatchResult>("download_covers_batch", { items });
   }
-  return await invoke<CoverBatchResult>("download_covers_batch", { items });
+  if (isAndroidApp()) {
+    return await invokeAndroid<CoverBatchResult>(
+      "download_covers_batch",
+      { items },
+      180000
+    );
+  }
+  return { downloaded: [], failed: [], skipped: 0 };
 }
 
 export async function listenCoverProgress(
   handler: (event: CoverProgressEvent) => void
 ): Promise<UnlistenFn> {
-  if (!isTauriRuntime()) {
-    return () => {};
+  if (isTauriDesktop()) {
+    return await listen<CoverProgressEvent>("cover-download-progress", (e) => {
+      handler(e.payload);
+    });
   }
-  return await listen<CoverProgressEvent>("cover-download-progress", (e) => {
-    handler(e.payload);
-  });
+  if (isAndroidApp()) {
+    return subscribeAndroidEvent<CoverProgressEvent>(
+      "cover-download-progress",
+      handler
+    );
+  }
+  return () => {};
+}
+
+export function listenAndroidExtractResult(
+  handler: (result: ExtractResult) => void
+): () => void {
+  if (!isAndroidApp()) return () => {};
+  return subscribeAndroidEvent<ExtractResult>("android-extract-result", handler);
 }
 
 export async function openVideoWindow(
   awemeId: string,
   title: string
 ): Promise<void> {
-  if (isTauriRuntime()) {
+  if (isTauriDesktop()) {
     await invoke("open_video_window", { awemeId, title });
+    return;
+  }
+  if (isAndroidApp()) {
+    await invokeAndroid<void>("open_video_window", { awemeId, title });
     return;
   }
   window.open(
@@ -161,7 +374,17 @@ export interface FeedBounds {
 }
 
 export interface FeedPlayerEvent {
-  action: "next" | "prev" | "escape" | "ended" | "playing" | "paused" | "muted" | "unmuted" | "ready" | string;
+  action:
+    | "next"
+    | "prev"
+    | "escape"
+    | "ended"
+    | "playing"
+    | "paused"
+    | "muted"
+    | "unmuted"
+    | "ready"
+    | string;
 }
 
 export async function mountFeedPlayer(
@@ -170,7 +393,7 @@ export async function mountFeedPlayer(
   loopSingle: boolean,
   muted: boolean
 ): Promise<void> {
-  if (!isTauriRuntime()) return;
+  if (!isTauriDesktop()) return;
   await invoke("mount_feed_player", {
     awemeId,
     x: bounds.x,
@@ -183,7 +406,7 @@ export async function mountFeedPlayer(
 }
 
 export async function updateFeedPlayerBounds(bounds: FeedBounds): Promise<void> {
-  if (!isTauriRuntime()) return;
+  if (!isTauriDesktop()) return;
   await invoke("update_feed_player_bounds", {
     x: bounds.x,
     y: bounds.y,
@@ -193,7 +416,7 @@ export async function updateFeedPlayerBounds(bounds: FeedBounds): Promise<void> 
 }
 
 export async function hideFeedPlayer(): Promise<void> {
-  if (!isTauriRuntime()) return;
+  if (!isTauriDesktop()) return;
   await invoke("hide_feed_player");
 }
 
@@ -201,24 +424,24 @@ export async function setFeedPlayerOptions(
   loopSingle: boolean,
   muted: boolean
 ): Promise<void> {
-  if (!isTauriRuntime()) return;
+  if (!isTauriDesktop()) return;
   await invoke("set_feed_player_options", { loopSingle, muted });
 }
 
 export async function toggleFeedPlayerPlay(): Promise<void> {
-  if (!isTauriRuntime()) return;
+  if (!isTauriDesktop()) return;
   await invoke("toggle_feed_player_play");
 }
 
 export async function reloadFeedPlayer(): Promise<void> {
-  if (!isTauriRuntime()) return;
+  if (!isTauriDesktop()) return;
   await invoke("reload_feed_player");
 }
 
 export async function listenFeedPlayerEvent(
   handler: (event: FeedPlayerEvent) => void
 ): Promise<UnlistenFn> {
-  if (!isTauriRuntime()) {
+  if (!isTauriDesktop()) {
     return () => {};
   }
   return await listen<FeedPlayerEvent>("feed-player-event", (e) => {
@@ -243,18 +466,30 @@ export async function resolveVideoMedia(
   awemeId: string,
   forceRefresh = false
 ): Promise<ResolvedMedia> {
-  if (!isTauriRuntime()) {
-    throw new Error("原生视频流解析仅在桌面客户端中可用");
+  if (isTauriDesktop()) {
+    return await invoke<ResolvedMedia>("resolve_video_media", {
+      awemeId,
+      forceRefresh,
+    });
   }
-  return await invoke<ResolvedMedia>("resolve_video_media", {
-    awemeId,
-    forceRefresh,
-  });
+  if (isAndroidApp()) {
+    return await invokeAndroid<ResolvedMedia>(
+      "resolve_video_media",
+      { awemeId, forceRefresh },
+      25000
+    );
+  }
+  throw new Error("原生视频流解析仅在桌面端或安卓客户端中可用");
 }
 
 export async function prefetchVideoMedia(awemeId: string): Promise<void> {
-  if (!isTauriRuntime()) return;
-  await invoke("prefetch_video_media", { awemeId });
+  if (isTauriDesktop()) {
+    await invoke("prefetch_video_media", { awemeId });
+    return;
+  }
+  if (isAndroidApp()) {
+    await invokeAndroid<void>("prefetch_video_media", { awemeId }, 20000);
+  }
 }
 
 export type WindowMode = "gallery" | "feed" | "theater";
@@ -263,10 +498,62 @@ export async function setWindowMode(
   mode: WindowMode,
   videoSize?: { width: number; height: number } | null
 ): Promise<void> {
-  if (!isTauriRuntime()) return;
+  if (!isTauriDesktop()) return;
   await invoke("set_window_mode", {
     mode,
     videoWidth: videoSize?.width ?? null,
     videoHeight: videoSize?.height ?? null,
   });
+}
+
+/** 保持 Android 播放视频时屏幕常亮（桌面端静默忽略） */
+export async function setKeepScreenOn(keepOn: boolean): Promise<void> {
+  if (!isAndroidApp()) return;
+  try {
+    await invokeAndroid<void>("set_keep_screen_on", { keepOn }, 5000);
+  } catch {
+    // 忽略非关键错误
+  }
+}
+
+/** 跨平台可靠复制文本 */
+export async function copyTextReliable(text: string): Promise<boolean> {
+  if (isAndroidApp()) {
+    try {
+      await invokeAndroid<void>("copy_text", { text }, 5000);
+      return true;
+    } catch {
+      return false;
+    }
+  }
+  try {
+    await navigator.clipboard.writeText(text);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+/** 导出备份 JSON：Android 写入系统下载目录，桌面/浏览器触发本地文件保存 */
+export async function exportBackupJson(
+  filename: string,
+  content: string
+): Promise<string> {
+  if (isAndroidApp()) {
+    return await invokeAndroid<string>(
+      "export_backup_json",
+      { filename, content },
+      15000
+    );
+  }
+  const blob = new Blob([content], { type: "application/json;charset=utf-8" });
+  const url = URL.createObjectURL(blob);
+  const a = document.createElement("a");
+  a.href = url;
+  a.download = filename;
+  document.body.appendChild(a);
+  a.click();
+  document.body.removeChild(a);
+  window.setTimeout(() => URL.revokeObjectURL(url), 1000);
+  return filename;
 }

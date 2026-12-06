@@ -6,7 +6,10 @@ import { CategoryModal } from "./components/CategoryModal";
 import { MOCK_VIDEOS } from "./data/mockVideos";
 import {
   downloadCoversBatch,
+  exportBackupJson,
   getDataPaths,
+  isAndroidApp,
+  listenAndroidExtractResult,
   listenCoverProgress,
   loadCategories,
   loadVideos,
@@ -21,6 +24,7 @@ import {
   CategoryItem,
   CoverTask,
   DataPaths,
+  ExtractResult,
   getCategoryDisplayName,
   getDirectOnlyCategoryVideoSet,
   getEffectiveCategoryVideoSet,
@@ -57,7 +61,10 @@ export default function App() {
 
   // 弹窗、封面缓存进度与提示状态
   const [isImportOpen, setIsImportOpen] = useState(false);
+  const [androidExtractPayload, setAndroidExtractPayload] =
+    useState<ExtractResult | null>(null);
   const [isCategoryModalOpen, setIsCategoryModalOpen] = useState(false);
+  const childBackHandlerRef = useRef<(() => boolean) | null>(null);
   const [categoryModalInitialId, setCategoryModalInitialId] = useState<
     string | null
   >(null);
@@ -126,6 +133,42 @@ export default function App() {
       unlisten?.();
     };
   }, []);
+
+  // 监听 Android 内置抖音浏览器底部「一键提取并导入」推送结果
+  useEffect(() => {
+    const unlisten = listenAndroidExtractResult((res) => {
+      setAndroidExtractPayload(res);
+      setIsImportOpen(true);
+    });
+    return unlisten;
+  }, []);
+
+  // 统一处理 Android 物理返回键 / 全面屏侧滑返回手势
+  useEffect(() => {
+    window.__DPF_HANDLE_BACK__ = () => {
+      if (isImportOpen) {
+        setIsImportOpen(false);
+        return "handled";
+      }
+      if (isCategoryModalOpen) {
+        setIsCategoryModalOpen(false);
+        setCategoryModalCreateParentId(null);
+        return "handled";
+      }
+      if (childBackHandlerRef.current && childBackHandlerRef.current()) {
+        return "handled";
+      }
+      if (viewMode === "feed") {
+        setViewMode("gallery");
+        setPlaybackQueueIds(null);
+        return "handled";
+      }
+      return "exit";
+    };
+    return () => {
+      delete window.__DPF_HANDLE_BACK__;
+    };
+  }, [isImportOpen, isCategoryModalOpen, viewMode]);
 
   // 自动在画廊模式、紧凑 9:16 竖屏上下刷模式、大屏横屏影院模式之间切换窗口尺寸（打开弹窗时临时恢复画廊宽屏）
   useEffect(() => {
@@ -628,9 +671,149 @@ export default function App() {
     }
   };
 
+  // 导出跨设备（电脑 ↔ 安卓）完整 JSON 备份（视频索引 + 两级分类 + 标签 + 备注 + 旋转角度）
+  const handleExportBackup = async () => {
+    const cleanVideos = (isDemoMode ? [] : videosRef.current).map((v) => {
+      const { cover_local: _ignored, ...rest } = v;
+      return rest;
+    });
+    const payload = {
+      version: 1,
+      app: "douyin-private-feed",
+      exported_at: new Date().toISOString(),
+      videos: cleanVideos,
+      categories: categoriesRef.current,
+    };
+    const now = new Date();
+    const stamp = `${now.getFullYear()}${String(now.getMonth() + 1).padStart(
+      2,
+      "0"
+    )}${String(now.getDate()).padStart(2, "0")}-${String(
+      now.getHours()
+    ).padStart(2, "0")}${String(now.getMinutes()).padStart(2, "0")}`;
+    const filename = `douyin-private-backup-${stamp}.json`;
+    try {
+      const savedLocation = await exportBackupJson(
+        filename,
+        JSON.stringify(payload, null, 2)
+      );
+      showToast(
+        `已导出备份（${cleanVideos.length} 条视频，${categoriesRef.current.length} 个分类）：${savedLocation}`
+      );
+    } catch (err) {
+      showToast(`导出备份失败: ${String(err)}`, "error");
+    }
+  };
+
+  // 导入跨设备 JSON 备份（兼容完整备份文件、原始 videos.json 或 categories.json）
+  const handleImportBackup = (
+    incomingVideos: VideoItem[] | null,
+    incomingCategories: CategoryItem[] | null,
+    replaceCategories = false
+  ) => {
+    let importedVideoCount = 0;
+    let importedCatCount = 0;
+    let mergedVideosForCache: VideoItem[] | null = null;
+
+    if (incomingVideos && incomingVideos.length > 0) {
+      const base = isDemoMode ? [] : videosRef.current;
+      const byId = new Map(base.map((v) => [v.aweme_id, v]));
+      const added: VideoItem[] = [];
+
+      for (const raw of incomingVideos) {
+        const id = String(raw.aweme_id || "").trim();
+        if (!/^\d{15,22}$/.test(id)) continue;
+        const existing = byId.get(id);
+        const normalized: VideoItem = {
+          aweme_id: id,
+          title: String(raw.title || `私密作品 ${id.slice(-6)}`),
+          cover_url: raw.cover_url || existing?.cover_url,
+          cover_local: existing?.cover_local,
+          badge: raw.badge ?? existing?.badge,
+          tags: Array.isArray(raw.tags)
+            ? Array.from(new Set([...(existing?.tags || []), ...raw.tags]))
+            : existing?.tags || [],
+          is_favorite: Boolean(raw.is_favorite ?? existing?.is_favorite ?? false),
+          view_count: Math.max(Number(raw.view_count || 0), existing?.view_count || 0),
+          created_at: raw.created_at || existing?.created_at || new Date().toISOString(),
+          note: raw.note ?? existing?.note,
+          rotation: raw.rotation ?? existing?.rotation,
+        };
+        if (existing) {
+          byId.set(id, normalized);
+        } else {
+          added.push(normalized);
+        }
+        importedVideoCount += 1;
+      }
+
+      const merged = [...added, ...Array.from(byId.values())];
+      persistVideos(merged, false);
+      mergedVideosForCache = merged;
+    }
+
+    if (incomingCategories && incomingCategories.length > 0) {
+      // 清洗并校验两级分类约束
+      const validIncoming = incomingCategories
+        .filter((c) => c && typeof c.id === "string" && typeof c.name === "string")
+        .map((c) => ({
+          id: c.id.trim(),
+          name: c.name.trim(),
+          color: c.color || "rose",
+          video_ids: Array.isArray(c.video_ids)
+            ? Array.from(new Set(c.video_ids.map((x) => String(x))))
+            : [],
+          created_at: c.created_at || new Date().toISOString(),
+          ...(c.parent_id && c.parent_id.trim() && c.parent_id !== c.id
+            ? { parent_id: c.parent_id.trim() }
+            : {}),
+        }))
+        .filter((c) => c.id && c.name);
+
+      const mergedCats: CategoryItem[] = replaceCategories
+        ? []
+        : [...categoriesRef.current];
+      const catById = new Map(mergedCats.map((c) => [c.id, c]));
+
+      for (const c of validIncoming) {
+        const prev = catById.get(c.id);
+        if (prev) {
+          catById.set(c.id, {
+            ...prev,
+            name: c.name,
+            color: c.color,
+            parent_id: c.parent_id,
+            video_ids: Array.from(new Set([...prev.video_ids, ...c.video_ids])),
+          });
+        } else {
+          catById.set(c.id, c);
+        }
+        importedCatCount += 1;
+      }
+
+      const allMerged = Array.from(catById.values());
+      const rootSet = new Set(allMerged.filter((c) => !c.parent_id).map((c) => c.id));
+      const sanitized = allMerged.map((c) =>
+        c.parent_id && !rootSet.has(c.parent_id)
+          ? { ...c, parent_id: undefined }
+          : c
+      );
+      persistCategories(sanitized);
+    }
+
+    const parts: string[] = [];
+    if (importedVideoCount > 0) parts.push(`${importedVideoCount} 条视频`);
+    if (importedCatCount > 0) parts.push(`${importedCatCount} 个分类`);
+    showToast(parts.length > 0 ? `备份恢复成功：已导入 ${parts.join("、")}` : "未在文件中找到有效数据");
+
+    if (mergedVideosForCache) {
+      void runCoverCache(mergedVideosForCache);
+    }
+  };
+
   const handleSelectVideo = (index: number) => {
     setPlaybackQueueIds(filteredVideos.map((v) => v.aweme_id));
-    setPlayerMode("theater");
+    setPlayerMode(isAndroidApp() ? "feed" : "theater");
     setCurrentIndex(index);
     setViewMode("feed");
   };
@@ -704,6 +887,7 @@ export default function App() {
           onOpenLogin={handleOpenLoginWindow}
           onStartFeed={handleStartFeed}
           onCacheMissingCovers={() => void runCoverCache(videos)}
+          backHandlerRef={childBackHandlerRef}
         />
       ) : (
         <FeedView
@@ -733,14 +917,21 @@ export default function App() {
           onRecordView={handleRecordView}
           onOpenPlayerWindow={handleOpenPlayerWindow}
           onNotify={showToast}
+          backHandlerRef={childBackHandlerRef}
         />
       )}
 
       <ImportModal
         isOpen={isImportOpen}
         existingIds={existingIdSet}
+        totalVideosCount={isDemoMode ? 0 : videos.length}
+        totalCategoriesCount={categories.length}
+        externalExtractResult={androidExtractPayload}
+        onConsumeExternalExtract={() => setAndroidExtractPayload(null)}
         onClose={() => setIsImportOpen(false)}
         onImport={handleImportVideos}
+        onExportBackup={handleExportBackup}
+        onImportBackup={handleImportBackup}
       />
 
       <CategoryModal

@@ -6,7 +6,17 @@ dist-ssr/
 # Tauri / Rust
 src-tauri/target/
 src-tauri/gen/
-app/
+/app/
+
+# Android build artifacts & local signing secrets
+android/.gradle/
+android/build/
+android/app/build/
+android/local.properties
+android/signing.properties
+android/*.jks
+android/*.keystore
+android/app/src/main/assets/www/
 
 # Local user data & cover cache (never commit personal data)
 data/

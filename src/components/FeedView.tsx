@@ -36,12 +36,15 @@ import {
   X,
 } from "lucide-react";
 import {
+  copyTextReliable,
   hideFeedPlayer,
+  isAndroidApp,
   isTauriRuntime,
   prefetchVideoMedia,
   ResolvedMedia,
   resolveCoverSrc,
   resolveVideoMedia,
+  setKeepScreenOn,
   setWindowMode,
 } from "../lib/tauriBridge";
 import {
@@ -79,6 +82,7 @@ interface FeedViewProps {
   onRecordView: (awemeId: string) => void;
   onOpenPlayerWindow: (video: VideoItem) => void;
   onNotify: (message: string, type?: "info" | "error") => void;
+  backHandlerRef?: React.MutableRefObject<(() => boolean) | null>;
 }
 
 interface HeartBurst {
@@ -118,9 +122,11 @@ export const FeedView: React.FC<FeedViewProps> = ({
   onRecordView,
   onOpenPlayerWindow,
   onNotify,
+  backHandlerRef,
 }) => {
   const inTauri = isTauriRuntime();
-  const isTheater = playerMode === "theater";
+  const onAndroid = isAndroidApp();
+  const isTheater = playerMode === "theater" && !onAndroid;
   const currentVideo = videos[currentIndex];
 
   // 影院横屏模式 HUD 自动隐藏状态（播放中鼠标静止 2.4 秒后自动隐去，保持画面纯净）
@@ -393,7 +399,8 @@ export const FeedView: React.FC<FeedViewProps> = ({
           if (resolveSeqRef.current !== seq) return;
           setIsResolving(false);
           setMedia(null);
-          setMediaError(String(err));
+          const msg = err instanceof Error ? err.message : String(err);
+          setMediaError(msg.replace(/^Error:\s*/i, ""));
         });
     },
     [currentVideo?.aweme_id, inTauri, videos, currentIndex, randomNext]
@@ -442,6 +449,45 @@ export const FeedView: React.FC<FeedViewProps> = ({
       audioRef.current?.pause();
     }
   }, [isObstructed]);
+
+  // Android 生命周期钩子：切后台自动暂停媒体，播放中保持屏幕常亮，返回键优先收起底部抽屉
+  useEffect(() => {
+    window.__DPF_PAUSE_MEDIA__ = () => {
+      videoRef.current?.pause();
+      audioRef.current?.pause();
+    };
+    return () => {
+      delete window.__DPF_PAUSE_MEDIA__;
+      setKeepScreenOn(false).catch(() => {});
+    };
+  }, []);
+
+  useEffect(() => {
+    if (!onAndroid) return;
+    setKeepScreenOn(isPlaying && !isObstructed && !mediaError).catch(() => {});
+  }, [onAndroid, isPlaying, isObstructed, mediaError]);
+
+  useEffect(() => {
+    if (!backHandlerRef) return;
+    backHandlerRef.current = () => {
+      if (activeSheet) {
+        setActiveSheet(null);
+        return true;
+      }
+      if (showVolumeSlider) {
+        setShowVolumeSlider(false);
+        return true;
+      }
+      if (cleanMode) {
+        setCleanMode(false);
+        return true;
+      }
+      return false;
+    };
+    return () => {
+      backHandlerRef.current = null;
+    };
+  }, [backHandlerRef, activeSheet, showVolumeSlider, cleanMode]);
 
   // 同步音量、静音与倍速到原生 <video> / <audio>
   const effectiveRate = isHoldSpeeding ? 2 : playbackRate;
@@ -972,7 +1018,8 @@ export const FeedView: React.FC<FeedViewProps> = ({
             onPointerMove={handleStagePointerMove}
             onPointerUp={handleStagePointerUp}
             onPointerCancel={handleStagePointerCancel}
-            className={`relative h-full w-full cursor-pointer overflow-hidden bg-black ${slideAnimClass}`}
+            onContextMenu={(e) => e.preventDefault()}
+            className={`dpf-touch-stage relative h-full w-full cursor-pointer overflow-hidden bg-black ${slideAnimClass}`}
           >
             {/* 可旋转媒体承载层（仅旋转画面本身，保证所有操作控件始终正向） */}
             <div style={rotatedMediaStyle} className="relative bg-black">
@@ -1152,9 +1199,9 @@ export const FeedView: React.FC<FeedViewProps> = ({
               <div
                 onPointerDown={(e) => e.stopPropagation()}
                 onClick={(e) => e.stopPropagation()}
-                className="absolute inset-0 z-20 flex flex-col items-center justify-center bg-black/75 px-6 text-center backdrop-blur-sm"
+                className="absolute inset-0 z-[25] flex flex-col items-center justify-center bg-black/80 px-7 text-center backdrop-blur-md"
               >
-                <p className="text-xs leading-relaxed text-white/90">
+                <p className="max-w-xs text-xs leading-relaxed text-white/90">
                   {mediaError || "当前为浏览器预览模式，请使用桌面应用观看私密视频流"}
                 </p>
                 <div className="mt-4 flex flex-wrap items-center justify-center gap-2">
@@ -1184,7 +1231,7 @@ export const FeedView: React.FC<FeedViewProps> = ({
                     className="inline-flex items-center gap-1.5 rounded-full bg-white/15 px-3.5 py-2 text-xs text-white transition hover:bg-white/25"
                   >
                     <ExternalLink className="h-3.5 w-3.5" />
-                    独立窗口打开
+                    {onAndroid ? "内置浏览器打开" : "独立窗口打开"}
                   </button>
                 </div>
               </div>
@@ -1201,7 +1248,10 @@ export const FeedView: React.FC<FeedViewProps> = ({
 
             {/* 长按 2.0x 倍速提示胶囊 */}
             {isHoldSpeeding && (
-              <div className="pointer-events-none absolute left-1/2 top-14 z-30 -translate-x-1/2">
+              <div
+                style={{ top: "calc(56px + var(--dpf-sat, 0px))" }}
+                className="pointer-events-none absolute left-1/2 z-30 -translate-x-1/2"
+              >
                 <div className="inline-flex items-center gap-1.5 rounded-full bg-black/65 px-3.5 py-1 text-xs font-medium text-white shadow-lg backdrop-blur-md">
                   <FastForward className="h-3.5 w-3.5 text-dy-accent" />
                   2.0x 倍速播放中
@@ -1233,7 +1283,7 @@ export const FeedView: React.FC<FeedViewProps> = ({
                 controlsHoveredRef.current = false;
                 wakeHud();
               }}
-              className={`pointer-events-none absolute inset-x-0 top-0 z-20 flex items-center justify-between gap-3 bg-gradient-to-b from-black/80 via-black/40 to-transparent px-4 pb-8 pt-3.5 transition-opacity duration-200 ${
+              className={`pointer-events-none absolute inset-x-0 top-0 z-30 flex items-center justify-between gap-3 bg-gradient-to-b from-black/80 via-black/40 to-transparent px-4 pb-8 pt-3.5 transition-opacity duration-200 ${
                 cleanMode || !hudVisible
                   ? "opacity-0 hover:opacity-100"
                   : "opacity-100"
@@ -1291,7 +1341,8 @@ export const FeedView: React.FC<FeedViewProps> = ({
           ) : (
             <div
               onPointerDown={(e) => e.stopPropagation()}
-              className={`pointer-events-none absolute inset-x-0 top-0 z-20 flex items-center justify-between bg-gradient-to-b from-black/70 via-black/30 to-transparent px-3.5 pb-6 pt-3.5 transition-opacity duration-200 ${
+              style={{ paddingTop: "calc(14px + var(--dpf-sat, 0px))" }}
+              className={`pointer-events-none absolute inset-x-0 top-0 z-30 flex items-center justify-between bg-gradient-to-b from-black/70 via-black/30 to-transparent px-3.5 pb-6 transition-opacity duration-200 ${
                 cleanMode ? "opacity-0 hover:opacity-100" : "opacity-100"
               }`}
             >
@@ -1433,7 +1484,8 @@ export const FeedView: React.FC<FeedViewProps> = ({
           {!isTheater && !cleanMode && (
             <div
               onPointerDown={(e) => e.stopPropagation()}
-              className="absolute bottom-16 right-2.5 z-20 flex flex-col items-center gap-2.5"
+              style={{ bottom: "calc(68px + var(--dpf-sab, 0px))" }}
+              className="absolute right-2.5 z-20 flex flex-col items-center gap-2.5"
             >
               {/* 收藏 */}
               <button
@@ -1593,7 +1645,8 @@ export const FeedView: React.FC<FeedViewProps> = ({
           {!isTheater && !cleanMode && (
             <div
               onPointerDown={(e) => e.stopPropagation()}
-              className="pointer-events-none absolute inset-x-0 bottom-0 z-10 bg-gradient-to-t from-black/85 via-black/45 to-transparent px-4 pb-6 pt-16 pr-16"
+              style={{ paddingBottom: "calc(28px + var(--dpf-sab, 0px))" }}
+              className="pointer-events-none absolute inset-x-0 bottom-0 z-10 bg-gradient-to-t from-black/85 via-black/45 to-transparent px-4 pt-16 pr-16"
             >
               {/* 所属分类与标签胶囊 */}
               {(currentVideoCategoryBadges.length > 0 ||
@@ -1908,7 +1961,8 @@ export const FeedView: React.FC<FeedViewProps> = ({
                 onPointerLeave={() => {
                   if (!isScrubbing) setHoverScrubTime(null);
                 }}
-                className="group/scrub absolute inset-x-0 bottom-0 z-30 flex h-5 cursor-pointer items-end px-3 pb-1.5"
+                style={{ bottom: "var(--dpf-sab, 0px)", touchAction: "none" }}
+                className="group/scrub absolute inset-x-0 z-30 flex h-7 cursor-pointer items-end px-3 pb-2"
               >
                 {/* 悬停 / 拖拽时的时间气泡 */}
                 {(isScrubbing || hoverScrubTime !== null) && (
@@ -1960,10 +2014,15 @@ export const FeedView: React.FC<FeedViewProps> = ({
             >
               <div
                 onClick={(e) => e.stopPropagation()}
+                style={
+                  !isTheater
+                    ? { paddingBottom: "calc(16px + var(--dpf-sab, 0px))" }
+                    : undefined
+                }
                 className={`overflow-y-auto border border-white/15 bg-[#161823]/95 p-4 text-dy-text shadow-2xl backdrop-blur-xl ${
                   isTheater
                     ? "dpf-pop-in max-h-[80%] w-80 max-w-[92vw] rounded-2xl"
-                    : "dpf-sheet-up max-h-[68%] rounded-t-3xl border-b-0 border-x-0"
+                    : "dpf-sheet-up max-h-[72%] rounded-t-3xl border-b-0 border-x-0"
                 }`}
               >
                 {!isTheater && (
@@ -2210,23 +2269,25 @@ export const FeedView: React.FC<FeedViewProps> = ({
                         {rotation}°
                       </span>
                     </button>
-                    <button
-                      type="button"
-                      onClick={() => {
-                        setActiveSheet(null);
-                        onChangePlayerMode(isTheater ? "feed" : "theater");
-                      }}
-                      className="flex w-full items-center gap-2.5 rounded-xl bg-dy-card/80 px-3.5 py-2.5 text-xs text-white hover:bg-dy-card"
-                    >
-                      {isTheater ? (
-                        <Smartphone className="h-4 w-4 text-dy-accent" />
-                      ) : (
-                        <Monitor className="h-4 w-4 text-dy-accent" />
-                      )}
-                      {isTheater
-                        ? "切换为紧凑手机竖屏上下刷"
-                        : "切换为大屏横屏自适应播放"}
-                    </button>
+                    {!onAndroid && (
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setActiveSheet(null);
+                          onChangePlayerMode(isTheater ? "feed" : "theater");
+                        }}
+                        className="flex w-full items-center gap-2.5 rounded-xl bg-dy-card/80 px-3.5 py-2.5 text-xs text-white hover:bg-dy-card"
+                      >
+                        {isTheater ? (
+                          <Smartphone className="h-4 w-4 text-dy-accent" />
+                        ) : (
+                          <Monitor className="h-4 w-4 text-dy-accent" />
+                        )}
+                        {isTheater
+                          ? "切换为紧凑手机竖屏上下刷"
+                          : "切换为大屏横屏自适应播放"}
+                      </button>
+                    )}
                     <button
                       type="button"
                       onClick={() => {
@@ -2241,9 +2302,10 @@ export const FeedView: React.FC<FeedViewProps> = ({
                     <button
                       type="button"
                       onClick={() => {
-                        navigator.clipboard
-                          ?.writeText(getDouyinVideoUrl(currentVideo.aweme_id))
-                          .then(() => onNotify("已复制作品链接"))
+                        copyTextReliable(getDouyinVideoUrl(currentVideo.aweme_id))
+                          .then((ok) => {
+                            if (ok) onNotify("已复制作品链接");
+                          })
                           .catch(() => {});
                         setActiveSheet(null);
                       }}
@@ -2261,7 +2323,7 @@ export const FeedView: React.FC<FeedViewProps> = ({
                       className="flex w-full items-center gap-2.5 rounded-xl bg-dy-card/80 px-3.5 py-2.5 text-xs text-white hover:bg-dy-card"
                     >
                       <ExternalLink className="h-4 w-4 text-dy-muted" />
-                      在独立抖音窗口打开原页
+                      {onAndroid ? "在内置浏览器打开原页" : "在独立抖音窗口打开原页"}
                     </button>
                   </div>
                 )}

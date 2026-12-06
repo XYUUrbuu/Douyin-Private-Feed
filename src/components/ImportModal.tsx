@@ -1,22 +1,26 @@
-import React, { useMemo, useState } from "react";
+import React, { useEffect, useMemo, useRef, useState } from "react";
 import {
+  AlertTriangle,
   CheckSquare,
   Download,
   ExternalLink,
+  FileJson,
   Film,
   Loader2,
   Plus,
   RefreshCw,
   Square,
+  Upload,
   X,
-  AlertTriangle,
 } from "lucide-react";
 import {
   extractVideosFromLoginWindow,
+  isAndroidApp,
   isTauriRuntime,
   openDouyinPrivatePage,
 } from "../lib/tauriBridge";
 import {
+  CategoryItem,
   extractAwemeId,
   ExtractedVideo,
   ExtractResult,
@@ -26,17 +30,33 @@ import {
 interface ImportModalProps {
   isOpen: boolean;
   existingIds: Set<string>;
+  totalVideosCount?: number;
+  totalCategoriesCount?: number;
+  externalExtractResult?: ExtractResult | null;
+  onConsumeExternalExtract?: () => void;
   onClose: () => void;
   onImport: (newItems: VideoItem[], autoCacheCovers?: boolean) => void;
+  onExportBackup?: () => Promise<void> | void;
+  onImportBackup?: (
+    videos: VideoItem[] | null,
+    categories: CategoryItem[] | null,
+    replaceCategories?: boolean
+  ) => void;
 }
 
-type ImportTab = "sync" | "manual";
+type ImportTab = "sync" | "backup" | "manual";
 
 export const ImportModal: React.FC<ImportModalProps> = ({
   isOpen,
   existingIds,
+  totalVideosCount = 0,
+  totalCategoriesCount = 0,
+  externalExtractResult,
+  onConsumeExternalExtract,
   onClose,
   onImport,
+  onExportBackup,
+  onImportBackup,
 }) => {
   const [activeTab, setActiveTab] = useState<ImportTab>(
     isTauriRuntime() ? "sync" : "manual"
@@ -54,6 +74,29 @@ export const ImportModal: React.FC<ImportModalProps> = ({
   const [syncError, setSyncError] = useState<string | null>(null);
   const [extractResult, setExtractResult] = useState<ExtractResult | null>(null);
   const [selectedIds, setSelectedIds] = useState<Set<string>>(new Set());
+
+  // 跨设备备份迁移状态
+  const [backupPasteText, setBackupPasteText] = useState("");
+  const [backupError, setBackupError] = useState<string | null>(null);
+  const [isExporting, setIsExporting] = useState(false);
+  const fileInputRef = useRef<HTMLInputElement | null>(null);
+
+  // 接收来自 Android 内置抖音浏览器底部「一键提取并导入」的直接推送
+  useEffect(() => {
+    if (!isOpen || !externalExtractResult) return;
+    setActiveTab("sync");
+    setExtractResult(externalExtractResult);
+    if (externalExtractResult.items.length === 0) {
+      setSyncError(
+        "当前页面未检测到作品卡片。请在内置抖音页登录并切换到「我的 → 作品 → 私密作品」，向下滑动加载后再点底部提取。"
+      );
+      setSelectedIds(new Set());
+    } else {
+      setSyncError(null);
+      setSelectedIds(new Set(externalExtractResult.items.map((i) => i.aweme_id)));
+    }
+    onConsumeExternalExtract?.();
+  }, [isOpen, externalExtractResult, onConsumeExternalExtract]);
 
   const newOnlyCount = useMemo(() => {
     if (!extractResult) return 0;
@@ -93,7 +136,6 @@ export const ImportModal: React.FC<ImportModalProps> = ({
         );
         setSelectedIds(new Set());
       } else {
-        // 默认选中全部提取出的条目（已存在的导入时会自动保留原有标签/收藏并刷新缺失封面）
         setSelectedIds(new Set(res.items.map((i) => i.aweme_id)));
       }
     } catch (err) {
@@ -202,58 +244,155 @@ export const ImportModal: React.FC<ImportModalProps> = ({
     onClose();
   };
 
+  const applyBackupJsonText = (rawJson: string) => {
+    setBackupError(null);
+    if (!onImportBackup) return;
+    try {
+      const parsed = JSON.parse(rawJson.trim());
+      if (Array.isArray(parsed)) {
+        if (parsed.length === 0) {
+          setBackupError("JSON 数组为空，未找到可导入的数据");
+          return;
+        }
+        const first = parsed[0];
+        if (first && typeof first === "object" && "aweme_id" in first) {
+          onImportBackup(parsed as VideoItem[], null, false);
+          setBackupPasteText("");
+          onClose();
+          return;
+        }
+        if (first && typeof first === "object" && "video_ids" in first) {
+          onImportBackup(null, parsed as CategoryItem[], false);
+          setBackupPasteText("");
+          onClose();
+          return;
+        }
+        setBackupError("无法识别数组格式：请导入备份文件、videos.json 或 categories.json");
+        return;
+      }
+
+      if (parsed && typeof parsed === "object") {
+        const vids = Array.isArray(parsed.videos)
+          ? (parsed.videos as VideoItem[])
+          : null;
+        const cats = Array.isArray(parsed.categories)
+          ? (parsed.categories as CategoryItem[])
+          : null;
+        if ((!vids || vids.length === 0) && (!cats || cats.length === 0)) {
+          setBackupError("备份文件中未包含有效的 videos 或 categories 字段");
+          return;
+        }
+        onImportBackup(vids, cats, false);
+        setBackupPasteText("");
+        onClose();
+        return;
+      }
+
+      setBackupError("JSON 格式无效");
+    } catch (err) {
+      setBackupError(`解析 JSON 失败：${String(err)}`);
+    }
+  };
+
+  const handleBackupFilePicked = (e: React.ChangeEvent<HTMLInputElement>) => {
+    const file = e.target.files?.[0];
+    e.target.value = "";
+    if (!file) return;
+    const reader = new FileReader();
+    reader.onload = () => {
+      applyBackupJsonText(String(reader.result || ""));
+    };
+    reader.onerror = () => {
+      setBackupError("读取所选文件失败");
+    };
+    reader.readAsText(file, "utf-8");
+  };
+
+  const handleExportClick = async () => {
+    if (!onExportBackup) return;
+    setBackupError(null);
+    setIsExporting(true);
+    try {
+      await onExportBackup();
+    } finally {
+      setIsExporting(false);
+    }
+  };
+
+  const android = isAndroidApp();
+
   return (
-    <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/75 p-4 backdrop-blur-sm">
-      <div className="flex max-h-[88vh] w-full max-w-2xl flex-col overflow-hidden rounded-2xl border border-dy-border bg-dy-surface shadow-2xl">
+    <div
+      onClick={onClose}
+      className="fixed inset-0 z-50 flex items-center justify-center bg-black/75 p-3 backdrop-blur-sm sm:p-4"
+    >
+      <div
+        onClick={(e) => e.stopPropagation()}
+        className="flex max-h-[92vh] w-full max-w-2xl flex-col overflow-hidden rounded-2xl border border-dy-border bg-dy-surface shadow-2xl"
+      >
         {/* 头部与 Tab 切换 */}
-        <div className="flex shrink-0 items-center justify-between border-b border-dy-border/80 px-5 py-4">
-          <div>
-            <h2 className="text-base font-semibold text-dy-text">
+        <div className="flex shrink-0 items-center justify-between border-b border-dy-border/80 px-4 py-3.5 sm:px-5 sm:py-4">
+          <div className="min-w-0 pr-2">
+            <h2 className="text-sm font-semibold text-dy-text sm:text-base">
               同步 / 导入抖音私密作品
             </h2>
-            <p className="mt-0.5 text-xs text-dy-muted">
+            <p className="mt-0.5 text-[11px] text-dy-muted sm:text-xs">
               本地仅保存轻索引和封面缩略图，绝不下载视频本体
             </p>
           </div>
           <button
+            type="button"
             onClick={onClose}
+            aria-label="关闭导入弹窗"
             className="rounded-lg p-1.5 text-dy-muted transition hover:bg-dy-card hover:text-dy-text"
           >
             <X className="h-5 w-5" />
           </button>
         </div>
 
-        {/* Tab 栏 */}
-        <div className="flex shrink-0 gap-2 border-b border-dy-border/60 bg-dy-bg/40 px-5 py-2.5">
+        {/* Tab 栏（手机端三等分零裁切，桌面端自适应横向胶囊） */}
+        <div className="grid shrink-0 grid-cols-3 gap-1.5 border-b border-dy-border/60 bg-dy-bg/40 px-3.5 py-2.5 sm:flex sm:gap-2 sm:px-5">
           <button
             type="button"
             onClick={() => setActiveTab("sync")}
-            className={`rounded-lg px-3.5 py-1.5 text-xs font-medium transition ${
+            className={`rounded-lg px-2.5 py-1.5 text-center text-xs font-medium transition sm:px-3.5 ${
               activeTab === "sync"
                 ? "bg-dy-accent text-white shadow-sm"
                 : "bg-dy-card/70 text-dy-muted hover:text-dy-text"
             }`}
           >
-            从抖音私密页同步（推荐）
+            同步私密页
+          </button>
+          <button
+            type="button"
+            onClick={() => setActiveTab("backup")}
+            className={`inline-flex items-center justify-center gap-1 rounded-lg px-2.5 py-1.5 text-xs font-medium transition sm:px-3.5 ${
+              activeTab === "backup"
+                ? "bg-dy-accent text-white shadow-sm"
+                : "bg-dy-card/70 text-dy-muted hover:text-dy-text"
+            }`}
+          >
+            <FileJson className="h-3.5 w-3.5 shrink-0" />
+            <span>备份迁移</span>
           </button>
           <button
             type="button"
             onClick={() => setActiveTab("manual")}
-            className={`rounded-lg px-3.5 py-1.5 text-xs font-medium transition ${
+            className={`rounded-lg px-2.5 py-1.5 text-center text-xs font-medium transition sm:px-3.5 ${
               activeTab === "manual"
                 ? "bg-dy-accent text-white shadow-sm"
                 : "bg-dy-card/70 text-dy-muted hover:text-dy-text"
             }`}
           >
-            手动粘贴链接 / ID
+            手动导入
           </button>
         </div>
 
         {activeTab === "sync" ? (
-          <div className="flex flex-1 flex-col overflow-hidden p-5">
+          <div className="flex flex-1 flex-col overflow-hidden p-4 sm:p-5">
             {/* 两步操作条 */}
-            <div className="rounded-xl border border-dy-border/80 bg-dy-bg/70 p-4">
-              <div className="flex flex-wrap items-center gap-2.5">
+            <div className="rounded-xl border border-dy-border/80 bg-dy-bg/70 p-3.5 sm:p-4">
+              <div className="flex flex-wrap items-center gap-2">
                 <button
                   type="button"
                   onClick={handleOpenPrivatePage}
@@ -287,13 +426,16 @@ export const ImportModal: React.FC<ImportModalProps> = ({
                 <li>
                   • 点「打开抖音私密页」后会自动尝试切到
                   <span className="text-dy-text">「我的 → 作品 → 私密作品 🔒」</span>
-                  （如未自动切换，请手动点一下「私密作品」子标签）。
+                  （如未登录可先在内置页面用验证码/密码登录）。
                 </li>
                 <li>
-                  • 手动向下滚动直到加载完你的 200+ 条私密作品（后台会自动被动记录滚过的私密列表，不受虚拟滚动影响，也不发额外爬虫请求）。
+                  • 手动向下滚动直到加载完你的私密作品（后台会自动被动记录滚过的私密列表，不发额外爬虫请求）。
                 </li>
                 <li>
-                  • 滚完后回到这里点击「提取当前已加载作品」，确认无误后一键入库并自动缓存本地封面图。
+                  •{" "}
+                  {android
+                    ? "滚完后直接点击内置页面底部的「提取并导入」，即可回到这里确认入库并自动缓存封面。"
+                    : "滚完后回到这里点击「提取当前已加载作品」，确认无误后一键入库并自动缓存本地封面图。"}
                 </li>
               </ol>
             </div>
@@ -402,13 +544,13 @@ export const ImportModal: React.FC<ImportModalProps> = ({
                   })}
                 </div>
 
-                <div className="mt-3 flex flex-wrap items-center justify-between gap-3">
+                <div className="mt-3 flex flex-wrap items-center justify-between gap-2.5">
                   <input
                     type="text"
                     value={syncTag}
                     onChange={(e) => setSyncTag(e.target.value)}
                     placeholder="可选：为新增作品统一打标签（空格分隔）"
-                    className="min-w-[220px] flex-1 rounded-lg border border-dy-border bg-dy-bg px-3 py-2 text-xs text-dy-text placeholder:text-dy-muted/60 focus:border-dy-accent focus:outline-none"
+                    className="min-w-[180px] flex-1 rounded-lg border border-dy-border bg-dy-bg px-3 py-2 text-xs text-dy-text placeholder:text-dy-muted/60 focus:border-dy-accent focus:outline-none"
                   />
 
                   <div className="flex items-center gap-2">
@@ -433,8 +575,104 @@ export const ImportModal: React.FC<ImportModalProps> = ({
               </div>
             )}
           </div>
+        ) : activeTab === "backup" ? (
+          <div className="flex-1 space-y-4 overflow-y-auto p-4 sm:p-5">
+            <div className="rounded-xl border border-dy-border/80 bg-dy-bg/70 p-4">
+              <div className="flex flex-wrap items-center justify-between gap-3">
+                <div>
+                  <h3 className="text-xs font-semibold text-white">
+                    导出完整数据备份（含两级分类、标签、备注与旋转角度）
+                  </h3>
+                  <p className="mt-1 text-[11px] text-dy-muted">
+                    当前库：{totalVideosCount} 条视频 · {totalCategoriesCount} 个分类。导出单个
+                    JSON 文件后，发到手机或电脑即可一键恢复全部整理成果。
+                  </p>
+                </div>
+                <button
+                  type="button"
+                  onClick={handleExportClick}
+                  disabled={isExporting || (totalVideosCount === 0 && totalCategoriesCount === 0)}
+                  className="inline-flex shrink-0 items-center gap-1.5 rounded-lg border border-white/15 bg-dy-card px-3.5 py-2 text-xs font-medium text-white transition hover:border-dy-accent/60 hover:bg-dy-accent/15 disabled:opacity-40"
+                >
+                  {isExporting ? (
+                    <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                  ) : (
+                    <Download className="h-3.5 w-3.5 text-dy-accent" />
+                  )}
+                  导出 JSON 备份
+                </button>
+              </div>
+            </div>
+
+            <div className="rounded-xl border border-dy-border/80 bg-dy-bg/70 p-4 space-y-3">
+              <div className="flex flex-wrap items-center justify-between gap-3">
+                <div>
+                  <h3 className="text-xs font-semibold text-white">
+                    从 JSON 备份文件导入 / 恢复
+                  </h3>
+                  <p className="mt-1 text-[11px] text-dy-muted">
+                    支持本应用导出的完整备份文件，也直接兼容电脑端{" "}
+                    <code className="text-white/80">videos.json</code> 或{" "}
+                    <code className="text-white/80">categories.json</code>。
+                  </p>
+                </div>
+
+                <input
+                  ref={fileInputRef}
+                  type="file"
+                  accept=".json,application/json,text/plain"
+                  onChange={handleBackupFilePicked}
+                  className="hidden"
+                />
+                <button
+                  type="button"
+                  onClick={() => fileInputRef.current?.click()}
+                  className="inline-flex shrink-0 items-center gap-1.5 rounded-lg bg-dy-accent px-4 py-2 text-xs font-medium text-white transition hover:bg-dy-accent/90 active:scale-95"
+                >
+                  <Upload className="h-3.5 w-3.5" />
+                  选择 JSON 文件导入
+                </button>
+              </div>
+
+              <div className="border-t border-white/[0.06] pt-3">
+                <label className="mb-1.5 block text-[11px] text-dy-muted">
+                  或直接粘贴备份 JSON 内容：
+                </label>
+                <textarea
+                  rows={4}
+                  value={backupPasteText}
+                  onChange={(e) => {
+                    setBackupPasteText(e.target.value);
+                    setBackupError(null);
+                  }}
+                  placeholder='{"videos": [...], "categories": [...]}'
+                  className="w-full rounded-xl border border-dy-border bg-dy-surface p-2.5 font-mono text-[11px] text-dy-text placeholder:text-dy-muted/50 focus:border-dy-accent focus:outline-none"
+                />
+                <div className="mt-2 flex justify-end">
+                  <button
+                    type="button"
+                    disabled={!backupPasteText.trim()}
+                    onClick={() => applyBackupJsonText(backupPasteText)}
+                    className="inline-flex items-center gap-1.5 rounded-lg bg-white/10 px-3.5 py-1.5 text-xs font-medium text-white transition hover:bg-dy-accent disabled:opacity-35"
+                  >
+                    解析并恢复粘贴内容
+                  </button>
+                </div>
+              </div>
+            </div>
+
+            {backupError && (
+              <div className="flex items-start gap-2 rounded-xl border border-rose-500/30 bg-rose-950/40 px-3.5 py-2.5 text-xs text-rose-200">
+                <AlertTriangle className="mt-0.5 h-4 w-4 shrink-0 text-rose-400" />
+                <span>{backupError}</span>
+              </div>
+            )}
+          </div>
         ) : (
-          <form onSubmit={handleManualSubmit} className="space-y-3.5 p-5">
+          <form
+            onSubmit={handleManualSubmit}
+            className="flex-1 space-y-3.5 overflow-y-auto p-4 sm:p-5"
+          >
             <div>
               <label className="mb-1.5 block text-xs font-medium text-dy-text">
                 视频链接 / 作品 ID（每行一条）

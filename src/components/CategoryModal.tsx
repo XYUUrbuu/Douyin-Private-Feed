@@ -130,6 +130,11 @@ export const CategoryModal: React.FC<CategoryModalProps> = ({
     openUp: boolean;
   } | null>(null);
 
+  // 窄屏手机端在「分类列表」与「勾选视频」两页之间切换
+  const [mobilePane, setMobilePane] = useState<"categories" | "videos">(
+    "categories"
+  );
+
   const subCreateFormRef = useRef<HTMLFormElement | null>(null);
 
   useEffect(() => {
@@ -193,6 +198,9 @@ export const CategoryModal: React.FC<CategoryModalProps> = ({
     setVideoSearch("");
     setEditingId(null);
     setCreatingRoot(rootCategories.length === 0);
+    setMobilePane(
+      initialCategoryId && !initialCreateParentId ? "videos" : "categories"
+    );
 
     if (
       initialCreateParentId &&
@@ -503,29 +511,32 @@ export const CategoryModal: React.FC<CategoryModalProps> = ({
     >
       <div
         onClick={(e) => e.stopPropagation()}
-        className="dpf-pop-in flex h-[88vh] w-full max-w-6xl flex-col overflow-hidden rounded-2xl border border-white/[0.1] bg-[#141621] shadow-2xl"
+        className="dpf-pop-in flex h-[92vh] w-full max-w-6xl flex-col overflow-hidden rounded-2xl border border-white/[0.1] bg-[#141621] shadow-2xl sm:h-[88vh]"
       >
         {/* 精简顶栏（单行，零噪音） */}
-        <div className="flex shrink-0 items-center justify-between border-b border-white/[0.07] px-5 py-3">
-          <div className="flex items-center gap-2.5">
-            <SlidersHorizontal className="h-4 w-4 text-dy-accent" />
-            <h2 className="text-sm font-semibold text-white">管理分类与视频</h2>
-            <span className="rounded bg-white/[0.06] px-2 py-0.5 text-[10px] text-dy-muted">
+        <div className="flex shrink-0 items-center justify-between border-b border-white/[0.07] px-4 py-3 sm:px-5">
+          <div className="flex min-w-0 items-center gap-2">
+            <SlidersHorizontal className="h-4 w-4 shrink-0 text-dy-accent" />
+            <h2 className="truncate text-sm font-semibold text-white">
+              管理分类与视频
+            </h2>
+            <span className="hidden rounded bg-white/[0.06] px-2 py-0.5 text-[10px] text-dy-muted sm:inline-block">
               最多两级 · 自动保存
             </span>
           </div>
 
-          <div className="flex items-center gap-2">
+          <div className="flex shrink-0 items-center gap-2">
             <button
               type="button"
               onClick={onClose}
-              className="rounded-lg bg-dy-accent px-4 py-1.5 text-xs font-medium text-white transition hover:bg-dy-accent/90"
+              className="rounded-lg bg-dy-accent px-3.5 py-1.5 text-xs font-medium text-white transition hover:bg-dy-accent/90 sm:px-4"
             >
               完成
             </button>
             <button
               type="button"
               onClick={onClose}
+              aria-label="关闭分类管理"
               className="flex h-8 w-8 items-center justify-center rounded-lg text-dy-muted transition hover:bg-white/[0.07] hover:text-white"
               title="关闭 (Esc)"
             >
@@ -534,9 +545,41 @@ export const CategoryModal: React.FC<CategoryModalProps> = ({
           </div>
         </div>
 
+        {/* 手机端双视图切换条（桌面端 md+ 自动隐藏并排展示） */}
+        <div className="grid shrink-0 grid-cols-2 gap-1.5 border-b border-white/[0.06] bg-[#10121D] p-2 md:hidden">
+          <button
+            type="button"
+            onClick={() => setMobilePane("categories")}
+            className={`rounded-xl py-2 text-xs font-medium transition ${
+              mobilePane === "categories"
+                ? "bg-dy-accent text-white shadow"
+                : "bg-white/[0.04] text-dy-muted"
+            }`}
+          >
+            分类列表 ({rootCategories.length})
+          </button>
+          <button
+            type="button"
+            onClick={() => setMobilePane("videos")}
+            className={`truncate rounded-xl px-2 py-2 text-xs font-medium transition ${
+              mobilePane === "videos"
+                ? "bg-dy-accent text-white shadow"
+                : "bg-white/[0.04] text-dy-muted"
+            }`}
+          >
+            {activeCategory
+              ? `勾选「${activeCategory.name}」(${activeVideoSet.size})`
+              : "勾选分类视频"}
+          </button>
+        </div>
+
         {/* 主体：左侧暗曜集合卡片栏 + 右侧大视野封面勾选网格 */}
         <div className="flex flex-1 overflow-hidden">
-          <aside className="flex w-[276px] shrink-0 flex-col border-r border-white/[0.07] bg-gradient-to-b from-[#131623] via-[#10121D] to-[#0D0F18]">
+          <aside
+            className={`${
+              mobilePane === "categories" ? "flex" : "hidden"
+            } w-full shrink-0 flex-col border-r border-white/[0.07] bg-gradient-to-b from-[#131623] via-[#10121D] to-[#0D0F18] md:flex md:w-[276px]`}
+          >
             <div className="flex items-center justify-between border-b border-white/[0.06] px-4 py-3">
               <div className="flex items-center gap-1.5">
                 <span className="text-[11px] font-semibold tracking-wider text-white/50">
@@ -988,7 +1031,11 @@ export const CategoryModal: React.FC<CategoryModalProps> = ({
           </aside>
 
           {/* 右侧：干净大视野封面勾选区 */}
-          <section className="flex flex-1 flex-col overflow-hidden bg-dy-bg">
+          <section
+            className={`${
+              mobilePane === "videos" ? "flex" : "hidden"
+            } flex-1 flex-col overflow-hidden bg-dy-bg md:flex`}
+          >
             {!activeCategory ? (
               <div className="flex flex-1 flex-col items-center justify-center px-6 text-center text-dy-muted">
                 <FolderPlus className="mb-2.5 h-8 w-8 opacity-35" />

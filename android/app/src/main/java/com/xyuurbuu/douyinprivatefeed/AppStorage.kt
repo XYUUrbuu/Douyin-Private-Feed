@@ -1,0 +1,265 @@
+package com.xyuurbuu.douyinprivatefeed
+
+import android.content.ContentValues
+import android.content.Context
+import android.os.Build
+import android.os.Environment
+import android.provider.MediaStore
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.async
+import kotlinx.coroutines.awaitAll
+import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.sync.Semaphore
+import kotlinx.coroutines.sync.withPermit
+import kotlinx.coroutines.withContext
+import okhttp3.OkHttpClient
+import okhttp3.Request
+import org.json.JSONArray
+import org.json.JSONObject
+import java.io.File
+import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicInteger
+
+class AppStorage(private val context: Context) {
+    val dataDir: File = context.filesDir
+    val videosFile: File = File(dataDir, "videos.json")
+    val categoriesFile: File = File(dataDir, "categories.json")
+    val coversDir: File = File(dataDir, "covers").apply { mkdirs() }
+
+    private val fileLock = Any()
+
+    private val httpClient: OkHttpClient = OkHttpClient.Builder()
+        .connectTimeout(10, TimeUnit.SECONDS)
+        .readTimeout(15, TimeUnit.SECONDS)
+        .followRedirects(true)
+        .followSslRedirects(true)
+        .build()
+
+    fun sanitizeAwemeId(raw: String): String {
+        val trimmed = raw.trim()
+        if (trimmed.isEmpty() || !trimmed.all { it in '0'..'9' }) {
+            throw IllegalArgumentException("无效的作品 ID: $raw")
+        }
+        return trimmed
+    }
+
+    fun loadVideosJson(): String = synchronized(fileLock) {
+        if (!videosFile.exists()) return "[]"
+        val raw = videosFile.readText(Charsets.UTF_8)
+        val arr = try {
+            JSONArray(raw)
+        } catch (_: Exception) {
+            return "[]"
+        }
+        // 自动校验本地封面是否存在，避免缓存被清理后出现失效路径
+        for (i in 0 until arr.length()) {
+            val obj = arr.optJSONObject(i) ?: continue
+            val awemeId = obj.optString("aweme_id", "").trim()
+            val localRel = obj.optString("cover_local", "").trim()
+            if (localRel.isNotEmpty()) {
+                val target = File(dataDir, localRel.removePrefix("/"))
+                if (!target.exists() || target.length() < 256) {
+                    obj.remove("cover_local")
+                }
+            } else if (awemeId.isNotEmpty() && awemeId.all { it in '0'..'9' }) {
+                val candidate = File(coversDir, "$awemeId.jpg")
+                if (candidate.exists() && candidate.length() >= 256) {
+                    obj.put("cover_local", "covers/$awemeId.jpg")
+                }
+            }
+        }
+        arr.toString()
+    }
+
+    fun saveVideosJson(videosArray: JSONArray) = synchronized(fileLock) {
+        atomicWrite(videosFile, videosArray.toString(2))
+    }
+
+    fun loadCategoriesJson(): String = synchronized(fileLock) {
+        if (!categoriesFile.exists()) return "[]"
+        val raw = categoriesFile.readText(Charsets.UTF_8)
+        try {
+            JSONArray(raw).toString()
+        } catch (_: Exception) {
+            "[]"
+        }
+    }
+
+    fun saveCategoriesJson(categoriesArray: JSONArray) = synchronized(fileLock) {
+        val cleaned = JSONArray()
+        val rootIds = HashSet<String>()
+
+        // 第一遍：清理非法/自指 parent_id，收集所有一级分类 ID
+        val normalizedList = ArrayList<JSONObject>(categoriesArray.length())
+        for (i in 0 until categoriesArray.length()) {
+            val obj = categoriesArray.optJSONObject(i) ?: continue
+            val id = obj.optString("id", "").trim()
+            if (id.isEmpty()) continue
+            val copy = JSONObject(obj.toString())
+            val parentRaw = if (copy.isNull("parent_id")) "" else copy.optString("parent_id", "").trim()
+            if (parentRaw.isEmpty() || parentRaw == id) {
+                copy.remove("parent_id")
+                rootIds.add(id)
+            } else {
+                copy.put("parent_id", parentRaw)
+            }
+            normalizedList.add(copy)
+        }
+
+        // 第二遍：严格校验最多两级分类
+        for (obj in normalizedList) {
+            val parentId = if (obj.isNull("parent_id")) "" else obj.optString("parent_id", "").trim()
+            if (parentId.isNotEmpty() && !rootIds.contains(parentId)) {
+                throw IllegalArgumentException("最多支持两级分类，不能在二级分类下继续新建子分类")
+            }
+            cleaned.put(obj)
+        }
+
+        atomicWrite(categoriesFile, cleaned.toString(2))
+    }
+
+    suspend fun downloadSingleCover(awemeId: String, coverUrl: String): Pair<String, Boolean> =
+        withContext(Dispatchers.IO) {
+            val cleanId = sanitizeAwemeId(awemeId)
+            val relPath = "covers/$cleanId.jpg"
+            val dest = File(coversDir, "$cleanId.jpg")
+            if (dest.exists() && dest.length() > 512) {
+                return@withContext relPath to true
+            }
+
+            val trimmedUrl = coverUrl.trim()
+            if (!trimmedUrl.startsWith("http://") && !trimmedUrl.startsWith("https://")) {
+                throw IllegalArgumentException("封面地址不是有效的 HTTP(S) 链接")
+            }
+
+            val req = Request.Builder()
+                .url(trimmedUrl)
+                .header("User-Agent", DouyinScripts.DOUYIN_DESKTOP_UA)
+                .header("Referer", "https://www.douyin.com/")
+                .header("Accept", "image/avif,image/webp,image/apng,image/*,*/*;q=0.8")
+                .build()
+
+            httpClient.newCall(req).execute().use { resp ->
+                if (!resp.isSuccessful) {
+                    throw IllegalStateException("封面下载返回 HTTP ${resp.code}")
+                }
+                val bytes = resp.body?.bytes() ?: throw IllegalStateException("封面响应体为空")
+                if (bytes.size < 256) {
+                    throw IllegalStateException("封面文件内容异常偏小")
+                }
+                val tmp = File(coversDir, "$cleanId.jpg.tmp")
+                tmp.writeBytes(bytes)
+                if (dest.exists()) dest.delete()
+                if (!tmp.renameTo(dest)) {
+                    dest.writeBytes(bytes)
+                    tmp.delete()
+                }
+            }
+            relPath to false
+        }
+
+    suspend fun downloadCoversBatch(
+        tasks: List<Pair<String, String>>,
+        onProgress: (completed: Int, total: Int, awemeId: String, ok: Boolean) -> Unit
+    ): JSONObject = coroutineScope {
+        val total = tasks.size
+        val downloaded = JSONArray()
+        val failed = JSONArray()
+        val skipped = AtomicInteger(0)
+        if (total == 0) {
+            return@coroutineScope JSONObject().apply {
+                put("downloaded", downloaded)
+                put("failed", failed)
+                put("skipped", 0)
+            }
+        }
+
+        val sem = Semaphore(4)
+        val doneCounter = AtomicInteger(0)
+        val results = tasks.map { (id, url) ->
+            async(Dispatchers.IO) {
+                sem.withPermit {
+                    val outcome = runCatching { downloadSingleCover(id, url) }
+                    val done = doneCounter.incrementAndGet()
+                    onProgress(done, total, id, outcome.isSuccess)
+                    id to outcome
+                }
+            }
+        }.awaitAll()
+
+        for ((id, outcome) in results) {
+            outcome.onSuccess { (relPath, wasSkipped) ->
+                if (wasSkipped) skipped.incrementAndGet()
+                downloaded.put(
+                    JSONObject().apply {
+                        put("aweme_id", id)
+                        put("cover_local", relPath)
+                    }
+                )
+            }.onFailure {
+                failed.put(id)
+            }
+        }
+
+        JSONObject().apply {
+            put("downloaded", downloaded)
+            put("failed", failed)
+            put("skipped", skipped.get())
+        }
+    }
+
+    suspend fun exportBackupJson(filename: String, content: String): String =
+        withContext(Dispatchers.IO) {
+            val safeName = filename.replace(Regex("[^a-zA-Z0-9._-]"), "_")
+                .ifBlank { "douyin-private-backup.json" }
+
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                val values = ContentValues().apply {
+                    put(MediaStore.Downloads.DISPLAY_NAME, safeName)
+                    put(MediaStore.Downloads.MIME_TYPE, "application/json")
+                    put(
+                        MediaStore.Downloads.RELATIVE_PATH,
+                        Environment.DIRECTORY_DOWNLOADS + "/DouyinPrivateFeed"
+                    )
+                    put(MediaStore.Downloads.IS_PENDING, 1)
+                }
+                val resolver = context.contentResolver
+                val uri = resolver.insert(MediaStore.Downloads.EXTERNAL_CONTENT_URI, values)
+                    ?: throw IllegalStateException("无法在系统下载目录创建备份文件")
+                try {
+                    resolver.openOutputStream(uri)?.use { out ->
+                        out.write(content.toByteArray(Charsets.UTF_8))
+                        out.flush()
+                    } ?: throw IllegalStateException("无法写入备份输出流")
+                    values.clear()
+                    values.put(MediaStore.Downloads.IS_PENDING, 0)
+                    resolver.update(uri, values, null, null)
+                } catch (e: Exception) {
+                    resolver.delete(uri, null, null)
+                    throw e
+                }
+                "Download/DouyinPrivateFeed/$safeName"
+            } else {
+                val dir = File(
+                    context.getExternalFilesDir(Environment.DIRECTORY_DOWNLOADS) ?: dataDir,
+                    "DouyinPrivateFeed"
+                ).apply { mkdirs() }
+                val dest = File(dir, safeName)
+                atomicWrite(dest, content)
+                dest.absolutePath
+            }
+        }
+
+    private fun atomicWrite(target: File, content: String) {
+        target.parentFile?.mkdirs()
+        val tmp = File(target.parentFile, "${target.name}.tmp")
+        tmp.writeText(content, Charsets.UTF_8)
+        if (target.exists()) {
+            target.delete()
+        }
+        if (!tmp.renameTo(target)) {
+            target.writeText(content, Charsets.UTF_8)
+            tmp.delete()
+        }
+    }
+}
