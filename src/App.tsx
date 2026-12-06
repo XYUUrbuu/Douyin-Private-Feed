@@ -568,7 +568,7 @@ export default function App() {
 
   const handleUpdateVideo = (
     awemeId: string,
-    patch: Partial<Pick<VideoItem, "tags" | "note" | "badge">>
+    patch: Partial<Pick<VideoItem, "tags" | "note" | "badge" | "rotation">>
   ) => {
     const next = videosRef.current.map((v) =>
       v.aweme_id === awemeId ? { ...v, ...patch } : v

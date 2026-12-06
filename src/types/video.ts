@@ -19,6 +19,8 @@ export interface VideoItem {
   created_at: string;
   /** 个人备注 */
   note?: string;
+  /** 画面旋转角度（0 | 90 | 180 | 270） */
+  rotation?: number;
 }
 
 export type ViewMode = "gallery" | "feed";

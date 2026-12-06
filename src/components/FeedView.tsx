@@ -25,6 +25,7 @@ import {
   Plus,
   RefreshCw,
   Repeat,
+  RotateCw,
   Shuffle,
   SkipBack,
   SkipForward,
@@ -73,7 +74,7 @@ interface FeedViewProps {
   onOpenLogin: () => void;
   onUpdateVideo: (
     awemeId: string,
-    patch: Partial<Pick<VideoItem, "tags" | "note" | "badge">>
+    patch: Partial<Pick<VideoItem, "tags" | "note" | "badge" | "rotation">>
   ) => void;
   onRecordView: (awemeId: string) => void;
   onOpenPlayerWindow: (video: VideoItem) => void;
@@ -137,7 +138,17 @@ export const FeedView: React.FC<FeedViewProps> = ({
   const [volume, setVolume] = useState(0.9);
   const [showVolumeSlider, setShowVolumeSlider] = useState(false);
   const [playbackRate, setPlaybackRate] = useState<number>(1);
-  const [isHoldSpeeding, setIsHoldSpeeding] = useState(false);
+  const [mouseHoldSpeeding, setMouseHoldSpeeding] = useState(false);
+  const [rightKeyHoldSpeeding, setRightKeyHoldSpeeding] = useState(false);
+  const isHoldSpeeding = mouseHoldSpeeding || rightKeyHoldSpeeding;
+  const [rotation, setRotation] = useState<number>(() => {
+    const raw = currentVideo?.rotation ?? 0;
+    return ((raw % 360) + 360) % 360;
+  });
+  const [stageSize, setStageSize] = useState<{ w: number; h: number }>({
+    w: 0,
+    h: 0,
+  });
   const [fillMode, setFillMode] = useState<"contain" | "cover">("contain");
   const [cleanMode, setCleanMode] = useState(false);
   const [titleExpanded, setTitleExpanded] = useState(false);
@@ -186,25 +197,84 @@ export const FeedView: React.FC<FeedViewProps> = ({
   const dragMovedRef = useRef(false);
   const holdActiveRef = useRef(false);
 
-  // 在影院模式下自动让桌面窗口精准贴合当前视频的真实宽高比（且尽量大）
+  // 长按 Right 键（ArrowRight）2.0x 倍速状态（严格区分短按快进 +5s 与长按 2x，屏蔽系统按键连发）
+  const rightKeyDownRef = useRef(false);
+  const rightHoldTimerRef = useRef<number | null>(null);
+  const rightHoldActiveRef = useRef(false);
+
+  // 记录媒体原始（未旋转）像素尺寸与最新旋转角度，用于 90°/270° 自动交换影院窗口比例
+  const rawMediaDimsRef = useRef<{ width: number; height: number } | null>(null);
+  const rotationRef = useRef(rotation);
+  rotationRef.current = rotation;
+
+  // 实时监听画框容器像素尺寸，确保 90°/270° 旋转时精准交换宽高不缩小、不裁切
+  useEffect(() => {
+    const el = phoneRef.current;
+    if (!el) return;
+    const syncSize = () => {
+      const rect = el.getBoundingClientRect();
+      if (rect.width > 0 && rect.height > 0) {
+        setStageSize((prev) =>
+          Math.abs(prev.w - rect.width) < 1 && Math.abs(prev.h - rect.height) < 1
+            ? prev
+            : { w: rect.width, h: rect.height }
+        );
+      }
+    };
+    syncSize();
+    const ro = new ResizeObserver(syncSize);
+    ro.observe(el);
+    return () => ro.disconnect();
+  }, [currentVideo?.aweme_id, isTheater]);
+
+  // 在影院模式下自动让桌面窗口精准贴合当前视频（含旋转后）的真实宽高比（且尽量大）
   const fitWindowToMediaDims = useCallback(
-    (w: number, h: number) => {
-      if (!inTauri || !isTheater || isObstructed) return;
-      if (!Number.isFinite(w) || !Number.isFinite(h) || w <= 0 || h <= 0) return;
-      const prev = lastFittedDimsRef.current;
-      if (prev && Math.abs(prev.width - w) <= 2 && Math.abs(prev.height - h) <= 2) {
+    (rawW: number, rawH: number, rotOverride?: number) => {
+      if (!Number.isFinite(rawW) || !Number.isFinite(rawH) || rawW <= 0 || rawH <= 0) {
         return;
       }
-      lastFittedDimsRef.current = { width: Math.round(w), height: Math.round(h) };
+      rawMediaDimsRef.current = { width: Math.round(rawW), height: Math.round(rawH) };
+      if (!inTauri || !isTheater || isObstructed) return;
+      const rot = rotOverride ?? rotationRef.current;
+      const effW = rot % 180 === 90 ? rawH : rawW;
+      const effH = rot % 180 === 90 ? rawW : rawH;
+      const prev = lastFittedDimsRef.current;
+      if (prev && Math.abs(prev.width - effW) <= 2 && Math.abs(prev.height - effH) <= 2) {
+        return;
+      }
+      lastFittedDimsRef.current = { width: Math.round(effW), height: Math.round(effH) };
       setWindowMode("theater", {
-        width: Math.round(w),
-        height: Math.round(h),
+        width: Math.round(effW),
+        height: Math.round(effH),
       }).catch(() => {});
     },
     [inTauri, isTheater, isObstructed]
   );
 
-  // 切换视频或模式时重置已适配尺寸缓存；切回影院模式若有现成尺寸则立即适配
+  const currentAwemeId = currentVideo?.aweme_id ?? null;
+
+  // 旋转画面（顺时针 90° 或 Shift+R 逆时针 90°），持久化到单条视频并在影院模式自动贴合新比例
+  const rotateMedia = useCallback(
+    (delta = 90) => {
+      if (!currentAwemeId) return;
+      const next = ((rotationRef.current + delta) % 360 + 360) % 360;
+      rotationRef.current = next;
+      setRotation(next);
+      onUpdateVideo(currentAwemeId, {
+        rotation: next === 0 ? undefined : next,
+      });
+      if (rawMediaDimsRef.current) {
+        fitWindowToMediaDims(
+          rawMediaDimsRef.current.width,
+          rawMediaDimsRef.current.height,
+          next
+        );
+      }
+    },
+    [currentAwemeId, onUpdateVideo, fitWindowToMediaDims]
+  );
+
+  // 切换视频或模式时重置已适配尺寸缓存；切回影院模式若有现成尺寸则立即按旋转角度适配
   useEffect(() => {
     lastFittedDimsRef.current = null;
     if (isTheater && !isObstructed) {
@@ -333,11 +403,25 @@ export const FeedView: React.FC<FeedViewProps> = ({
   useEffect(() => {
     if (!currentVideo) return;
     retryCountRef.current = 0;
+    rawMediaDimsRef.current = null;
+    const savedRot = ((currentVideo.rotation ?? 0) % 360 + 360) % 360;
+    rotationRef.current = savedRot;
+    setRotation(savedRot);
     setMedia(null);
     setTitleExpanded(false);
     setActiveSheet(null);
     setNewTagInput("");
     setNoteDraft(currentVideo.note || "");
+
+    // 切集时重置长按倍速状态，避免切集后残留 2x
+    if (rightHoldTimerRef.current) {
+      window.clearTimeout(rightHoldTimerRef.current);
+      rightHoldTimerRef.current = null;
+    }
+    rightKeyDownRef.current = false;
+    rightHoldActiveRef.current = false;
+    setRightKeyHoldSpeeding(false);
+    setMouseHoldSpeeding(false);
 
     const targetId = currentVideo.aweme_id;
     const viewTimer = window.setTimeout(() => {
@@ -426,8 +510,44 @@ export const FeedView: React.FC<FeedViewProps> = ({
     setCurrentTime(v.currentTime);
   }, []);
 
-  // 键盘快捷键
+  const keyDepsRef = useRef({
+    activeSheet,
+    onBackToGallery,
+    goNext,
+    goPrev,
+    togglePlayPause,
+    seekBy,
+    rotateMedia,
+    media,
+  });
+  keyDepsRef.current = {
+    activeSheet,
+    onBackToGallery,
+    goNext,
+    goPrev,
+    togglePlayPause,
+    seekBy,
+    rotateMedia,
+    media,
+  };
+
+  // 键盘快捷键（支持短按 → 快进 5s、长按 → 临时 2.0x 倍速、R / Shift+R 旋转画面）
+  // 监听仅在挂载时绑定一次并通过 ref 读取最新回调，防止观看数 +1 或 Toast 刷新打断长按 → 2.0x 倍速
   useEffect(() => {
+    const clearRightKeyHold = () => {
+      if (rightHoldTimerRef.current) {
+        window.clearTimeout(rightHoldTimerRef.current);
+        rightHoldTimerRef.current = null;
+      }
+      rightKeyDownRef.current = false;
+      rightHoldActiveRef.current = false;
+      setRightKeyHoldSpeeding(false);
+    };
+
+    const handleVisibilityChange = () => {
+      if (document.hidden) clearRightKeyHold();
+    };
+
     const handleKeyDown = (e: KeyboardEvent) => {
       const target = e.target as HTMLElement | null;
       const tag = target?.tagName?.toLowerCase();
@@ -436,48 +556,111 @@ export const FeedView: React.FC<FeedViewProps> = ({
         return;
       }
 
+      const deps = keyDepsRef.current;
+
       if (e.key === "Escape") {
-        if (activeSheet) {
+        if (deps.activeSheet) {
           setActiveSheet(null);
         } else {
-          onBackToGallery();
+          deps.onBackToGallery();
         }
       } else if (e.key === "ArrowDown" || e.key === "s" || e.key === "S") {
         e.preventDefault();
-        goNext();
+        deps.goNext();
       } else if (e.key === "ArrowUp" || e.key === "w" || e.key === "W") {
         e.preventDefault();
-        goPrev();
+        deps.goPrev();
       } else if (e.key === "ArrowRight") {
         e.preventDefault();
-        if (media?.media_type === "images" && media.image_urls.length > 1) {
-          setSlideImgIndex((i) => (i + 1) % media.image_urls.length);
-        } else {
-          seekBy(5);
+        // 系统长按连发（e.repeat）直接忽略，保持定时触发的 2.0x 倍速状态
+        if (e.repeat || rightKeyDownRef.current) return;
+        rightKeyDownRef.current = true;
+        rightHoldActiveRef.current = false;
+        if (rightHoldTimerRef.current) {
+          window.clearTimeout(rightHoldTimerRef.current);
         }
+        rightHoldTimerRef.current = window.setTimeout(() => {
+          rightHoldTimerRef.current = null;
+          const curMedia = keyDepsRef.current.media;
+          const v = videoRef.current;
+          if (
+            rightKeyDownRef.current &&
+            curMedia?.media_type === "video" &&
+            v &&
+            !v.paused
+          ) {
+            rightHoldActiveRef.current = true;
+            setRightKeyHoldSpeeding(true);
+          }
+        }, 240);
       } else if (e.key === "ArrowLeft") {
         e.preventDefault();
-        if (media?.media_type === "images" && media.image_urls.length > 1) {
+        if (
+          deps.media?.media_type === "images" &&
+          deps.media.image_urls.length > 1
+        ) {
           setSlideImgIndex(
-            (i) => (i - 1 + media.image_urls.length) % media.image_urls.length
+            (i) =>
+              (i - 1 + deps.media!.image_urls.length) %
+              deps.media!.image_urls.length
           );
         } else {
-          seekBy(-5);
+          deps.seekBy(-5);
         }
       } else if (e.code === "Space" || e.key === " ") {
         e.preventDefault();
-        togglePlayPause();
+        deps.togglePlayPause();
       } else if (e.key === "m" || e.key === "M") {
         e.preventDefault();
         setMuted((v) => !v);
       } else if (e.key === "c" || e.key === "C") {
         e.preventDefault();
         setCleanMode((v) => !v);
+      } else if (e.key === "r" || e.key === "R") {
+        e.preventDefault();
+        deps.rotateMedia(e.shiftKey ? -90 : 90);
       }
     };
+
+    const handleKeyUp = (e: KeyboardEvent) => {
+      if (e.key !== "ArrowRight") return;
+      if (rightHoldTimerRef.current) {
+        window.clearTimeout(rightHoldTimerRef.current);
+        rightHoldTimerRef.current = null;
+      }
+      if (!rightKeyDownRef.current) return;
+      rightKeyDownRef.current = false;
+
+      if (rightHoldActiveRef.current) {
+        // 长按松开：退出 2.0x 倍速，不触发快进
+        rightHoldActiveRef.current = false;
+        setRightKeyHoldSpeeding(false);
+      } else {
+        // 短按松开：正常快进 5s 或切下一张图
+        const curMedia = keyDepsRef.current.media;
+        if (
+          curMedia?.media_type === "images" &&
+          curMedia.image_urls.length > 1
+        ) {
+          setSlideImgIndex((i) => (i + 1) % curMedia.image_urls.length);
+        } else {
+          keyDepsRef.current.seekBy(5);
+        }
+      }
+    };
+
     window.addEventListener("keydown", handleKeyDown);
-    return () => window.removeEventListener("keydown", handleKeyDown);
-  }, [activeSheet, onBackToGallery, goNext, goPrev, togglePlayPause, seekBy, media]);
+    window.addEventListener("keyup", handleKeyUp);
+    window.addEventListener("blur", clearRightKeyHold);
+    document.addEventListener("visibilitychange", handleVisibilityChange);
+    return () => {
+      window.removeEventListener("keydown", handleKeyDown);
+      window.removeEventListener("keyup", handleKeyUp);
+      window.removeEventListener("blur", clearRightKeyHold);
+      document.removeEventListener("visibilitychange", handleVisibilityChange);
+      clearRightKeyHold();
+    };
+  }, []);
 
   // 鼠标滚轮切视频（抽屉打开时让抽屉自然滚动）
   const handleWheel = (e: React.WheelEvent) => {
@@ -517,7 +700,7 @@ export const FeedView: React.FC<FeedViewProps> = ({
     holdTimerRef.current = window.setTimeout(() => {
       if (!dragMovedRef.current && media?.media_type === "video") {
         holdActiveRef.current = true;
-        setIsHoldSpeeding(true);
+        setMouseHoldSpeeding(true);
       }
     }, 360);
   };
@@ -533,7 +716,7 @@ export const FeedView: React.FC<FeedViewProps> = ({
       }
       if (holdActiveRef.current) {
         holdActiveRef.current = false;
-        setIsHoldSpeeding(false);
+        setMouseHoldSpeeding(false);
       }
       // 阻尼手感，跟随手指/鼠标上下拖
       setDragOffsetY(Math.max(-130, Math.min(130, dy * 0.48)));
@@ -551,7 +734,7 @@ export const FeedView: React.FC<FeedViewProps> = ({
 
     if (holdActiveRef.current) {
       holdActiveRef.current = false;
-      setIsHoldSpeeding(false);
+      setMouseHoldSpeeding(false);
       setDragOffsetY(0);
       return;
     }
@@ -591,7 +774,7 @@ export const FeedView: React.FC<FeedViewProps> = ({
     if (holdTimerRef.current) window.clearTimeout(holdTimerRef.current);
     dragStartYRef.current = null;
     holdActiveRef.current = false;
-    setIsHoldSpeeding(false);
+    setMouseHoldSpeeding(false);
     setDragOffsetY(0);
   };
 
@@ -718,6 +901,25 @@ export const FeedView: React.FC<FeedViewProps> = ({
       ? "dpf-slide-from-top"
       : "";
 
+  // 旋转画面容器样式：90°/270° 时精确交换宽高并居中旋转，保证画面 100% 铺满窗口不缩小不裁切
+  const rotatedMediaStyle: React.CSSProperties =
+    rotation === 0
+      ? { width: "100%", height: "100%" }
+      : rotation % 180 === 90 && stageSize.w > 0 && stageSize.h > 0
+      ? {
+          position: "absolute",
+          left: "50%",
+          top: "50%",
+          width: `${stageSize.h}px`,
+          height: `${stageSize.w}px`,
+          transform: `translate(-50%, -50%) rotate(${rotation}deg)`,
+        }
+      : {
+          width: "100%",
+          height: "100%",
+          transform: `rotate(${rotation}deg)`,
+        };
+
   return (
     <div
       onWheel={handleWheel}
@@ -763,7 +965,7 @@ export const FeedView: React.FC<FeedViewProps> = ({
               : "h-full max-h-[920px] aspect-[9/16] max-w-full rounded-[28px] shadow-[0_24px_80px_rgba(0,0,0,0.85)] ring-1 ring-white/15"
           }`}
         >
-          {/* 视频 / 图文主画布（带上下切换动画与完整手机手势） */}
+          {/* 视频 / 图文主画布（带上下切换动画与完整手势） */}
           <div
             key={currentVideo.aweme_id}
             onPointerDown={handleStagePointerDown}
@@ -772,80 +974,84 @@ export const FeedView: React.FC<FeedViewProps> = ({
             onPointerCancel={handleStagePointerCancel}
             className={`relative h-full w-full cursor-pointer overflow-hidden bg-black ${slideAnimClass}`}
           >
-            {/* 底层封面占位图：解析与首帧解码前秒出画面，杜绝黑屏 */}
-            {coverSrc && (
-              <img
-                src={coverSrc}
-                alt={currentVideo.title}
-                referrerPolicy="no-referrer"
-                className={`pointer-events-none absolute inset-0 h-full w-full transition-opacity duration-300 ${
-                  fillMode === "cover" ? "object-cover" : "object-contain"
-                } ${
-                  videoReady && media?.media_type === "video"
-                    ? "opacity-0"
-                    : "opacity-100"
-                }`}
-              />
-            )}
+            {/* 可旋转媒体承载层（仅旋转画面本身，保证所有操作控件始终正向） */}
+            <div style={rotatedMediaStyle} className="relative bg-black">
+              {/* 底层封面占位图：解析与首帧解码前秒出画面，杜绝黑屏 */}
+              {coverSrc && (
+                <img
+                  src={coverSrc}
+                  alt={currentVideo.title}
+                  referrerPolicy="no-referrer"
+                  className={`pointer-events-none absolute inset-0 h-full w-full transition-opacity duration-300 ${
+                    fillMode === "cover" ? "object-cover" : "object-contain"
+                  } ${
+                    videoReady && media?.media_type === "video"
+                      ? "opacity-0"
+                      : "opacity-100"
+                  }`}
+                />
+              )}
 
-            {/* 原生 HTML5 视频播放器 */}
-            {media?.media_type === "video" && media.stream_url && (
-              <video
-                ref={videoRef}
-                src={media.stream_url}
-                autoPlay
-                playsInline
-                loop={loopSingle}
-                muted={muted}
-                onLoadedMetadata={(e) => {
-                  const v = e.currentTarget;
-                  setDuration(v.duration || 0);
-                  v.volume = volume;
-                  v.playbackRate = effectiveRate;
-                  if (v.videoWidth > 0 && v.videoHeight > 0) {
-                    fitWindowToMediaDims(v.videoWidth, v.videoHeight);
-                  }
-                }}
-                onCanPlay={(e) => {
-                  setVideoReady(true);
-                  const v = e.currentTarget;
-                  if (!isObstructed && v.paused) {
-                    v.play().catch(() => {
-                      if (!v.muted) {
-                        setMuted(true);
-                        v.muted = true;
-                        v.play().catch(() => {});
-                      }
-                    });
-                  }
-                }}
-                onPlay={() => setIsPlaying(true)}
-                onPause={() => setIsPlaying(false)}
-                onTimeUpdate={(e) => {
-                  const v = e.currentTarget;
-                  if (!isScrubbing) {
-                    setCurrentTime(v.currentTime);
-                  }
-                  if (v.buffered.length > 0 && v.duration > 0) {
-                    const end = v.buffered.end(v.buffered.length - 1);
-                    setBufferedRatio(Math.min(1, end / v.duration));
-                  }
-                }}
-                onEnded={() => {
-                  if (!loopSingle && videos.length > 1) {
-                    goNext();
-                  }
-                }}
-                onError={handleVideoError}
-                className={`h-full w-full bg-black transition-opacity duration-300 ${
-                  fillMode === "cover" ? "object-cover" : "object-contain"
-                } ${videoReady ? "opacity-100" : "opacity-0"}`}
-              />
-            )}
+              {/* 原生 HTML5 视频播放器 */}
+              {media?.media_type === "video" && media.stream_url && (
+                <video
+                  ref={videoRef}
+                  src={media.stream_url}
+                  autoPlay
+                  playsInline
+                  loop={loopSingle}
+                  muted={muted}
+                  onLoadedMetadata={(e) => {
+                    const v = e.currentTarget;
+                    setDuration(v.duration || 0);
+                    v.volume = volume;
+                    v.playbackRate = effectiveRate;
+                    if (v.videoWidth > 0 && v.videoHeight > 0) {
+                      fitWindowToMediaDims(v.videoWidth, v.videoHeight);
+                    }
+                  }}
+                  onCanPlay={(e) => {
+                    setVideoReady(true);
+                    const v = e.currentTarget;
+                    if (!isObstructed && v.paused) {
+                      v.play().catch(() => {
+                        if (!v.muted) {
+                          setMuted(true);
+                          v.muted = true;
+                          v.play().catch(() => {});
+                        }
+                      });
+                    }
+                  }}
+                  onPlay={(e) => {
+                    setIsPlaying(true);
+                    e.currentTarget.playbackRate = effectiveRate;
+                  }}
+                  onPause={() => setIsPlaying(false)}
+                  onTimeUpdate={(e) => {
+                    const v = e.currentTarget;
+                    if (!isScrubbing) {
+                      setCurrentTime(v.currentTime);
+                    }
+                    if (v.buffered.length > 0 && v.duration > 0) {
+                      const end = v.buffered.end(v.buffered.length - 1);
+                      setBufferedRatio(Math.min(1, end / v.duration));
+                    }
+                  }}
+                  onEnded={() => {
+                    if (!loopSingle && videos.length > 1) {
+                      goNext();
+                    }
+                  }}
+                  onError={handleVideoError}
+                  className={`h-full w-full bg-black transition-opacity duration-300 ${
+                    fillMode === "cover" ? "object-cover" : "object-contain"
+                  } ${videoReady ? "opacity-100" : "opacity-0"}`}
+                />
+              )}
 
-            {/* 图文作品手机风轮播画布 + BGM 音频 */}
-            {media?.media_type === "images" && media.image_urls.length > 0 && (
-              <div className="relative h-full w-full bg-black">
+              {/* 图文作品画布 */}
+              {media?.media_type === "images" && media.image_urls.length > 0 && (
                 <img
                   src={media.image_urls[slideImgIndex] || media.image_urls[0]}
                   alt={currentVideo.title}
@@ -859,7 +1065,12 @@ export const FeedView: React.FC<FeedViewProps> = ({
                     fillMode === "cover" ? "object-cover" : "object-contain"
                   }`}
                 />
+              )}
+            </div>
 
+            {/* 图文作品轮播控件与 BGM 音频（独立于旋转层，始终保持正向） */}
+            {media?.media_type === "images" && media.image_urls.length > 0 && (
+              <>
                 {/* 顶部手机故事分段条 */}
                 {media.image_urls.length > 1 && (
                   <div className="pointer-events-none absolute inset-x-4 top-2.5 z-20 flex gap-1">
@@ -923,7 +1134,7 @@ export const FeedView: React.FC<FeedViewProps> = ({
                     muted={muted}
                   />
                 )}
-              </div>
+              </>
             )}
 
             {/* 解析中优雅浮标 */}
@@ -1125,9 +1336,25 @@ export const FeedView: React.FC<FeedViewProps> = ({
               <div className="pointer-events-auto flex items-center gap-1.5">
                 <button
                   type="button"
+                  onClick={() => rotateMedia(90)}
+                  className={`flex h-8 items-center justify-center gap-1 rounded-full px-2 backdrop-blur-md transition active:scale-95 ${
+                    rotation !== 0
+                      ? "bg-dy-accent/30 text-white ring-1 ring-dy-accent/60"
+                      : "bg-black/40 text-white hover:bg-black/65"
+                  }`}
+                  title={`顺时针旋转 90° (R)${rotation !== 0 ? ` · 当前 ${rotation}°` : ""}`}
+                >
+                  <RotateCw className="h-3.5 w-3.5" />
+                  {rotation !== 0 && (
+                    <span className="font-mono text-[10px]">{rotation}°</span>
+                  )}
+                </button>
+
+                <button
+                  type="button"
                   onClick={cycleSpeed}
                   className="flex h-8 items-center justify-center rounded-full bg-black/40 px-2.5 font-mono text-[11px] font-medium text-white backdrop-blur-md transition hover:bg-black/65 active:scale-95"
-                  title="切换播放倍速（也可长按画面临时 2x）"
+                  title="切换播放倍速（长按画面或 → 键临时 2x）"
                 >
                   {playbackRate === 1 ? "1.0x" : `${playbackRate}x`}
                 </button>
@@ -1604,9 +1831,23 @@ export const FeedView: React.FC<FeedViewProps> = ({
 
                     <button
                       type="button"
+                      onClick={() => rotateMedia(90)}
+                      className={`inline-flex h-7 items-center gap-1 rounded-full px-2.5 text-[11px] transition ${
+                        rotation !== 0
+                          ? "bg-dy-accent/30 text-white ring-1 ring-dy-accent/55"
+                          : "bg-white/10 text-white/85 hover:bg-white/20"
+                      }`}
+                      title={`旋转视频 90° (R / Shift+R)${rotation !== 0 ? ` · 当前 ${rotation}°` : ""}`}
+                    >
+                      <RotateCw className="h-3.5 w-3.5" />
+                      <span>{rotation !== 0 ? `${rotation}°` : "旋转"}</span>
+                    </button>
+
+                    <button
+                      type="button"
                       onClick={cycleSpeed}
                       className="flex h-7 items-center rounded-full bg-white/10 px-2.5 font-mono text-[11px] text-white/90 transition hover:bg-white/20"
-                      title="播放倍速（长按画面临时 2x）"
+                      title="播放倍速（长按画面或 → 键临时 2x）"
                     >
                       {playbackRate === 1 ? "1.0x" : `${playbackRate}x`}
                     </button>
@@ -1954,6 +2195,21 @@ export const FeedView: React.FC<FeedViewProps> = ({
                         <X className="h-4 w-4" />
                       </button>
                     </div>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        rotateMedia(90);
+                      }}
+                      className="flex w-full items-center justify-between gap-2.5 rounded-xl bg-dy-card/80 px-3.5 py-2.5 text-xs text-white hover:bg-dy-card"
+                    >
+                      <span className="flex items-center gap-2.5">
+                        <RotateCw className="h-4 w-4 text-dy-accent" />
+                        顺时针旋转画面 90° (R)
+                      </span>
+                      <span className="font-mono text-[11px] text-dy-muted">
+                        {rotation}°
+                      </span>
+                    </button>
                     <button
                       type="button"
                       onClick={() => {

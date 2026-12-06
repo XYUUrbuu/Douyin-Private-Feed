@@ -33,6 +33,8 @@ pub struct VideoItem {
     pub view_count: u64,
     pub created_at: String,
     pub note: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rotation: Option<u16>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
