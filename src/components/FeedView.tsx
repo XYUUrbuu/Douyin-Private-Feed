@@ -369,25 +369,25 @@ export const FeedView: React.FC<FeedViewProps> = ({
     const next = !landscapeLocked;
     setLandscapeLocked(next);
     triggerHapticTick();
+    if (lockTimerRef.current) {
+      window.clearTimeout(lockTimerRef.current);
+      lockTimerRef.current = null;
+    }
     if (next) {
-      // 锁定即清屏：立即隐藏全部顶/底控栏，仅保留左侧锁标短暂提示后自动隐去
+      // 点击锁直接清屏：立即隐藏顶/底控栏与锁图标本身，无多余提示与背景遮挡
       setActiveSheet(null);
       setShowVolumeSlider(false);
       setHudVisible(false);
+      setLockBtnVisible(false);
       if (hudTimerRef.current) {
         window.clearTimeout(hudTimerRef.current);
         hudTimerRef.current = null;
       }
-      wakeLockBtn(1800);
     } else {
       setLockBtnVisible(false);
-      if (lockTimerRef.current) {
-        window.clearTimeout(lockTimerRef.current);
-        lockTimerRef.current = null;
-      }
       setHudVisible(true);
     }
-  }, [landscapeLocked, wakeLockBtn]);
+  }, [landscapeLocked]);
 
   // 监听原生屏幕方向回调（支持传感器旋转横屏左右切换）
   useEffect(() => {
@@ -1561,59 +1561,6 @@ export const FeedView: React.FC<FeedViewProps> = ({
               </div>
             )}
 
-            {/* 长按变速提示胶囊（2.0x 默认，按住上拖 3.0x，按住下拖 1.5x） */}
-            {activeHoldRate !== null && (
-              <div
-                style={{
-                  top: isMobileLandscape
-                    ? "20px"
-                    : "calc(56px + var(--dpf-sat, 0px))",
-                }}
-                className="pointer-events-none absolute left-1/2 z-30 flex -translate-x-1/2 flex-col items-center gap-1.5"
-              >
-                <div className="inline-flex items-center gap-1.5 rounded-full border border-white/15 bg-black/75 px-4 py-1.5 text-xs font-semibold text-white shadow-xl backdrop-blur-md">
-                  <FastForward className="h-3.5 w-3.5 text-dy-accent" />
-                  <span className="font-mono tabular-nums">
-                    {activeHoldRate.toFixed(1)}x
-                  </span>
-                  <span>倍速播放中</span>
-                </div>
-                {mouseHoldSpeedRate !== null && (
-                  <div className="inline-flex items-center gap-1 rounded-full bg-black/60 px-2.5 py-0.5 text-[10px] font-medium text-white/65 backdrop-blur-md">
-                    <span
-                      className={
-                        activeHoldRate === 3
-                          ? "font-semibold text-dy-accent"
-                          : ""
-                      }
-                    >
-                      ↑ 3.0x
-                    </span>
-                    <span className="opacity-35">·</span>
-                    <span
-                      className={
-                        activeHoldRate === 2
-                          ? "font-semibold text-white"
-                          : ""
-                      }
-                    >
-                      2.0x
-                    </span>
-                    <span className="opacity-35">·</span>
-                    <span
-                      className={
-                        activeHoldRate === 1.5
-                          ? "font-semibold text-dy-accent"
-                          : ""
-                      }
-                    >
-                      ↓ 1.5x
-                    </span>
-                  </div>
-                )}
-              </div>
-            )}
-
             {/* 横向拖拽画面实时快进 / 后退预览卡片 */}
             {gestureSeek && (
               <div className="pointer-events-none absolute inset-0 z-30 flex items-center justify-center">
@@ -1670,47 +1617,34 @@ export const FeedView: React.FC<FeedViewProps> = ({
             ))}
           </div>
 
-          {/* 横屏左侧锁屏清屏按钮（安卓横屏专属：点击即锁屏清屏，再点解锁恢复） */}
+          {/* 横屏左侧锁屏清屏按钮（安卓横屏专属：点击即直接清屏，锁定后无背景色，轻点画面唤醒锁图标解锁） */}
           {isMobileLandscape && (
-            <div
+            <button
+              type="button"
+              onPointerDown={(e) => e.stopPropagation()}
+              onClick={(e) => {
+                e.stopPropagation();
+                toggleLandscapeLock();
+              }}
+              aria-label={landscapeLocked ? "解除横屏锁定" : "锁屏并清屏"}
+              title={landscapeLocked ? "点击解锁" : "锁屏清屏"}
               style={{ left: "calc(18px + var(--dpf-sal, 0px))" }}
-              className={`absolute top-1/2 z-30 flex -translate-y-1/2 items-center gap-2 transition-opacity duration-200 ${
+              className={`absolute top-1/2 z-30 flex h-11 w-11 -translate-y-1/2 items-center justify-center rounded-full transition-opacity duration-150 active:scale-90 ${
                 landscapeLocked
                   ? lockBtnVisible
-                    ? "opacity-100"
-                    : "pointer-events-none opacity-0"
+                    ? "bg-transparent text-white/95 opacity-100"
+                    : "pointer-events-none bg-transparent text-white/95 opacity-0"
                   : hudVisible
-                  ? "opacity-100"
-                  : "pointer-events-none opacity-0"
+                  ? "bg-black/45 text-white/95 opacity-100 ring-1 ring-white/20 backdrop-blur-sm hover:bg-black/65"
+                  : "pointer-events-none bg-transparent text-white/95 opacity-0"
               }`}
             >
-              <button
-                type="button"
-                onPointerDown={(e) => e.stopPropagation()}
-                onClick={(e) => {
-                  e.stopPropagation();
-                  toggleLandscapeLock();
-                }}
-                aria-label={landscapeLocked ? "解除横屏锁定" : "锁屏并清屏"}
-                title={landscapeLocked ? "点击解锁" : "锁屏清屏"}
-                className={`flex h-11 w-11 items-center justify-center rounded-full backdrop-blur-md transition-all duration-200 active:scale-90 ${
-                  landscapeLocked
-                    ? "bg-dy-accent/85 text-white ring-2 ring-white/40 shadow-xl"
-                    : "bg-black/55 text-white/95 ring-1 ring-white/20 shadow-lg hover:bg-black/75"
-                }`}
-              >
-                {landscapeLocked ? (
-                  <Lock className="h-5 w-5" />
-                ) : (
-                  <Unlock className="h-5 w-5" />
-                )}
-              </button>
-              {landscapeLocked && lockBtnVisible && (
-                <span className="pointer-events-none rounded-full border border-white/15 bg-black/65 px-2.5 py-1 text-[11px] font-medium text-white/90 backdrop-blur-md">
-                  已锁屏 · 点锁解锁
-                </span>
+              {landscapeLocked ? (
+                <Lock className="h-5 w-5 drop-shadow-[0_1px_6px_rgba(0,0,0,0.85)]" />
+              ) : (
+                <Unlock className="h-5 w-5" />
               )}
-            </div>
+            </button>
           )}
 
           {/* 顶部状态栏：横屏影院模式（桌面影院 / 安卓横屏） vs 手机竖屏上下刷模式 */}
