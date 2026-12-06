@@ -329,7 +329,7 @@ export const FeedView: React.FC<FeedViewProps> = ({
     [currentVideo?.aweme_id, inTauri, videos, currentIndex, randomNext]
   );
 
-  // 当前作品切换时初始化状态与触发解析
+  // 当前作品切换时初始化状态与触发解析（延迟 500ms 记录观看次数，避免快速滚动时频繁写盘）
   useEffect(() => {
     if (!currentVideo) return;
     retryCountRef.current = 0;
@@ -339,12 +339,16 @@ export const FeedView: React.FC<FeedViewProps> = ({
     setNewTagInput("");
     setNoteDraft(currentVideo.note || "");
 
-    if (recordedIdRef.current !== currentVideo.aweme_id) {
-      recordedIdRef.current = currentVideo.aweme_id;
-      onRecordView(currentVideo.aweme_id);
-    }
+    const targetId = currentVideo.aweme_id;
+    const viewTimer = window.setTimeout(() => {
+      if (recordedIdRef.current !== targetId) {
+        recordedIdRef.current = targetId;
+        onRecordView(targetId);
+      }
+    }, 500);
 
     loadMediaForCurrent(false);
+    return () => window.clearTimeout(viewTimer);
   }, [currentVideo?.aweme_id]);
 
   // 弹窗遮挡时自动暂停媒体

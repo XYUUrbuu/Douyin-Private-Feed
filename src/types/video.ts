@@ -181,6 +181,9 @@ export interface CategoryColorPreset {
   hex: string;
   dot: string;
   dotGlow: string;
+  iconTile: string;
+  iconTileActive: string;
+  subPillSoft: string;
   pillActive: string;
   subPillActive: string;
   treeActive: string;
@@ -194,6 +197,11 @@ export const CATEGORY_COLOR_PRESETS: CategoryColorPreset[] = [
     hex: "#F43F5E",
     dot: "bg-rose-500",
     dotGlow: "shadow-[0_0_8px_rgba(244,63,94,0.85)]",
+    iconTile: "bg-rose-500/[0.14] text-rose-300 ring-1 ring-rose-400/25",
+    iconTileActive:
+      "bg-gradient-to-br from-rose-500 to-pink-600 text-white shadow-[0_4px_14px_-2px_rgba(244,63,94,0.65)]",
+    subPillSoft:
+      "bg-rose-500/[0.17] text-rose-50 ring-1 ring-rose-400/45 shadow-[0_4px_14px_-6px_rgba(244,63,94,0.5)]",
     pillActive:
       "bg-gradient-to-r from-rose-500/25 via-rose-500/15 to-pink-500/10 text-rose-50 ring-1 ring-rose-400/55 shadow-[0_0_18px_-4px_rgba(244,63,94,0.55)]",
     subPillActive:
@@ -208,6 +216,11 @@ export const CATEGORY_COLOR_PRESETS: CategoryColorPreset[] = [
     hex: "#38BDF8",
     dot: "bg-sky-400",
     dotGlow: "shadow-[0_0_8px_rgba(56,189,248,0.85)]",
+    iconTile: "bg-sky-500/[0.14] text-sky-300 ring-1 ring-sky-400/25",
+    iconTileActive:
+      "bg-gradient-to-br from-sky-400 to-blue-600 text-white shadow-[0_4px_14px_-2px_rgba(56,189,248,0.65)]",
+    subPillSoft:
+      "bg-sky-500/[0.17] text-sky-50 ring-1 ring-sky-400/45 shadow-[0_4px_14px_-6px_rgba(56,189,248,0.5)]",
     pillActive:
       "bg-gradient-to-r from-sky-500/25 via-sky-500/15 to-cyan-500/10 text-sky-50 ring-1 ring-sky-400/55 shadow-[0_0_18px_-4px_rgba(56,189,248,0.55)]",
     subPillActive:
@@ -222,6 +235,11 @@ export const CATEGORY_COLOR_PRESETS: CategoryColorPreset[] = [
     hex: "#34D399",
     dot: "bg-emerald-400",
     dotGlow: "shadow-[0_0_8px_rgba(52,211,153,0.85)]",
+    iconTile: "bg-emerald-500/[0.14] text-emerald-300 ring-1 ring-emerald-400/25",
+    iconTileActive:
+      "bg-gradient-to-br from-emerald-400 to-teal-600 text-white shadow-[0_4px_14px_-2px_rgba(52,211,153,0.6)]",
+    subPillSoft:
+      "bg-emerald-500/[0.17] text-emerald-50 ring-1 ring-emerald-400/45 shadow-[0_4px_14px_-6px_rgba(52,211,153,0.45)]",
     pillActive:
       "bg-gradient-to-r from-emerald-500/25 via-emerald-500/15 to-teal-500/10 text-emerald-50 ring-1 ring-emerald-400/55 shadow-[0_0_18px_-4px_rgba(52,211,153,0.5)]",
     subPillActive:
@@ -236,6 +254,11 @@ export const CATEGORY_COLOR_PRESETS: CategoryColorPreset[] = [
     hex: "#FBBF24",
     dot: "bg-amber-400",
     dotGlow: "shadow-[0_0_8px_rgba(251,191,36,0.85)]",
+    iconTile: "bg-amber-500/[0.14] text-amber-300 ring-1 ring-amber-400/25",
+    iconTileActive:
+      "bg-gradient-to-br from-amber-400 to-orange-500 text-white shadow-[0_4px_14px_-2px_rgba(251,191,36,0.6)]",
+    subPillSoft:
+      "bg-amber-500/[0.17] text-amber-50 ring-1 ring-amber-400/45 shadow-[0_4px_14px_-6px_rgba(251,191,36,0.45)]",
     pillActive:
       "bg-gradient-to-r from-amber-500/25 via-amber-500/15 to-yellow-500/10 text-amber-50 ring-1 ring-amber-400/55 shadow-[0_0_18px_-4px_rgba(251,191,36,0.48)]",
     subPillActive:
@@ -250,6 +273,11 @@ export const CATEGORY_COLOR_PRESETS: CategoryColorPreset[] = [
     hex: "#A78BFA",
     dot: "bg-violet-400",
     dotGlow: "shadow-[0_0_8px_rgba(167,139,250,0.85)]",
+    iconTile: "bg-violet-500/[0.15] text-violet-300 ring-1 ring-violet-400/25",
+    iconTileActive:
+      "bg-gradient-to-br from-violet-400 to-purple-600 text-white shadow-[0_4px_14px_-2px_rgba(167,139,250,0.65)]",
+    subPillSoft:
+      "bg-violet-500/[0.18] text-violet-50 ring-1 ring-violet-400/45 shadow-[0_4px_14px_-6px_rgba(167,139,250,0.5)]",
     pillActive:
       "bg-gradient-to-r from-violet-500/25 via-violet-500/15 to-purple-500/10 text-violet-50 ring-1 ring-violet-400/55 shadow-[0_0_18px_-4px_rgba(167,139,250,0.55)]",
     subPillActive:
@@ -264,6 +292,11 @@ export const CATEGORY_COLOR_PRESETS: CategoryColorPreset[] = [
     hex: "#F472B6",
     dot: "bg-pink-400",
     dotGlow: "shadow-[0_0_8px_rgba(244,114,182,0.85)]",
+    iconTile: "bg-pink-500/[0.15] text-pink-300 ring-1 ring-pink-400/25",
+    iconTileActive:
+      "bg-gradient-to-br from-pink-400 to-fuchsia-600 text-white shadow-[0_4px_14px_-2px_rgba(244,114,182,0.65)]",
+    subPillSoft:
+      "bg-pink-500/[0.18] text-pink-50 ring-1 ring-pink-400/45 shadow-[0_4px_14px_-6px_rgba(244,114,182,0.5)]",
     pillActive:
       "bg-gradient-to-r from-pink-500/25 via-pink-500/15 to-fuchsia-500/10 text-pink-50 ring-1 ring-pink-400/55 shadow-[0_0_18px_-4px_rgba(244,114,182,0.55)]",
     subPillActive:
@@ -278,6 +311,11 @@ export const CATEGORY_COLOR_PRESETS: CategoryColorPreset[] = [
     hex: "#2DD4BF",
     dot: "bg-teal-400",
     dotGlow: "shadow-[0_0_8px_rgba(45,212,191,0.85)]",
+    iconTile: "bg-teal-500/[0.14] text-teal-300 ring-1 ring-teal-400/25",
+    iconTileActive:
+      "bg-gradient-to-br from-teal-400 to-cyan-600 text-white shadow-[0_4px_14px_-2px_rgba(45,212,191,0.6)]",
+    subPillSoft:
+      "bg-teal-500/[0.17] text-teal-50 ring-1 ring-teal-400/45 shadow-[0_4px_14px_-6px_rgba(45,212,191,0.45)]",
     pillActive:
       "bg-gradient-to-r from-teal-500/25 via-teal-500/15 to-cyan-500/10 text-teal-50 ring-1 ring-teal-400/55 shadow-[0_0_18px_-4px_rgba(45,212,191,0.5)]",
     subPillActive:
@@ -292,6 +330,11 @@ export const CATEGORY_COLOR_PRESETS: CategoryColorPreset[] = [
     hex: "#FB923C",
     dot: "bg-orange-400",
     dotGlow: "shadow-[0_0_8px_rgba(251,146,60,0.85)]",
+    iconTile: "bg-orange-500/[0.14] text-orange-300 ring-1 ring-orange-400/25",
+    iconTileActive:
+      "bg-gradient-to-br from-orange-400 to-amber-600 text-white shadow-[0_4px_14px_-2px_rgba(251,146,60,0.6)]",
+    subPillSoft:
+      "bg-orange-500/[0.17] text-orange-50 ring-1 ring-orange-400/45 shadow-[0_4px_14px_-6px_rgba(251,146,60,0.45)]",
     pillActive:
       "bg-gradient-to-r from-orange-500/25 via-orange-500/15 to-amber-500/10 text-orange-50 ring-1 ring-orange-400/55 shadow-[0_0_18px_-4px_rgba(251,146,60,0.5)]",
     subPillActive:

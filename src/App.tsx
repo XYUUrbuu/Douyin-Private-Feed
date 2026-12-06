@@ -41,6 +41,10 @@ export default function App() {
   const [viewMode, setViewMode] = useState<ViewMode>("gallery");
   const [playerMode, setPlayerMode] = useState<PlayerMode>("theater");
   const [currentIndex, setCurrentIndex] = useState(0);
+  // 进入播放时锁定当前队列顺序，避免在「常看」排序下 view_count+1 实时重排导致画面抽搐跳集
+  const [playbackQueueIds, setPlaybackQueueIds] = useState<string[] | null>(
+    null
+  );
 
   // 筛选与排序状态
   const [searchQuery, setSearchQuery] = useState("");
@@ -235,6 +239,18 @@ export default function App() {
     sortMode,
     shuffleSeed,
   ]);
+
+  // 播放视图使用的稳定队列：保持进入播放瞬间的顺序不变，同时实时反映最新标题/标签/分类/计数
+  const playbackVideos = useMemo(() => {
+    if (!playbackQueueIds) return filteredVideos;
+    const byId = new Map(videos.map((v) => [v.aweme_id, v]));
+    const resolved: VideoItem[] = [];
+    for (const id of playbackQueueIds) {
+      const item = byId.get(id);
+      if (item) resolved.push(item);
+    }
+    return resolved;
+  }, [playbackQueueIds, videos, filteredVideos]);
 
   // 分类 CRUD（最多支持两级：一级分类 -> 二级子分类）
   const handleCreateCategory = (
@@ -613,15 +629,22 @@ export default function App() {
   };
 
   const handleSelectVideo = (index: number) => {
+    setPlaybackQueueIds(filteredVideos.map((v) => v.aweme_id));
     setPlayerMode("theater");
     setCurrentIndex(index);
     setViewMode("feed");
   };
 
   const handleStartFeed = () => {
+    setPlaybackQueueIds(filteredVideos.map((v) => v.aweme_id));
     setPlayerMode("feed");
     setCurrentIndex(0);
     setViewMode("feed");
+  };
+
+  const handleBackToGallery = () => {
+    setViewMode("gallery");
+    setPlaybackQueueIds(null);
   };
 
   const handleOpenLoginWindow = () => {
@@ -684,7 +707,7 @@ export default function App() {
         />
       ) : (
         <FeedView
-          videos={filteredVideos}
+          videos={playbackVideos}
           categories={categories}
           playerMode={playerMode}
           activeCategoryName={
@@ -696,12 +719,12 @@ export default function App() {
           dataDir={dataPaths?.data_dir}
           currentIndex={Math.min(
             currentIndex,
-            Math.max(0, filteredVideos.length - 1)
+            Math.max(0, playbackVideos.length - 1)
           )}
           isObstructed={isImportOpen || isCategoryModalOpen}
           onChangeIndex={setCurrentIndex}
           onChangePlayerMode={setPlayerMode}
-          onBackToGallery={() => setViewMode("gallery")}
+          onBackToGallery={handleBackToGallery}
           onToggleFavorite={(id) => handleToggleFavorite(id)}
           onToggleVideoInCategory={handleToggleVideoInCategory}
           onOpenCategoryManager={handleOpenCategoryManager}

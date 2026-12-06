@@ -5,7 +5,10 @@ import {
   ChevronRight,
   CornerDownRight,
   Film,
+  Folder,
+  FolderOpen,
   FolderPlus,
+  MoreHorizontal,
   Pencil,
   Plus,
   Search,
@@ -121,7 +124,20 @@ export const CategoryModal: React.FC<CategoryModalProps> = ({
   const [videoSearch, setVideoSearch] = useState("");
   const [videoScope, setVideoScope] = useState<VideoScope>("all");
 
+  // 左侧卡片「···」操作菜单
+  const [actionMenu, setActionMenu] = useState<{
+    catId: string;
+    openUp: boolean;
+  } | null>(null);
+
   const subCreateFormRef = useRef<HTMLFormElement | null>(null);
+
+  useEffect(() => {
+    if (!actionMenu) return;
+    const close = () => setActionMenu(null);
+    window.addEventListener("click", close);
+    return () => window.removeEventListener("click", close);
+  }, [actionMenu]);
 
   useEffect(() => {
     if (isOpen && creatingSubParentId) {
@@ -518,13 +534,18 @@ export const CategoryModal: React.FC<CategoryModalProps> = ({
           </div>
         </div>
 
-        {/* 主体：左侧干净分类树 + 右侧大视野封面勾选网格 */}
+        {/* 主体：左侧暗曜集合卡片栏 + 右侧大视野封面勾选网格 */}
         <div className="flex flex-1 overflow-hidden">
-          <aside className="flex w-64 shrink-0 flex-col border-r border-white/[0.07] bg-[#10121B]">
-            <div className="flex items-center justify-between border-b border-white/[0.05] px-4 py-2.5">
-              <span className="text-[11px] font-medium text-dy-muted">
-                分类目录 ({rootCategories.length})
-              </span>
+          <aside className="flex w-[276px] shrink-0 flex-col border-r border-white/[0.07] bg-gradient-to-b from-[#131623] via-[#10121D] to-[#0D0F18]">
+            <div className="flex items-center justify-between border-b border-white/[0.06] px-4 py-3">
+              <div className="flex items-center gap-1.5">
+                <span className="text-[11px] font-semibold tracking-wider text-white/50">
+                  我的分类
+                </span>
+                <span className="rounded-full bg-white/[0.06] px-1.5 py-0.5 font-mono text-[10px] leading-none text-white/50">
+                  {rootCategories.length}
+                </span>
+              </div>
               <button
                 type="button"
                 onClick={() => {
@@ -532,21 +553,21 @@ export const CategoryModal: React.FC<CategoryModalProps> = ({
                   setCreatingSubParentId(null);
                   setCreatingRoot((v) => !v);
                 }}
-                className="inline-flex items-center gap-1 rounded-md px-2 py-1 text-[11px] font-medium text-dy-accent transition hover:bg-dy-accent/15"
+                className="inline-flex items-center gap-1 rounded-full bg-white/[0.06] px-2.5 py-1 text-[11px] font-medium text-white/85 ring-1 ring-white/[0.08] transition hover:bg-dy-accent hover:text-white hover:ring-dy-accent/60 active:scale-95"
               >
-                <Plus className="h-3.5 w-3.5" />
+                <Plus className="h-3 w-3" />
                 新建一级
               </button>
             </div>
 
-            <div className="flex-1 space-y-0.5 overflow-y-auto p-2.5">
+            <div className="dpf-thin-scrollbar flex-1 space-y-2.5 overflow-y-auto p-3">
               {/* 按需展开的新建一级分类表单 */}
               {creatingRoot && (
                 <form
                   onSubmit={handleCreateRoot}
-                  className="mb-2 rounded-xl border border-dy-accent/50 bg-[#1B1E2D] p-2.5 shadow-lg"
+                  className="dpf-pop-in rounded-2xl border border-dy-accent/50 bg-[#1B1E2D] p-3 shadow-xl"
                 >
-                  <div className="mb-1.5 text-[10px] font-medium text-dy-accent">
+                  <div className="mb-2 text-[11px] font-medium text-dy-accent">
                     新建一级分类
                   </div>
                   <input
@@ -554,10 +575,10 @@ export const CategoryModal: React.FC<CategoryModalProps> = ({
                     autoFocus
                     value={newName}
                     onChange={(e) => setNewName(e.target.value)}
-                    placeholder="输入分类名..."
-                    className="w-full rounded-lg border border-white/15 bg-black/35 px-2.5 py-1 text-xs text-white placeholder:text-dy-muted/60 focus:border-dy-accent focus:outline-none"
+                    placeholder="输入分类名称..."
+                    className="w-full rounded-xl border border-white/15 bg-black/35 px-3 py-1.5 text-xs text-white placeholder:text-dy-muted/60 focus:border-dy-accent focus:outline-none"
                   />
-                  <div className="mt-2 flex items-center justify-between gap-1.5">
+                  <div className="mt-2.5 flex items-center justify-between gap-1.5">
                     <div className="flex flex-wrap items-center gap-1.5">
                       {CATEGORY_COLOR_PRESETS.map((c) => (
                         <button
@@ -565,9 +586,9 @@ export const CategoryModal: React.FC<CategoryModalProps> = ({
                           type="button"
                           onClick={() => setNewColor(c.key)}
                           title={c.label}
-                          className={`h-3 w-3 shrink-0 rounded-full transition ${c.dot} ${
+                          className={`h-3.5 w-3.5 shrink-0 rounded-full transition ${c.dot} ${
                             newColor === c.key
-                              ? "scale-110 ring-2 ring-white"
+                              ? `scale-110 ring-2 ring-white ${c.dotGlow}`
                               : "opacity-50 hover:opacity-100"
                           }`}
                         />
@@ -577,18 +598,18 @@ export const CategoryModal: React.FC<CategoryModalProps> = ({
                       {getCategoryColorStyle(newColor).label}
                     </span>
                   </div>
-                  <div className="mt-2 flex items-center justify-end gap-1.5 border-t border-white/[0.06] pt-2">
+                  <div className="mt-2.5 flex items-center justify-end gap-1.5 border-t border-white/[0.06] pt-2">
                     <button
                       type="button"
                       onClick={() => setCreatingRoot(false)}
-                      className="whitespace-nowrap rounded-md px-2 py-0.5 text-[11px] text-dy-muted hover:bg-white/[0.06] hover:text-white"
+                      className="whitespace-nowrap rounded-lg px-2.5 py-1 text-[11px] text-dy-muted hover:bg-white/[0.06] hover:text-white"
                     >
                       取消
                     </button>
                     <button
                       type="submit"
                       disabled={!newName.trim()}
-                      className="whitespace-nowrap rounded-md bg-dy-accent px-2.5 py-0.5 text-[11px] font-medium text-white disabled:opacity-35"
+                      className="whitespace-nowrap rounded-lg bg-dy-accent px-3 py-1 text-[11px] font-medium text-white disabled:opacity-35"
                     >
                       创建
                     </button>
@@ -597,7 +618,7 @@ export const CategoryModal: React.FC<CategoryModalProps> = ({
               )}
 
               {rootCategories.length === 0 && !creatingRoot ? (
-                <div className="flex flex-col items-center justify-center px-4 py-12 text-center text-dy-muted">
+                <div className="flex flex-col items-center justify-center rounded-2xl border border-dashed border-white/[0.12] px-4 py-10 text-center text-dy-muted">
                   <FolderPlus className="mb-2 h-7 w-7 opacity-40" />
                   <p className="text-xs text-dy-text">还没有分类</p>
                   <button
@@ -619,151 +640,276 @@ export const CategoryModal: React.FC<CategoryModalProps> = ({
                     validVideoIdSet
                   ).size;
                   const children = getChildCategories(categories, root.id);
+                  const isBranchActive =
+                    isActive ||
+                    children.some((sub) => sub.id === activeId) ||
+                    creatingSubParentId === root.id;
+                  const hasMenuOpen =
+                    actionMenu?.catId === root.id ||
+                    children.some((c) => actionMenu?.catId === c.id);
 
                   return (
-                    <div key={root.id} className="space-y-0.5">
+                    <div
+                      key={root.id}
+                      style={
+                        isBranchActive
+                          ? {
+                              backgroundImage: `linear-gradient(145deg, ${style.hex}18 0%, rgba(255, 255, 255, 0.035) 58%, rgba(16, 18, 29, 0.6) 100%)`,
+                              borderColor: `${style.hex}44`,
+                              boxShadow: `0 12px 26px -18px ${style.hex}80, inset 0 1px 0 rgba(255, 255, 255, 0.1)`,
+                            }
+                          : undefined
+                      }
+                      className={`group/card relative rounded-2xl border transition-all duration-200 ${
+                        hasMenuOpen ? "z-30" : ""
+                      } ${
+                        isBranchActive
+                          ? ""
+                          : "border-white/[0.06] bg-white/[0.028] shadow-[inset_0_1px_0_rgba(255,255,255,0.04)] hover:border-white/[0.12] hover:bg-white/[0.045]"
+                      }`}
+                    >
                       {editingId === root.id ? (
-                        renderEditCard(root)
+                        <div className="p-2">{renderEditCard(root)}</div>
                       ) : (
-                        <div
-                          onClick={() => selectCategory(root)}
-                          className={`group relative flex cursor-pointer items-center justify-between gap-1.5 rounded-lg px-2.5 py-2 transition ${
-                            isActive
-                              ? "bg-white/[0.11] text-white"
-                              : "text-dy-text/80 hover:bg-white/[0.05] hover:text-white"
-                          }`}
-                        >
-                          {isActive && (
+                        <div className="flex min-h-[46px] items-center gap-1.5 px-2.5 py-2">
+                          <button
+                            type="button"
+                            onClick={() => selectCategory(root)}
+                            className="flex min-w-0 flex-1 items-center gap-2.5 text-left"
+                          >
                             <span
-                              className={`absolute left-0 top-1/2 h-4 w-0.5 -translate-y-1/2 rounded-r ${style.dot}`}
-                            />
-                          )}
-                          <div className="flex min-w-0 items-center gap-2">
+                              className={`flex h-7 w-7 shrink-0 items-center justify-center rounded-xl transition ${
+                                isActive ? style.iconTileActive : style.iconTile
+                              }`}
+                            >
+                              {children.length > 0 ? (
+                                <FolderOpen className="h-3.5 w-3.5" />
+                              ) : (
+                                <Folder className="h-3.5 w-3.5" />
+                              )}
+                            </span>
                             <span
-                              className={`h-2 w-2 shrink-0 rounded-full ${style.dot}`}
-                            />
-                            <span className="truncate text-xs font-medium">
+                              className={`truncate text-[13px] font-semibold ${
+                                isBranchActive ? "text-white" : "text-white/85"
+                              }`}
+                            >
                               {root.name}
                             </span>
-                          </div>
+                          </button>
 
-                          <span className="shrink-0 font-mono text-[11px] tabular-nums text-dy-muted group-hover:hidden group-focus-within:hidden">
-                            {count}
-                          </span>
+                          <div className="relative flex shrink-0 items-center gap-1">
+                            <span
+                              className={`rounded-full px-2 py-0.5 font-mono text-[11px] tabular-nums ${
+                                isActive
+                                  ? "bg-white/20 text-white"
+                                  : "bg-white/[0.06] text-white/55"
+                              }`}
+                            >
+                              {count}
+                            </span>
 
-                          <div className="hidden shrink-0 items-center gap-0.5 group-hover:flex group-focus-within:flex">
                             <button
                               type="button"
                               onClick={(e) => {
                                 e.stopPropagation();
-                                openCreateSubForm(root);
+                                if (actionMenu?.catId === root.id) {
+                                  setActionMenu(null);
+                                  return;
+                                }
+                                const rect =
+                                  e.currentTarget.getBoundingClientRect();
+                                setActionMenu({
+                                  catId: root.id,
+                                  openUp:
+                                    window.innerHeight - rect.bottom < 160,
+                                });
                               }}
-                              className="rounded p-1 text-dy-muted hover:bg-dy-accent/20 hover:text-dy-accent"
-                              title={`在「${root.name}」下新建二级分类`}
+                              className={`flex h-6 w-6 items-center justify-center rounded-lg text-white/50 transition hover:bg-white/[0.12] hover:text-white ${
+                                actionMenu?.catId === root.id || isActive
+                                  ? "opacity-100"
+                                  : "opacity-0 group-hover/card:opacity-100 focus-visible:opacity-100"
+                              }`}
+                              title={`管理「${root.name}」`}
                             >
-                              <Plus className="h-3 w-3" />
+                              <MoreHorizontal className="h-3.5 w-3.5" />
                             </button>
-                            <button
-                              type="button"
-                              onClick={(e) => {
-                                e.stopPropagation();
-                                startEdit(root);
-                              }}
-                              className="rounded p-1 text-dy-muted hover:bg-white/10 hover:text-white"
-                              title="重命名 / 换色"
-                            >
-                              <Pencil className="h-3 w-3" />
-                            </button>
-                            <button
-                              type="button"
-                              onClick={(e) => {
-                                e.stopPropagation();
-                                onDeleteCategory(root.id);
-                              }}
-                              className="rounded p-1 text-dy-muted hover:bg-rose-500/20 hover:text-rose-300"
-                              title="删除一级分类及其二级子分类（原视频不受影响）"
-                            >
-                              <Trash2 className="h-3 w-3" />
-                            </button>
+
+                            {actionMenu?.catId === root.id && (
+                              <div
+                                onClick={(e) => e.stopPropagation()}
+                                className={`dpf-pop-in absolute right-0 z-40 w-36 rounded-xl border border-white/[0.12] bg-[#181B2A]/95 p-1.5 text-xs shadow-2xl backdrop-blur-xl ${
+                                  actionMenu.openUp ? "bottom-7" : "top-7"
+                                }`}
+                              >
+                                <button
+                                  type="button"
+                                  onClick={() => {
+                                    setActionMenu(null);
+                                    openCreateSubForm(root);
+                                  }}
+                                  className="flex w-full items-center gap-2 rounded-lg px-2.5 py-1.5 text-left text-white/90 hover:bg-white/[0.08]"
+                                >
+                                  <Plus className="h-3.5 w-3.5 text-dy-accent" />
+                                  <span>新建二级分类</span>
+                                </button>
+                                <button
+                                  type="button"
+                                  onClick={() => {
+                                    setActionMenu(null);
+                                    startEdit(root);
+                                  }}
+                                  className="flex w-full items-center gap-2 rounded-lg px-2.5 py-1.5 text-left text-white/85 hover:bg-white/[0.08]"
+                                >
+                                  <Pencil className="h-3.5 w-3.5 text-white/60" />
+                                  <span>重命名 / 换色</span>
+                                </button>
+                                <div className="my-1 border-t border-white/[0.07]" />
+                                <button
+                                  type="button"
+                                  onClick={() => {
+                                    setActionMenu(null);
+                                    onDeleteCategory(root.id);
+                                  }}
+                                  className="flex w-full items-center gap-2 rounded-lg px-2.5 py-1.5 text-left text-rose-300 hover:bg-rose-500/20"
+                                >
+                                  <Trash2 className="h-3.5 w-3.5" />
+                                  <span>删除分类</span>
+                                </button>
+                              </div>
+                            )}
                           </div>
                         </div>
                       )}
 
                       {(children.length > 0 ||
-                        creatingSubParentId === root.id) && (
-                        <div className="ml-3.5 space-y-0.5 border-l border-white/[0.08] pl-2">
-                          {children.map((sub) => {
-                            const isSubActive = sub.id === activeId;
-                            const subStyle = getCategoryColorStyle(sub.color);
-                            const subCount = sub.video_ids.filter((id) =>
-                              validVideoIdSet.has(id)
-                            ).length;
+                        creatingSubParentId === root.id ||
+                        isActive) && (
+                        <div className="px-2 pb-2">
+                          <div className="mb-2 border-t border-white/[0.06]" />
+                          {children.length > 0 && (
+                            <div className="space-y-1">
+                              {children.map((sub) => {
+                                const isSubActive = sub.id === activeId;
+                                const subStyle = getCategoryColorStyle(
+                                  sub.color
+                                );
+                                const subCount = sub.video_ids.filter((id) =>
+                                  validVideoIdSet.has(id)
+                                ).length;
 
-                            if (editingId === sub.id) {
-                              return renderEditCard(sub);
-                            }
+                                if (editingId === sub.id) {
+                                  return renderEditCard(sub);
+                                }
 
-                            return (
-                              <div
-                                key={sub.id}
-                                onClick={() => selectCategory(sub)}
-                                className={`group relative flex cursor-pointer items-center justify-between gap-1.5 rounded-lg px-2 py-1.5 transition ${
-                                  isSubActive
-                                    ? "bg-white/[0.11] text-white"
-                                    : "text-dy-muted hover:bg-white/[0.05] hover:text-dy-text"
-                                }`}
-                              >
-                                {isSubActive && (
-                                  <span
-                                    className={`absolute left-0 top-1/2 h-3.5 w-0.5 -translate-y-1/2 rounded-r ${subStyle.dot}`}
-                                  />
-                                )}
-                                <div className="flex min-w-0 items-center gap-2">
-                                  <span
-                                    className={`h-1.5 w-1.5 shrink-0 rounded-full ${subStyle.dot}`}
-                                  />
-                                  <span className="truncate text-xs">
-                                    {sub.name}
-                                  </span>
-                                </div>
-
-                                <span className="shrink-0 font-mono text-[10px] tabular-nums opacity-70 group-hover:hidden group-focus-within:hidden">
-                                  {subCount}
-                                </span>
-
-                                <div className="hidden shrink-0 items-center gap-0.5 group-hover:flex group-focus-within:flex">
-                                  <button
-                                    type="button"
-                                    onClick={(e) => {
-                                      e.stopPropagation();
-                                      startEdit(sub);
-                                    }}
-                                    className="rounded p-1 text-dy-muted hover:bg-white/10 hover:text-white"
-                                    title="重命名 / 换色"
+                                return (
+                                  <div
+                                    key={sub.id}
+                                    className={`group/sub relative flex min-h-[34px] items-center gap-1 rounded-xl px-2.5 py-1.5 transition ${
+                                      actionMenu?.catId === sub.id ? "z-30" : ""
+                                    } ${
+                                      isSubActive
+                                        ? subStyle.subPillSoft
+                                        : "bg-white/[0.025] text-white/75 hover:bg-white/[0.075] hover:text-white"
+                                    }`}
                                   >
-                                    <Pencil className="h-3 w-3" />
-                                  </button>
-                                  <button
-                                    type="button"
-                                    onClick={(e) => {
-                                      e.stopPropagation();
-                                      onDeleteCategory(sub.id);
-                                    }}
-                                    className="rounded p-1 text-dy-muted hover:bg-rose-500/20 hover:text-rose-300"
-                                    title="删除二级分类（视频仍保留在上级分类中）"
-                                  >
-                                    <Trash2 className="h-3 w-3" />
-                                  </button>
-                                </div>
-                              </div>
-                            );
-                          })}
+                                    <button
+                                      type="button"
+                                      onClick={() => selectCategory(sub)}
+                                      className="flex min-w-0 flex-1 items-center gap-2 text-left"
+                                    >
+                                      <span
+                                        className={`h-2 w-2 shrink-0 rounded-full ${subStyle.dot} ${
+                                          isSubActive ? subStyle.dotGlow : ""
+                                        }`}
+                                      />
+                                      <span className="truncate text-xs font-medium">
+                                        {sub.name}
+                                      </span>
+                                    </button>
 
-                          {creatingSubParentId === root.id && (
+                                    <div className="relative flex shrink-0 items-center gap-1">
+                                      <span
+                                        className={`rounded-full px-1.5 py-0.5 font-mono text-[10px] tabular-nums ${
+                                          isSubActive
+                                            ? "bg-white/20 text-white"
+                                            : "bg-white/[0.05] text-white/50"
+                                        }`}
+                                      >
+                                        {subCount}
+                                      </span>
+                                      <button
+                                        type="button"
+                                        onClick={(e) => {
+                                          e.stopPropagation();
+                                          if (actionMenu?.catId === sub.id) {
+                                            setActionMenu(null);
+                                            return;
+                                          }
+                                          const rect =
+                                            e.currentTarget.getBoundingClientRect();
+                                          setActionMenu({
+                                            catId: sub.id,
+                                            openUp:
+                                              window.innerHeight - rect.bottom <
+                                              130,
+                                          });
+                                        }}
+                                        className={`flex h-5 w-5 items-center justify-center rounded-md text-white/50 transition hover:bg-white/[0.12] hover:text-white ${
+                                          actionMenu?.catId === sub.id ||
+                                          isSubActive
+                                            ? "opacity-100"
+                                            : "opacity-0 group-hover/sub:opacity-100 focus-visible:opacity-100"
+                                        }`}
+                                        title={`管理「${sub.name}」`}
+                                      >
+                                        <MoreHorizontal className="h-3.5 w-3.5" />
+                                      </button>
+
+                                      {actionMenu?.catId === sub.id && (
+                                        <div
+                                          onClick={(e) => e.stopPropagation()}
+                                          className={`dpf-pop-in absolute right-0 z-40 w-32 rounded-xl border border-white/[0.12] bg-[#181B2A]/95 p-1.5 text-xs shadow-2xl backdrop-blur-xl ${
+                                            actionMenu.openUp
+                                              ? "bottom-6"
+                                              : "top-6"
+                                          }`}
+                                        >
+                                          <button
+                                            type="button"
+                                            onClick={() => {
+                                              setActionMenu(null);
+                                              startEdit(sub);
+                                            }}
+                                            className="flex w-full items-center gap-2 rounded-lg px-2 py-1.5 text-left text-white/85 hover:bg-white/[0.08]"
+                                          >
+                                            <Pencil className="h-3 w-3 text-white/60" />
+                                            <span>重命名</span>
+                                          </button>
+                                          <button
+                                            type="button"
+                                            onClick={() => {
+                                              setActionMenu(null);
+                                              onDeleteCategory(sub.id);
+                                            }}
+                                            className="flex w-full items-center gap-2 rounded-lg px-2 py-1.5 text-left text-rose-300 hover:bg-rose-500/20"
+                                          >
+                                            <Trash2 className="h-3 w-3" />
+                                            <span>删除</span>
+                                          </button>
+                                        </div>
+                                      )}
+                                    </div>
+                                  </div>
+                                );
+                              })}
+                            </div>
+                          )}
+
+                          {creatingSubParentId === root.id ? (
                             <form
                               ref={subCreateFormRef}
                               onSubmit={handleCreateSub}
-                              className="my-1 rounded-xl border border-dy-accent/50 bg-[#1B1E2D] p-2.5 shadow-lg"
+                              className="dpf-pop-in mt-1.5 rounded-xl border border-dy-accent/50 bg-[#1B1E2D] p-2.5 shadow-lg"
                             >
                               <div className="mb-1.5 flex items-center gap-1 text-[10px] font-medium text-dy-accent">
                                 <CornerDownRight className="h-3 w-3 shrink-0" />
@@ -783,7 +929,7 @@ export const CategoryModal: React.FC<CategoryModalProps> = ({
                                   }
                                 }}
                                 placeholder="输入二级分类名..."
-                                className="w-full rounded-lg border border-white/15 bg-black/35 px-2.5 py-1 text-xs text-white placeholder:text-dy-muted/60 focus:border-dy-accent focus:outline-none"
+                                className="w-full rounded-lg border border-white/15 bg-black/35 px-2.5 py-1.5 text-xs text-white placeholder:text-dy-muted/60 focus:border-dy-accent focus:outline-none"
                               />
                               <div className="mt-2 flex items-center justify-between gap-1.5">
                                 <div className="flex flex-wrap items-center gap-1.5">
@@ -793,9 +939,9 @@ export const CategoryModal: React.FC<CategoryModalProps> = ({
                                       type="button"
                                       onClick={() => setNewSubColor(c.key)}
                                       title={c.label}
-                                      className={`h-3 w-3 shrink-0 rounded-full transition ${c.dot} ${
+                                      className={`h-3.5 w-3.5 shrink-0 rounded-full transition ${c.dot} ${
                                         newSubColor === c.key
-                                          ? "scale-110 ring-2 ring-white"
+                                          ? `scale-110 ring-2 ring-white ${c.dotGlow}`
                                           : "opacity-50 hover:opacity-100"
                                       }`}
                                     />
@@ -809,19 +955,28 @@ export const CategoryModal: React.FC<CategoryModalProps> = ({
                                 <button
                                   type="button"
                                   onClick={() => setCreatingSubParentId(null)}
-                                  className="whitespace-nowrap rounded-md px-2 py-0.5 text-[11px] text-dy-muted hover:bg-white/[0.06] hover:text-white"
+                                  className="whitespace-nowrap rounded-lg px-2.5 py-1 text-[11px] text-dy-muted hover:bg-white/[0.06] hover:text-white"
                                 >
                                   取消
                                 </button>
                                 <button
                                   type="submit"
                                   disabled={!newSubName.trim()}
-                                  className="whitespace-nowrap rounded-md bg-dy-accent px-2.5 py-0.5 text-[11px] font-medium text-white disabled:opacity-35"
+                                  className="whitespace-nowrap rounded-lg bg-dy-accent px-3 py-1 text-[11px] font-medium text-white disabled:opacity-35"
                                 >
                                   创建
                                 </button>
                               </div>
                             </form>
+                          ) : (
+                            <button
+                              type="button"
+                              onClick={() => openCreateSubForm(root)}
+                              className="mt-1.5 inline-flex h-7 w-full items-center justify-center gap-1 rounded-lg border border-dashed border-white/[0.12] bg-white/[0.02] text-[11px] font-medium text-white/55 transition hover:border-dy-accent/65 hover:bg-dy-accent/15 hover:text-white"
+                            >
+                              <Plus className="h-3 w-3 text-dy-accent" />
+                              <span>添加二级分类</span>
+                            </button>
                           )}
                         </div>
                       )}

@@ -36,6 +36,25 @@
   background: #474c66;
 }
 
+/* 侧边栏极细柔和滚动条（平时几乎隐形，悬停柔和显现） */
+.dpf-thin-scrollbar::-webkit-scrollbar {
+  width: 5px;
+  height: 5px;
+}
+
+.dpf-thin-scrollbar::-webkit-scrollbar-track {
+  background: transparent;
+}
+
+.dpf-thin-scrollbar::-webkit-scrollbar-thumb {
+  background: rgba(255, 255, 255, 0.08);
+  border-radius: 9999px;
+}
+
+.dpf-thin-scrollbar:hover::-webkit-scrollbar-thumb {
+  background: rgba(255, 255, 255, 0.2);
+}
+
 /* 横向分类导航条隐藏滚动条但保留滑动能力 */
 .dpf-no-scrollbar {
   -ms-overflow-style: none;
