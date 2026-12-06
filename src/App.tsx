@@ -26,6 +26,7 @@ import {
   getEffectiveCategoryVideoSet,
   makeSubUncategorizedId,
   parseSubUncategorizedParentId,
+  PlayerMode,
   SortMode,
   UNCATEGORIZED_ID,
   VideoItem,
@@ -38,6 +39,7 @@ export default function App() {
   const [isDemoMode, setIsDemoMode] = useState(true);
   const [dataPaths, setDataPaths] = useState<DataPaths | null>(null);
   const [viewMode, setViewMode] = useState<ViewMode>("gallery");
+  const [playerMode, setPlayerMode] = useState<PlayerMode>("theater");
   const [currentIndex, setCurrentIndex] = useState(0);
 
   // 筛选与排序状态
@@ -121,12 +123,14 @@ export default function App() {
     };
   }, []);
 
-  // 自动在画廊宽屏模式与紧凑手机竖屏播放模式之间切换窗口尺寸（打开宽弹窗时临时恢复宽屏）
+  // 自动在画廊模式、紧凑 9:16 竖屏上下刷模式、大屏横屏影院模式之间切换窗口尺寸（打开弹窗时临时恢复画廊宽屏）
   useEffect(() => {
-    const wantsCompactFeed =
-      viewMode === "feed" && !isCategoryModalOpen && !isImportOpen;
-    setWindowMode(wantsCompactFeed ? "feed" : "gallery").catch(() => {});
-  }, [viewMode, isCategoryModalOpen, isImportOpen]);
+    if (viewMode === "gallery" || isCategoryModalOpen || isImportOpen) {
+      setWindowMode("gallery").catch(() => {});
+      return;
+    }
+    setWindowMode(playerMode === "feed" ? "feed" : "theater").catch(() => {});
+  }, [viewMode, playerMode, isCategoryModalOpen, isImportOpen]);
 
   const persistVideos = (next: VideoItem[], demo = false) => {
     setVideos(next);
@@ -436,6 +440,57 @@ export default function App() {
     persistCategories(next);
   };
 
+  const handleAddVideosToCategory = (
+    videoIds: string[],
+    categoryId: string
+  ) => {
+    const target = categoriesRef.current.find((c) => c.id === categoryId);
+    if (!target || videoIds.length === 0) return;
+    const addSet = new Set(videoIds);
+    const parentId = target.parent_id || null;
+    const next = categoriesRef.current.map((c) => {
+      if (c.id === categoryId || (parentId && c.id === parentId)) {
+        const merged = new Set(c.video_ids);
+        addSet.forEach((id) => merged.add(id));
+        return { ...c, video_ids: Array.from(merged) };
+      }
+      return c;
+    });
+    persistCategories(next);
+    showToast(
+      `已将 ${videoIds.length} 个视频归入「${getCategoryDisplayName(
+        categoriesRef.current,
+        categoryId
+      )}」`
+    );
+  };
+
+  const handleRemoveVideosFromCategory = (
+    videoIds: string[],
+    categoryId: string
+  ) => {
+    const target = categoriesRef.current.find((c) => c.id === categoryId);
+    if (!target || videoIds.length === 0) return;
+    const removeSet = new Set(videoIds);
+    const isRoot = !target.parent_id;
+    const next = categoriesRef.current.map((c) => {
+      if (c.id === categoryId || (isRoot && c.parent_id === categoryId)) {
+        return {
+          ...c,
+          video_ids: c.video_ids.filter((id) => !removeSet.has(id)),
+        };
+      }
+      return c;
+    });
+    persistCategories(next);
+    showToast(
+      `已从「${getCategoryDisplayName(
+        categoriesRef.current,
+        categoryId
+      )}」移出 ${videoIds.length} 个视频`
+    );
+  };
+
   const handleOpenCategoryManager = (
     categoryId: string | null = null,
     createSubUnderParentId: string | null = null
@@ -558,7 +613,14 @@ export default function App() {
   };
 
   const handleSelectVideo = (index: number) => {
+    setPlayerMode("theater");
     setCurrentIndex(index);
+    setViewMode("feed");
+  };
+
+  const handleStartFeed = () => {
+    setPlayerMode("feed");
+    setCurrentIndex(0);
     setViewMode("feed");
   };
 
@@ -609,16 +671,22 @@ export default function App() {
           onSelectVideo={handleSelectVideo}
           onToggleFavorite={handleToggleFavorite}
           onToggleVideoInCategory={handleToggleVideoInCategory}
+          onCreateCategory={handleCreateCategory}
+          onRenameCategory={handleRenameCategory}
+          onDeleteCategory={handleDeleteCategory}
+          onAddVideosToCategory={handleAddVideosToCategory}
+          onRemoveVideosFromCategory={handleRemoveVideosFromCategory}
           onOpenCategoryManager={handleOpenCategoryManager}
           onOpenImport={() => setIsImportOpen(true)}
           onOpenLogin={handleOpenLoginWindow}
-          onStartFeed={() => handleSelectVideo(0)}
+          onStartFeed={handleStartFeed}
           onCacheMissingCovers={() => void runCoverCache(videos)}
         />
       ) : (
         <FeedView
           videos={filteredVideos}
           categories={categories}
+          playerMode={playerMode}
           activeCategoryName={
             selectedCategoryId
               ? getCategoryDisplayName(categories, selectedCategoryId) || null
@@ -632,6 +700,7 @@ export default function App() {
           )}
           isObstructed={isImportOpen || isCategoryModalOpen}
           onChangeIndex={setCurrentIndex}
+          onChangePlayerMode={setPlayerMode}
           onBackToGallery={() => setViewMode("gallery")}
           onToggleFavorite={(id) => handleToggleFavorite(id)}
           onToggleVideoInCategory={handleToggleVideoInCategory}

@@ -1100,14 +1100,21 @@ async fn prefetch_video_media(
     Ok(())
 }
 
-/// 在画廊宽屏模式（"gallery"）与紧凑手机竖屏播放模式（"feed"）之间自动切换窗口大小并记忆位置
+/// 在画廊宽屏模式（"gallery"）、紧凑手机竖屏上下刷模式（"feed"）
+/// 与大屏横屏视频自适应影院模式（"theater"）之间自动切换窗口尺寸并记忆位置
 #[tauri::command]
 async fn set_window_mode(
     app: AppHandle,
     layout: State<'_, WindowLayoutState>,
     mode: String,
+    video_width: Option<u32>,
+    video_height: Option<u32>,
 ) -> Result<(), String> {
-    let target_mode = if mode == "feed" { "feed" } else { "gallery" };
+    let target_mode = match mode.as_str() {
+        "feed" => "feed",
+        "theater" => "theater",
+        _ => "gallery",
+    };
     let win = app
         .get_webview_window("main")
         .ok_or_else(|| "无法获取主窗口".to_string())?;
@@ -1117,11 +1124,13 @@ async fn set_window_mode(
         .lock()
         .map_err(|_| "窗口布局状态锁异常".to_string())?;
 
-    if guard.mode == target_mode {
+    let has_video_dims = matches!((video_width, video_height), (Some(w), Some(h)) if w > 0 && h > 0);
+    if guard.mode == target_mode && !(target_mode == "theater" && has_video_dims) {
         return Ok(());
     }
 
-    if target_mode == "feed" {
+    // 离开画廊模式时快照当前画廊尺寸、位置与最大化状态
+    if guard.mode == "gallery" && target_mode != "gallery" {
         let maximized = win.is_maximized().unwrap_or(false);
         let size = win.inner_size().unwrap_or(PhysicalSize::new(1280, 820));
         let pos = win.outer_position().unwrap_or(PhysicalPosition::new(120, 80));
@@ -1132,8 +1141,32 @@ async fn set_window_mode(
             y: pos.y,
             maximized,
         });
+    }
 
-        if maximized {
+    // 离开紧凑竖屏上下刷模式时记忆用户手动调整过的紧凑窗口大小
+    if guard.mode == "feed" && target_mode != "feed" && !win.is_maximized().unwrap_or(false) {
+        if let Ok(cur) = win.inner_size() {
+            if cur.width >= 300 && cur.height >= 500 && cur.width < 700 {
+                guard.feed_size = Some((cur.width, cur.height));
+            }
+        }
+    }
+
+    let scale = win.scale_factor().unwrap_or(1.0);
+    let (mon_logical_w, mon_logical_h) = win
+        .current_monitor()
+        .ok()
+        .flatten()
+        .map(|m| {
+            (
+                m.size().width as f64 / scale,
+                m.size().height as f64 / scale,
+            )
+        })
+        .unwrap_or((1600.0, 960.0));
+
+    if target_mode == "feed" {
+        if win.is_maximized().unwrap_or(false) {
             let _ = win.unmaximize();
         }
 
@@ -1142,13 +1175,6 @@ async fn set_window_mode(
         if let Some((fw, fh)) = guard.feed_size {
             let _ = win.set_size(PhysicalSize::new(fw, fh));
         } else {
-            let scale = win.scale_factor().unwrap_or(1.0);
-            let mon_logical_h = win
-                .current_monitor()
-                .ok()
-                .flatten()
-                .map(|m| m.size().height as f64 / scale)
-                .unwrap_or(900.0);
             // 自适应当前显示器高度：紧凑贴合 9:16 手机比例，不顶到任务栏
             let feed_h = (mon_logical_h - 110.0).clamp(580.0, 760.0).round();
             let feed_w = (feed_h * 9.0 / 16.0).round().clamp(340.0, 440.0);
@@ -1156,16 +1182,56 @@ async fn set_window_mode(
         }
         let _ = win.center();
         guard.mode = "feed".to_string();
-    } else {
-        // 记忆用户手动微调过的手机窗口大小
-        if !win.is_maximized().unwrap_or(false) {
-            if let Ok(cur) = win.inner_size() {
-                if cur.width >= 300 && cur.height >= 500 && cur.width < 700 {
-                    guard.feed_size = Some((cur.width, cur.height));
-                }
-            }
+    } else if target_mode == "theater" {
+        if win.is_maximized().unwrap_or(false) {
+            let _ = win.unmaximize();
         }
 
+        let _ = win.set_min_size(Some(LogicalSize::new(420.0, 320.0)));
+
+        // 大屏影院可用区域：留足任务栏与标题栏呼吸空间，画面足够大且精准贴合视频比例
+        let max_w = (mon_logical_w * 0.84).clamp(720.0, 1460.0);
+        let max_h = (mon_logical_h - 110.0).clamp(480.0, 900.0);
+
+        let (target_w, target_h) = if let (Some(vw), Some(vh)) = (video_width, video_height) {
+            if vw > 0 && vh > 0 {
+                let ratio = (vw as f64) / (vh as f64);
+                let (w, h) = if max_w / max_h > ratio {
+                    (max_h * ratio, max_h)
+                } else {
+                    (max_w, max_w / ratio)
+                };
+                (
+                    w.round().clamp(420.0, max_w),
+                    h.round().clamp(320.0, max_h),
+                )
+            } else {
+                let init_w = max_w.min(1360.0);
+                let init_h = (init_w * 9.0 / 16.0).min(max_h);
+                ((init_h * 16.0 / 9.0).round(), init_h.round())
+            }
+        } else {
+            // 初始打开（元数据尚未返回前）：默认大号 16:9 横屏窗口
+            let init_w = max_w.min(1360.0);
+            let init_h = (init_w * 9.0 / 16.0).min(max_h);
+            ((init_h * 16.0 / 9.0).round(), init_h.round())
+        };
+
+        let should_resize = match win.inner_size() {
+            Ok(cur) => {
+                let cur_w = cur.width as f64 / scale;
+                let cur_h = cur.height as f64 / scale;
+                (cur_w - target_w).abs() > 4.0 || (cur_h - target_h).abs() > 4.0
+            }
+            Err(_) => true,
+        };
+
+        if should_resize || guard.mode != "theater" {
+            let _ = win.set_size(LogicalSize::new(target_w, target_h));
+            let _ = win.center();
+        }
+        guard.mode = "theater".to_string();
+    } else {
         let _ = win.set_min_size(Some(LogicalSize::new(900.0, 640.0)));
 
         if let Some(saved) = guard.gallery_bounds.clone() {

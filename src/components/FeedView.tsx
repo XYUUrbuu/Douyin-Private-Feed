@@ -18,12 +18,17 @@ import {
   LogIn,
   Maximize2,
   Minimize2,
+  Monitor,
   MoreHorizontal,
+  Pause,
   Play,
   Plus,
   RefreshCw,
   Repeat,
   Shuffle,
+  SkipBack,
+  SkipForward,
+  Smartphone,
   Tag,
   Volume2,
   VolumeX,
@@ -36,6 +41,7 @@ import {
   ResolvedMedia,
   resolveCoverSrc,
   resolveVideoMedia,
+  setWindowMode,
 } from "../lib/tauriBridge";
 import {
   CategoryItem,
@@ -45,18 +51,21 @@ import {
   getEffectiveCategoryVideoSet,
   getRootCategories,
   getVideoCategoryBadges,
+  PlayerMode,
   VideoItem,
 } from "../types/video";
 
 interface FeedViewProps {
   videos: VideoItem[];
   categories: CategoryItem[];
+  playerMode: PlayerMode;
   activeCategoryName?: string | null;
   allTags: string[];
   dataDir?: string | null;
   currentIndex: number;
   isObstructed: boolean;
   onChangeIndex: (nextIndex: number) => void;
+  onChangePlayerMode: (mode: PlayerMode) => void;
   onBackToGallery: () => void;
   onToggleFavorite: (awemeId: string) => void;
   onToggleVideoInCategory: (awemeId: string, categoryId: string) => void;
@@ -91,12 +100,14 @@ function formatTime(seconds: number): string {
 export const FeedView: React.FC<FeedViewProps> = ({
   videos,
   categories,
+  playerMode,
   activeCategoryName,
   allTags,
   dataDir,
   currentIndex,
   isObstructed,
   onChangeIndex,
+  onChangePlayerMode,
   onBackToGallery,
   onToggleFavorite,
   onToggleVideoInCategory,
@@ -108,7 +119,16 @@ export const FeedView: React.FC<FeedViewProps> = ({
   onNotify,
 }) => {
   const inTauri = isTauriRuntime();
+  const isTheater = playerMode === "theater";
   const currentVideo = videos[currentIndex];
+
+  // 影院横屏模式 HUD 自动隐藏状态（播放中鼠标静止 2.4 秒后自动隐去，保持画面纯净）
+  const [hudVisible, setHudVisible] = useState(true);
+  const hudTimerRef = useRef<number | null>(null);
+  const controlsHoveredRef = useRef(false);
+  const lastFittedDimsRef = useRef<{ width: number; height: number } | null>(
+    null
+  );
 
   // 播放偏好状态
   const [loopSingle, setLoopSingle] = useState(true);
@@ -166,6 +186,73 @@ export const FeedView: React.FC<FeedViewProps> = ({
   const dragMovedRef = useRef(false);
   const holdActiveRef = useRef(false);
 
+  // 在影院模式下自动让桌面窗口精准贴合当前视频的真实宽高比（且尽量大）
+  const fitWindowToMediaDims = useCallback(
+    (w: number, h: number) => {
+      if (!inTauri || !isTheater || isObstructed) return;
+      if (!Number.isFinite(w) || !Number.isFinite(h) || w <= 0 || h <= 0) return;
+      const prev = lastFittedDimsRef.current;
+      if (prev && Math.abs(prev.width - w) <= 2 && Math.abs(prev.height - h) <= 2) {
+        return;
+      }
+      lastFittedDimsRef.current = { width: Math.round(w), height: Math.round(h) };
+      setWindowMode("theater", {
+        width: Math.round(w),
+        height: Math.round(h),
+      }).catch(() => {});
+    },
+    [inTauri, isTheater, isObstructed]
+  );
+
+  // 切换视频或模式时重置已适配尺寸缓存；切回影院模式若有现成尺寸则立即适配
+  useEffect(() => {
+    lastFittedDimsRef.current = null;
+    if (isTheater && !isObstructed) {
+      const v = videoRef.current;
+      if (v && v.videoWidth > 0 && v.videoHeight > 0) {
+        fitWindowToMediaDims(v.videoWidth, v.videoHeight);
+      } else if (media && media.width > 0 && media.height > 0) {
+        fitWindowToMediaDims(media.width, media.height);
+      }
+    }
+  }, [currentVideo?.aweme_id, isTheater, isObstructed]);
+
+  const wakeHud = useCallback(() => {
+    setHudVisible(true);
+    if (hudTimerRef.current) {
+      window.clearTimeout(hudTimerRef.current);
+      hudTimerRef.current = null;
+    }
+    if (!isTheater) return;
+    hudTimerRef.current = window.setTimeout(() => {
+      if (!controlsHoveredRef.current) {
+        setHudVisible(false);
+      }
+    }, 2400);
+  }, [isTheater]);
+
+  useEffect(() => {
+    if (!isTheater) {
+      setHudVisible(true);
+      return;
+    }
+    if (!isPlaying || activeSheet || mediaError || isResolving) {
+      setHudVisible(true);
+      if (hudTimerRef.current) {
+        window.clearTimeout(hudTimerRef.current);
+        hudTimerRef.current = null;
+      }
+      return;
+    }
+    wakeHud();
+    return () => {
+      if (hudTimerRef.current) {
+        window.clearTimeout(hudTimerRef.current);
+        hudTimerRef.current = null;
+      }
+    };
+  }, [isTheater, isPlaying, activeSheet, mediaError, isResolving, wakeHud]);
+
   // 确保旧版嵌入式子 WebView 不会残留显示
   useEffect(() => {
     if (inTauri) {
@@ -216,6 +303,9 @@ export const FeedView: React.FC<FeedViewProps> = ({
           if (resolveSeqRef.current !== seq) return;
           setMedia(res);
           setIsResolving(false);
+          if (res.width > 0 && res.height > 0) {
+            fitWindowToMediaDims(res.width, res.height);
+          }
           if (res.media_type === "images") {
             setVideoReady(true);
             setIsPlaying(true);
@@ -627,12 +717,14 @@ export const FeedView: React.FC<FeedViewProps> = ({
   return (
     <div
       onWheel={handleWheel}
+      onMouseMove={isTheater ? wakeHud : undefined}
       onClick={() => {
         if (showVolumeSlider) setShowVolumeSlider(false);
+        if (isTheater) wakeHud();
       }}
       className="relative flex h-full w-full items-center justify-center overflow-hidden bg-black select-none"
     >
-      {/* 浏览器宽屏预览模式下保留氛围光晕背景；桌面端紧凑手机窗口直接 100% 铺满画面 */}
+      {/* 浏览器宽屏预览模式下保留氛围光晕背景；桌面端窗口直接 100% 铺满画面 */}
       {!inTauri && coverSrc && (
         <>
           <img
@@ -646,7 +738,7 @@ export const FeedView: React.FC<FeedViewProps> = ({
         </>
       )}
 
-      {/* 手机端 9:16 沉浸播放画框（桌面端窗口本身即为紧凑手机尺寸，无多余外边距） */}
+      {/* 播放主画框（桌面端影院与上下刷窗口均自动适配尺寸，画面 100% 贴边铺满） */}
       <div
         className={`relative z-10 flex h-full w-full items-center justify-center ${
           inTauri ? "p-0" : "px-4 py-3.5"
@@ -662,6 +754,8 @@ export const FeedView: React.FC<FeedViewProps> = ({
           className={`relative flex flex-col overflow-hidden bg-black transition-transform duration-150 ${
             inTauri
               ? "h-full w-full"
+              : isTheater
+              ? "aspect-video max-h-[88vh] w-full max-w-[1200px] rounded-2xl shadow-[0_24px_80px_rgba(0,0,0,0.85)] ring-1 ring-white/15"
               : "h-full max-h-[920px] aspect-[9/16] max-w-full rounded-[28px] shadow-[0_24px_80px_rgba(0,0,0,0.85)] ring-1 ring-white/15"
           }`}
         >
@@ -704,6 +798,9 @@ export const FeedView: React.FC<FeedViewProps> = ({
                   setDuration(v.duration || 0);
                   v.volume = volume;
                   v.playbackRate = effectiveRate;
+                  if (v.videoWidth > 0 && v.videoHeight > 0) {
+                    fitWindowToMediaDims(v.videoWidth, v.videoHeight);
+                  }
                 }}
                 onCanPlay={(e) => {
                   setVideoReady(true);
@@ -748,6 +845,12 @@ export const FeedView: React.FC<FeedViewProps> = ({
                 <img
                   src={media.image_urls[slideImgIndex] || media.image_urls[0]}
                   alt={currentVideo.title}
+                  onLoad={(e) => {
+                    const img = e.currentTarget;
+                    if (img.naturalWidth > 0 && img.naturalHeight > 0) {
+                      fitWindowToMediaDims(img.naturalWidth, img.naturalHeight);
+                    }
+                  }}
                   className={`h-full w-full transition-all duration-300 ${
                     fillMode === "cover" ? "object-cover" : "object-contain"
                   }`}
@@ -903,132 +1006,200 @@ export const FeedView: React.FC<FeedViewProps> = ({
             ))}
           </div>
 
-          {/* 顶部沉浸状态栏（渐变通透，清屏模式时淡出，仅保留还原清屏键） */}
-          <div
-            onPointerDown={(e) => e.stopPropagation()}
-            className={`pointer-events-none absolute inset-x-0 top-0 z-20 flex items-center justify-between bg-gradient-to-b from-black/70 via-black/30 to-transparent px-3.5 pb-6 pt-3.5 transition-opacity duration-200 ${
-              cleanMode ? "opacity-0 hover:opacity-100" : "opacity-100"
-            }`}
-          >
-            <div className="pointer-events-auto flex items-center gap-1.5">
-              <button
-                type="button"
-                onClick={onBackToGallery}
-                className="inline-flex h-8 items-center gap-1 rounded-full bg-black/40 px-2.5 text-xs font-medium text-white backdrop-blur-md transition hover:bg-black/65 active:scale-95"
-                title="返回画廊 (Esc)"
-              >
-                <ArrowLeft className="h-3.5 w-3.5" />
-                <span>返回</span>
-              </button>
-
-              <span className="max-w-[120px] truncate rounded-full bg-black/35 px-2.5 py-1 font-mono text-[11px] text-white/90 backdrop-blur-md">
-                {activeCategoryName ? `${activeCategoryName} · ` : ""}
-                {currentIndex + 1}/{videos.length}
-              </span>
-
-              {videos.length > 1 && (
-                <div className="flex items-center gap-0.5 rounded-full bg-black/35 p-0.5 backdrop-blur-md">
-                  <button
-                    type="button"
-                    onClick={goPrev}
-                    className="flex h-6 w-6 items-center justify-center rounded-full text-white/90 transition hover:bg-white/20 active:scale-90"
-                    title="上一条 (↑ / W / 滚轮上滑)"
-                  >
-                    <ChevronUp className="h-3.5 w-3.5" />
-                  </button>
-                  <button
-                    type="button"
-                    onClick={goNext}
-                    className="flex h-6 w-6 items-center justify-center rounded-full text-white/90 transition hover:bg-white/20 active:scale-90"
-                    title="下一条 (↓ / S / 滚轮下滑)"
-                  >
-                    <ChevronDown className="h-3.5 w-3.5" />
-                  </button>
-                </div>
-              )}
-            </div>
-
-            <div className="pointer-events-auto flex items-center gap-1.5">
-              <button
-                type="button"
-                onClick={cycleSpeed}
-                className="flex h-8 items-center justify-center rounded-full bg-black/40 px-2.5 font-mono text-[11px] font-medium text-white backdrop-blur-md transition hover:bg-black/65 active:scale-95"
-                title="切换播放倍速（也可长按画面临时 2x）"
-              >
-                {playbackRate === 1 ? "1.0x" : `${playbackRate}x`}
-              </button>
-
-              <div className="relative">
+          {/* 顶部状态栏：横屏影院模式（自动隐藏桌面影院顶栏） vs 手机上下刷模式 */}
+          {isTheater ? (
+            <div
+              onPointerDown={(e) => e.stopPropagation()}
+              onMouseEnter={() => {
+                controlsHoveredRef.current = true;
+                setHudVisible(true);
+              }}
+              onMouseLeave={() => {
+                controlsHoveredRef.current = false;
+                wakeHud();
+              }}
+              className={`pointer-events-none absolute inset-x-0 top-0 z-20 flex items-center justify-between gap-3 bg-gradient-to-b from-black/80 via-black/40 to-transparent px-4 pb-8 pt-3.5 transition-opacity duration-200 ${
+                cleanMode || !hudVisible
+                  ? "opacity-0 hover:opacity-100"
+                  : "opacity-100"
+              }`}
+            >
+              <div className="pointer-events-auto flex min-w-0 items-center gap-2.5">
                 <button
                   type="button"
-                  onClick={(e) => {
-                    e.stopPropagation();
-                    setShowVolumeSlider((v) => !v);
-                  }}
-                  onDoubleClick={(e) => {
-                    e.stopPropagation();
-                    setMuted((v) => !v);
-                  }}
-                  className={`flex h-8 w-8 items-center justify-center rounded-full backdrop-blur-md transition active:scale-95 ${
-                    muted
-                      ? "bg-amber-500/30 text-amber-200"
-                      : "bg-black/40 text-white hover:bg-black/65"
-                  }`}
-                  title={muted ? "已静音 (M)" : "音量调节 (M 静音)"}
+                  onClick={onBackToGallery}
+                  className="inline-flex h-8 shrink-0 items-center gap-1.5 rounded-full bg-black/50 px-3 text-xs font-medium text-white backdrop-blur-md transition hover:bg-black/75 active:scale-95"
+                  title="返回画廊 (Esc)"
                 >
-                  {muted || volume === 0 ? (
-                    <VolumeX className="h-3.5 w-3.5" />
-                  ) : (
-                    <Volume2 className="h-3.5 w-3.5" />
-                  )}
+                  <ArrowLeft className="h-3.5 w-3.5" />
+                  <span>返回</span>
                 </button>
 
-                {showVolumeSlider && (
-                  <div
-                    onClick={(e) => e.stopPropagation()}
-                    className="absolute right-0 top-10 z-30 flex flex-col items-center gap-2 rounded-2xl border border-white/15 bg-[#161823]/95 px-2.5 py-3 shadow-2xl backdrop-blur-xl"
-                  >
-                    <input
-                      type="range"
-                      min={0}
-                      max={1}
-                      step={0.05}
-                      value={muted ? 0 : volume}
-                      onChange={(e) => {
-                        const val = Number(e.target.value);
-                        setVolume(val);
-                        setMuted(val === 0);
-                      }}
-                      className="h-20 w-1.5 cursor-pointer accent-dy-accent [writing-mode:vertical-lr] [direction:rtl]"
-                    />
+                <span className="shrink-0 rounded-full bg-black/45 px-2.5 py-1 font-mono text-[11px] text-white/85 backdrop-blur-md">
+                  {activeCategoryName ? `${activeCategoryName} · ` : ""}
+                  {currentIndex + 1}/{videos.length}
+                </span>
+
+                <h2
+                  className="min-w-0 truncate text-xs font-medium text-white/95 drop-shadow"
+                  title={currentVideo.title}
+                >
+                  {currentVideo.title}
+                </h2>
+              </div>
+
+              <div className="pointer-events-auto flex shrink-0 items-center gap-1.5">
+                <button
+                  type="button"
+                  onClick={() => onChangePlayerMode("feed")}
+                  className="inline-flex h-8 items-center gap-1.5 rounded-full bg-black/50 px-3 text-[11px] font-medium text-white/90 backdrop-blur-md transition hover:bg-black/75 active:scale-95"
+                  title="切换为紧凑 9:16 手机竖屏上下刷模式"
+                >
+                  <Smartphone className="h-3.5 w-3.5 text-dy-accent" />
+                  <span>上下刷模式</span>
+                </button>
+
+                <button
+                  type="button"
+                  onClick={() => setCleanMode((v) => !v)}
+                  className="flex h-8 w-8 items-center justify-center rounded-full bg-black/50 text-white backdrop-blur-md transition hover:bg-black/75 active:scale-95"
+                  title={cleanMode ? "退出清屏 (C)" : "纯净清屏 (C)"}
+                >
+                  {cleanMode ? (
+                    <Eye className="h-3.5 w-3.5" />
+                  ) : (
+                    <EyeOff className="h-3.5 w-3.5" />
+                  )}
+                </button>
+              </div>
+            </div>
+          ) : (
+            <div
+              onPointerDown={(e) => e.stopPropagation()}
+              className={`pointer-events-none absolute inset-x-0 top-0 z-20 flex items-center justify-between bg-gradient-to-b from-black/70 via-black/30 to-transparent px-3.5 pb-6 pt-3.5 transition-opacity duration-200 ${
+                cleanMode ? "opacity-0 hover:opacity-100" : "opacity-100"
+              }`}
+            >
+              <div className="pointer-events-auto flex items-center gap-1.5">
+                <button
+                  type="button"
+                  onClick={onBackToGallery}
+                  className="inline-flex h-8 items-center gap-1 rounded-full bg-black/40 px-2.5 text-xs font-medium text-white backdrop-blur-md transition hover:bg-black/65 active:scale-95"
+                  title="返回画廊 (Esc)"
+                >
+                  <ArrowLeft className="h-3.5 w-3.5" />
+                  <span>返回</span>
+                </button>
+
+                <span className="max-w-[120px] truncate rounded-full bg-black/35 px-2.5 py-1 font-mono text-[11px] text-white/90 backdrop-blur-md">
+                  {activeCategoryName ? `${activeCategoryName} · ` : ""}
+                  {currentIndex + 1}/{videos.length}
+                </span>
+
+                {videos.length > 1 && (
+                  <div className="flex items-center gap-0.5 rounded-full bg-black/35 p-0.5 backdrop-blur-md">
                     <button
                       type="button"
-                      onClick={() => setMuted((v) => !v)}
-                      className="text-[10px] text-dy-muted hover:text-white"
+                      onClick={goPrev}
+                      className="flex h-6 w-6 items-center justify-center rounded-full text-white/90 transition hover:bg-white/20 active:scale-90"
+                      title="上一条 (↑ / W / 滚轮上滑)"
                     >
-                      {muted ? "取消静音" : "静音"}
+                      <ChevronUp className="h-3.5 w-3.5" />
+                    </button>
+                    <button
+                      type="button"
+                      onClick={goNext}
+                      className="flex h-6 w-6 items-center justify-center rounded-full text-white/90 transition hover:bg-white/20 active:scale-90"
+                      title="下一条 (↓ / S / 滚轮下滑)"
+                    >
+                      <ChevronDown className="h-3.5 w-3.5" />
                     </button>
                   </div>
                 )}
               </div>
 
-              <button
-                type="button"
-                onClick={() => setCleanMode((v) => !v)}
-                className="flex h-8 w-8 items-center justify-center rounded-full bg-black/40 text-white backdrop-blur-md transition hover:bg-black/65 active:scale-95"
-                title={cleanMode ? "退出清屏 (C)" : "纯净清屏 (C)"}
-              >
-                {cleanMode ? (
-                  <Eye className="h-3.5 w-3.5" />
-                ) : (
-                  <EyeOff className="h-3.5 w-3.5" />
-                )}
-              </button>
-            </div>
-          </div>
+              <div className="pointer-events-auto flex items-center gap-1.5">
+                <button
+                  type="button"
+                  onClick={cycleSpeed}
+                  className="flex h-8 items-center justify-center rounded-full bg-black/40 px-2.5 font-mono text-[11px] font-medium text-white backdrop-blur-md transition hover:bg-black/65 active:scale-95"
+                  title="切换播放倍速（也可长按画面临时 2x）"
+                >
+                  {playbackRate === 1 ? "1.0x" : `${playbackRate}x`}
+                </button>
 
-          {/* 手机端经典右侧悬浮操作栏 */}
-          {!cleanMode && (
+                <div className="relative">
+                  <button
+                    type="button"
+                    onClick={(e) => {
+                      e.stopPropagation();
+                      setShowVolumeSlider((v) => !v);
+                    }}
+                    onDoubleClick={(e) => {
+                      e.stopPropagation();
+                      setMuted((v) => !v);
+                    }}
+                    className={`flex h-8 w-8 items-center justify-center rounded-full backdrop-blur-md transition active:scale-95 ${
+                      muted
+                        ? "bg-amber-500/30 text-amber-200"
+                        : "bg-black/40 text-white hover:bg-black/65"
+                    }`}
+                    title={muted ? "已静音 (M)" : "音量调节 (M 静音)"}
+                  >
+                    {muted || volume === 0 ? (
+                      <VolumeX className="h-3.5 w-3.5" />
+                    ) : (
+                      <Volume2 className="h-3.5 w-3.5" />
+                    )}
+                  </button>
+
+                  {showVolumeSlider && (
+                    <div
+                      onClick={(e) => e.stopPropagation()}
+                      className="absolute right-0 top-10 z-30 flex flex-col items-center gap-2 rounded-2xl border border-white/15 bg-[#161823]/95 px-2.5 py-3 shadow-2xl backdrop-blur-xl"
+                    >
+                      <input
+                        type="range"
+                        min={0}
+                        max={1}
+                        step={0.05}
+                        value={muted ? 0 : volume}
+                        onChange={(e) => {
+                          const val = Number(e.target.value);
+                          setVolume(val);
+                          setMuted(val === 0);
+                        }}
+                        className="h-20 w-1.5 cursor-pointer accent-dy-accent [writing-mode:vertical-lr] [direction:rtl]"
+                      />
+                      <button
+                        type="button"
+                        onClick={() => setMuted((v) => !v)}
+                        className="text-[10px] text-dy-muted hover:text-white"
+                      >
+                        {muted ? "取消静音" : "静音"}
+                      </button>
+                    </div>
+                  )}
+                </div>
+
+                <button
+                  type="button"
+                  onClick={() => setCleanMode((v) => !v)}
+                  className="flex h-8 w-8 items-center justify-center rounded-full bg-black/40 text-white backdrop-blur-md transition hover:bg-black/65 active:scale-95"
+                  title={cleanMode ? "退出清屏 (C)" : "纯净清屏 (C)"}
+                >
+                  {cleanMode ? (
+                    <Eye className="h-3.5 w-3.5" />
+                  ) : (
+                    <EyeOff className="h-3.5 w-3.5" />
+                  )}
+                </button>
+              </div>
+            </div>
+          )}
+
+          {/* 手机端经典右侧悬浮操作栏（仅紧凑上下刷模式展示） */}
+          {!isTheater && !cleanMode && (
             <div
               onPointerDown={(e) => e.stopPropagation()}
               className="absolute bottom-16 right-2.5 z-20 flex flex-col items-center gap-2.5"
@@ -1187,8 +1358,8 @@ export const FeedView: React.FC<FeedViewProps> = ({
             </div>
           )}
 
-          {/* 手机端经典左下角文案、分类与标签浮层 */}
-          {!cleanMode && (
+          {/* 手机端经典左下角文案、分类与标签浮层（仅紧凑上下刷模式展示） */}
+          {!isTheater && !cleanMode && (
             <div
               onPointerDown={(e) => e.stopPropagation()}
               className="pointer-events-none absolute inset-x-0 bottom-0 z-10 bg-gradient-to-t from-black/85 via-black/45 to-transparent px-4 pb-6 pt-16 pr-16"
@@ -1254,66 +1425,305 @@ export const FeedView: React.FC<FeedViewProps> = ({
             </div>
           )}
 
-          {/* 底部手机风可拖拽进度条 */}
-          {media?.media_type === "video" && duration > 0 && (
-            <div
-              ref={scrubRef}
-              onPointerDown={handleScrubPointerDown}
-              onPointerMove={handleScrubPointerMove}
-              onPointerUp={handleScrubPointerUp}
-              onPointerLeave={() => {
-                if (!isScrubbing) setHoverScrubTime(null);
-              }}
-              className="group/scrub absolute inset-x-0 bottom-0 z-30 flex h-5 cursor-pointer items-end px-3 pb-1.5"
-            >
-              {/* 悬停 / 拖拽时的时间气泡 */}
-              {(isScrubbing || hoverScrubTime !== null) && (
-                <div
-                  style={{
-                    left: `${Math.max(12, Math.min(88, hoverScrubPct * 100))}%`,
-                  }}
-                  className="pointer-events-none absolute -top-7 -translate-x-1/2 rounded-full bg-black/80 px-2.5 py-0.5 font-mono text-[10px] font-medium text-white shadow-lg backdrop-blur-md"
-                >
-                  {formatTime(hoverScrubTime ?? currentTime)} / {formatTime(duration)}
-                </div>
-              )}
+          {/* 底部控制区：横屏桌面影院控制栏 vs 手机端极简底部进度条 */}
+          {isTheater ? (
+            !cleanMode && (
+              <div
+                onPointerDown={(e) => e.stopPropagation()}
+                onMouseEnter={() => {
+                  controlsHoveredRef.current = true;
+                  setHudVisible(true);
+                }}
+                onMouseLeave={() => {
+                  controlsHoveredRef.current = false;
+                  wakeHud();
+                }}
+                className={`absolute inset-x-0 bottom-0 z-30 bg-gradient-to-t from-black/85 via-black/50 to-transparent px-4 pb-3 pt-10 transition-opacity duration-200 ${
+                  hudVisible ? "opacity-100" : "pointer-events-none opacity-0"
+                }`}
+              >
+                {/* 影院横屏进度条 */}
+                {media?.media_type === "video" && duration > 0 && (
+                  <div
+                    ref={scrubRef}
+                    onPointerDown={handleScrubPointerDown}
+                    onPointerMove={handleScrubPointerMove}
+                    onPointerUp={handleScrubPointerUp}
+                    onPointerLeave={() => {
+                      if (!isScrubbing) setHoverScrubTime(null);
+                    }}
+                    className="group/scrub relative mb-2.5 flex h-4 cursor-pointer items-center"
+                  >
+                    {(isScrubbing || hoverScrubTime !== null) && (
+                      <div
+                        style={{
+                          left: `${Math.max(8, Math.min(92, hoverScrubPct * 100))}%`,
+                        }}
+                        className="pointer-events-none absolute -top-7 -translate-x-1/2 rounded-full bg-black/85 px-2.5 py-0.5 font-mono text-[10px] font-medium text-white shadow-lg backdrop-blur-md"
+                      >
+                        {formatTime(hoverScrubTime ?? currentTime)} / {formatTime(duration)}
+                      </div>
+                    )}
+                    <div className="relative h-1 w-full overflow-visible rounded-full bg-white/25 transition-all duration-150 group-hover/scrub:h-1.5">
+                      <div
+                        style={{ width: `${bufferedRatio * 100}%` }}
+                        className="absolute inset-y-0 left-0 rounded-full bg-white/35"
+                      />
+                      <div
+                        style={{ width: `${progressPct}%` }}
+                        className="absolute inset-y-0 left-0 rounded-full bg-[#FE2C55]"
+                      />
+                      <div
+                        style={{ left: `${progressPct}%` }}
+                        className={`absolute top-1/2 h-3.5 w-3.5 -translate-x-1/2 -translate-y-1/2 rounded-full bg-white shadow transition-opacity ${
+                          isScrubbing
+                            ? "scale-110 opacity-100"
+                            : "opacity-0 group-hover/scrub:opacity-100"
+                        }`}
+                      />
+                    </div>
+                  </div>
+                )}
 
-              <div className="relative h-[3px] w-full overflow-visible rounded-full bg-white/25 transition-all duration-150 group-hover/scrub:h-[6px]">
-                {/* 缓冲进度 */}
-                <div
-                  style={{ width: `${bufferedRatio * 100}%` }}
-                  className="absolute inset-y-0 left-0 rounded-full bg-white/35"
-                />
-                {/* 播放进度 */}
-                <div
-                  style={{ width: `${progressPct}%` }}
-                  className="absolute inset-y-0 left-0 rounded-full bg-gradient-to-r from-[#FE2C55] to-white"
-                />
-                {/* 拖拽光点 */}
-                <div
-                  style={{ left: `${progressPct}%` }}
-                  className={`absolute top-1/2 h-3 w-3 -translate-x-1/2 -translate-y-1/2 rounded-full bg-white shadow-[0_0_8px_rgba(255,255,255,0.9)] transition-opacity ${
-                    isScrubbing
-                      ? "scale-110 opacity-100"
-                      : "opacity-0 group-hover/scrub:opacity-100"
-                  }`}
-                />
+                {/* 影院横向操作条 */}
+                <div className="flex flex-wrap items-center justify-between gap-2 text-xs text-white">
+                  <div className="flex items-center gap-1.5">
+                    <button
+                      type="button"
+                      onClick={togglePlayPause}
+                      className="flex h-8 w-8 items-center justify-center rounded-full bg-white/15 text-white transition hover:bg-white/25 active:scale-95"
+                      title={isPlaying ? "暂停 (Space)" : "播放 (Space)"}
+                    >
+                      {isPlaying ? (
+                        <Pause className="h-4 w-4 fill-current" />
+                      ) : (
+                        <Play className="ml-0.5 h-4 w-4 fill-current" />
+                      )}
+                    </button>
+
+                    {videos.length > 1 && (
+                      <>
+                        <button
+                          type="button"
+                          onClick={goPrev}
+                          className="flex h-8 w-8 items-center justify-center rounded-full text-white/85 transition hover:bg-white/15 hover:text-white active:scale-95"
+                          title="上一条 (↑ / W)"
+                        >
+                          <SkipBack className="h-4 w-4" />
+                        </button>
+                        <button
+                          type="button"
+                          onClick={goNext}
+                          className="flex h-8 w-8 items-center justify-center rounded-full text-white/85 transition hover:bg-white/15 hover:text-white active:scale-95"
+                          title="下一条 (↓ / S)"
+                        >
+                          <SkipForward className="h-4 w-4" />
+                        </button>
+                      </>
+                    )}
+
+                    {duration > 0 && (
+                      <span className="ml-1 font-mono text-[11px] text-white/80">
+                        {formatTime(currentTime)} / {formatTime(duration)}
+                      </span>
+                    )}
+
+                    <div className="ml-2 flex items-center gap-1.5">
+                      <button
+                        type="button"
+                        onClick={() => setMuted((v) => !v)}
+                        className="flex h-7 w-7 items-center justify-center rounded-full text-white/85 transition hover:bg-white/15 hover:text-white"
+                        title={muted ? "取消静音 (M)" : "静音 (M)"}
+                      >
+                        {muted || volume === 0 ? (
+                          <VolumeX className="h-4 w-4 text-amber-300" />
+                        ) : (
+                          <Volume2 className="h-4 w-4" />
+                        )}
+                      </button>
+                      <input
+                        type="range"
+                        min={0}
+                        max={1}
+                        step={0.05}
+                        value={muted ? 0 : volume}
+                        onChange={(e) => {
+                          const val = Number(e.target.value);
+                          setVolume(val);
+                          setMuted(val === 0);
+                        }}
+                        className="h-1 w-20 cursor-pointer accent-dy-accent"
+                        title="调节音量"
+                      />
+                    </div>
+                  </div>
+
+                  <div className="flex items-center gap-1.5">
+                    <button
+                      type="button"
+                      onClick={() =>
+                        setActiveSheet((s) =>
+                          s === "categories" ? null : "categories"
+                        )
+                      }
+                      className={`inline-flex h-7 items-center gap-1.5 rounded-full px-2.5 text-[11px] transition ${
+                        currentVideoCategoryBadges.length > 0
+                          ? "bg-dy-accent/25 text-white ring-1 ring-dy-accent/50"
+                          : "bg-white/10 text-white/85 hover:bg-white/20"
+                      }`}
+                      title="编辑所属分类"
+                    >
+                      <Folder className="h-3.5 w-3.5" />
+                      <span>
+                        {currentVideoCategoryBadges.length > 0
+                          ? currentVideoCategoryBadges[0].label
+                          : "分类"}
+                      </span>
+                      {currentVideoCategoryBadges.length > 1 && (
+                        <span className="opacity-75">
+                          +{currentVideoCategoryBadges.length - 1}
+                        </span>
+                      )}
+                    </button>
+
+                    <button
+                      type="button"
+                      onClick={() =>
+                        setActiveSheet((s) => (s === "tags" ? null : "tags"))
+                      }
+                      className="inline-flex h-7 items-center gap-1 rounded-full bg-white/10 px-2.5 text-[11px] text-white/85 transition hover:bg-white/20"
+                      title="标签与备注"
+                    >
+                      <Tag className="h-3 w-3" />
+                      <span>标签</span>
+                    </button>
+
+                    <button
+                      type="button"
+                      onClick={cycleSpeed}
+                      className="flex h-7 items-center rounded-full bg-white/10 px-2.5 font-mono text-[11px] text-white/90 transition hover:bg-white/20"
+                      title="播放倍速（长按画面临时 2x）"
+                    >
+                      {playbackRate === 1 ? "1.0x" : `${playbackRate}x`}
+                    </button>
+
+                    <button
+                      type="button"
+                      onClick={() => setLoopSingle((v) => !v)}
+                      className={`inline-flex h-7 items-center gap-1 rounded-full px-2.5 text-[11px] transition ${
+                        loopSingle
+                          ? "bg-white/20 text-white"
+                          : "bg-white/10 text-white/75 hover:bg-white/20"
+                      }`}
+                      title={loopSingle ? "当前：单条循环" : "当前：播完自动下一条"}
+                    >
+                      <Repeat className="h-3 w-3" />
+                      <span>{loopSingle ? "循环" : "连播"}</span>
+                    </button>
+
+                    <button
+                      type="button"
+                      onClick={() =>
+                        setFillMode((m) =>
+                          m === "contain" ? "cover" : "contain"
+                        )
+                      }
+                      className="flex h-7 w-7 items-center justify-center rounded-full bg-white/10 text-white/85 transition hover:bg-white/20"
+                      title={fillMode === "cover" ? "完整适应画面" : "铺满画面"}
+                    >
+                      {fillMode === "cover" ? (
+                        <Minimize2 className="h-3.5 w-3.5" />
+                      ) : (
+                        <Maximize2 className="h-3.5 w-3.5" />
+                      )}
+                    </button>
+
+                    <button
+                      type="button"
+                      onClick={() =>
+                        setActiveSheet((s) => (s === "more" ? null : "more"))
+                      }
+                      className="flex h-7 w-7 items-center justify-center rounded-full bg-white/10 text-white/85 transition hover:bg-white/20"
+                      title="更多操作"
+                    >
+                      <MoreHorizontal className="h-4 w-4" />
+                    </button>
+                  </div>
+                </div>
               </div>
-            </div>
+            )
+          ) : (
+            media?.media_type === "video" &&
+            duration > 0 && (
+              <div
+                ref={scrubRef}
+                onPointerDown={handleScrubPointerDown}
+                onPointerMove={handleScrubPointerMove}
+                onPointerUp={handleScrubPointerUp}
+                onPointerLeave={() => {
+                  if (!isScrubbing) setHoverScrubTime(null);
+                }}
+                className="group/scrub absolute inset-x-0 bottom-0 z-30 flex h-5 cursor-pointer items-end px-3 pb-1.5"
+              >
+                {/* 悬停 / 拖拽时的时间气泡 */}
+                {(isScrubbing || hoverScrubTime !== null) && (
+                  <div
+                    style={{
+                      left: `${Math.max(12, Math.min(88, hoverScrubPct * 100))}%`,
+                    }}
+                    className="pointer-events-none absolute -top-7 -translate-x-1/2 rounded-full bg-black/80 px-2.5 py-0.5 font-mono text-[10px] font-medium text-white shadow-lg backdrop-blur-md"
+                  >
+                    {formatTime(hoverScrubTime ?? currentTime)} / {formatTime(duration)}
+                  </div>
+                )}
+
+                <div className="relative h-[3px] w-full overflow-visible rounded-full bg-white/25 transition-all duration-150 group-hover/scrub:h-[6px]">
+                  {/* 缓冲进度 */}
+                  <div
+                    style={{ width: `${bufferedRatio * 100}%` }}
+                    className="absolute inset-y-0 left-0 rounded-full bg-white/35"
+                  />
+                  {/* 播放进度 */}
+                  <div
+                    style={{ width: `${progressPct}%` }}
+                    className="absolute inset-y-0 left-0 rounded-full bg-gradient-to-r from-[#FE2C55] to-white"
+                  />
+                  {/* 拖拽光点 */}
+                  <div
+                    style={{ left: `${progressPct}%` }}
+                    className={`absolute top-1/2 h-3 w-3 -translate-x-1/2 -translate-y-1/2 rounded-full bg-white shadow-[0_0_8px_rgba(255,255,255,0.9)] transition-opacity ${
+                      isScrubbing
+                        ? "scale-110 opacity-100"
+                        : "opacity-0 group-hover/scrub:opacity-100"
+                    }`}
+                  />
+                </div>
+              </div>
+            )
           )}
 
-          {/* 手机端底部上滑抽屉面板（分类 / 标签与备注 / 更多） */}
+          {/* 抽屉面板（影院模式靠右侧悬浮卡片，手机上下刷模式底部上滑抽屉） */}
           {activeSheet && (
             <div
               onPointerDown={(e) => e.stopPropagation()}
               onClick={() => setActiveSheet(null)}
-              className="absolute inset-0 z-40 flex flex-col justify-end bg-black/50 backdrop-blur-[2px]"
+              className={`absolute inset-0 z-40 flex bg-black/50 backdrop-blur-[2px] ${
+                isTheater
+                  ? "items-end justify-end p-4"
+                  : "flex-col justify-end"
+              }`}
             >
               <div
                 onClick={(e) => e.stopPropagation()}
-                className="dpf-sheet-up max-h-[68%] overflow-y-auto rounded-t-3xl border-t border-white/15 bg-[#161823]/95 p-4 text-dy-text shadow-2xl backdrop-blur-xl"
+                className={`overflow-y-auto border border-white/15 bg-[#161823]/95 p-4 text-dy-text shadow-2xl backdrop-blur-xl ${
+                  isTheater
+                    ? "dpf-pop-in max-h-[80%] w-80 max-w-[92vw] rounded-2xl"
+                    : "dpf-sheet-up max-h-[68%] rounded-t-3xl border-b-0 border-x-0"
+                }`}
               >
-                <div className="mx-auto mb-3 h-1 w-10 rounded-full bg-white/20" />
+                {!isTheater && (
+                  <div className="mx-auto mb-3 h-1 w-10 rounded-full bg-white/20" />
+                )}
 
                 {activeSheet === "categories" && (
                   <div>
@@ -1540,6 +1950,23 @@ export const FeedView: React.FC<FeedViewProps> = ({
                         <X className="h-4 w-4" />
                       </button>
                     </div>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setActiveSheet(null);
+                        onChangePlayerMode(isTheater ? "feed" : "theater");
+                      }}
+                      className="flex w-full items-center gap-2.5 rounded-xl bg-dy-card/80 px-3.5 py-2.5 text-xs text-white hover:bg-dy-card"
+                    >
+                      {isTheater ? (
+                        <Smartphone className="h-4 w-4 text-dy-accent" />
+                      ) : (
+                        <Monitor className="h-4 w-4 text-dy-accent" />
+                      )}
+                      {isTheater
+                        ? "切换为紧凑手机竖屏上下刷"
+                        : "切换为大屏横屏自适应播放"}
+                    </button>
                     <button
                       type="button"
                       onClick={() => {

@@ -23,6 +23,8 @@ export interface VideoItem {
 
 export type ViewMode = "gallery" | "feed";
 
+export type PlayerMode = "feed" | "theater";
+
 export type SortMode = "newest" | "oldest" | "views" | "shuffle";
 
 export type CategoryColorKey =

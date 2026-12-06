@@ -257,7 +257,16 @@ export async function prefetchVideoMedia(awemeId: string): Promise<void> {
   await invoke("prefetch_video_media", { awemeId });
 }
 
-export async function setWindowMode(mode: "gallery" | "feed"): Promise<void> {
+export type WindowMode = "gallery" | "feed" | "theater";
+
+export async function setWindowMode(
+  mode: WindowMode,
+  videoSize?: { width: number; height: number } | null
+): Promise<void> {
   if (!isTauriRuntime()) return;
-  await invoke("set_window_mode", { mode });
+  await invoke("set_window_mode", {
+    mode,
+    videoWidth: videoSize?.width ?? null,
+    videoHeight: videoSize?.height ?? null,
+  });
 }
