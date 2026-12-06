@@ -150,18 +150,27 @@ export const GalleryView: React.FC<GalleryViewProps> = ({
   onStartFeed,
   onCacheMissingCovers,
 }) => {
-  // 卡片右上角快捷归组菜单当前打开的 aweme_id
-  const [quickAssignVideoId, setQuickAssignVideoId] = useState<string | null>(
-    null
-  );
+  // 卡片右上角快捷归组菜单当前打开的 aweme_id 及其防裁切弹出方向
+  const [quickAssignMenu, setQuickAssignMenu] = useState<{
+    videoId: string;
+    align: "left" | "right";
+    openUp: boolean;
+  } | null>(null);
 
-  // 点击空白处关闭快捷归组浮层
+  // 点击空白处或按 Esc 关闭快捷归组浮层
   useEffect(() => {
-    if (!quickAssignVideoId) return;
-    const close = () => setQuickAssignVideoId(null);
+    if (!quickAssignMenu) return;
+    const close = () => setQuickAssignMenu(null);
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === "Escape") setQuickAssignMenu(null);
+    };
     window.addEventListener("click", close);
-    return () => window.removeEventListener("click", close);
-  }, [quickAssignVideoId]);
+    window.addEventListener("keydown", onKeyDown);
+    return () => {
+      window.removeEventListener("click", close);
+      window.removeEventListener("keydown", onKeyDown);
+    };
+  }, [quickAssignMenu]);
 
   const validVideoIdSet = useMemo(
     () => new Set(allVideos.map((v) => v.aweme_id)),
@@ -368,8 +377,8 @@ export const GalleryView: React.FC<GalleryViewProps> = ({
       {/* 一级分类导航坞 + 二级分类悬浮玻璃坞 */}
       <div className="shrink-0 border-b border-white/[0.06] bg-gradient-to-b from-[#1A1C2B]/90 to-[#161823]/95 px-5 py-2.5">
         <div className="flex flex-wrap items-center justify-between gap-3">
-          {/* 一级分类单选胶囊轨道 */}
-          <div className="dpf-no-scrollbar flex min-w-0 flex-1 items-center gap-2 overflow-x-auto py-0.5">
+          {/* 一级分类单选胶囊轨道（预留纵向外发光与焦点轮廓余量，避免 overflow 裁切） */}
+          <div className="dpf-no-scrollbar -mx-1 -my-1.5 flex min-w-0 flex-1 items-center gap-2 overflow-x-auto px-1 py-2">
             <div
               role="radiogroup"
               aria-label="一级分类筛选"
@@ -385,8 +394,8 @@ export const GalleryView: React.FC<GalleryViewProps> = ({
                 }}
                 className={`group inline-flex shrink-0 items-center gap-2 rounded-full px-3.5 py-1.5 text-xs font-medium transition-all duration-200 active:scale-[0.97] ${
                   selectedCategoryId === null
-                    ? "bg-white text-[#12141E] shadow-[0_2px_14px_rgba(255,255,255,0.22)]"
-                    : "border border-white/[0.07] bg-white/[0.035] text-dy-muted hover:border-white/[0.14] hover:bg-white/[0.07] hover:text-dy-text"
+                    ? "bg-white text-[#12141E] ring-1 ring-white/40 shadow-[0_2px_14px_rgba(255,255,255,0.22)]"
+                    : "bg-white/[0.035] text-dy-muted ring-1 ring-white/[0.08] hover:bg-white/[0.07] hover:text-dy-text hover:ring-white/[0.16]"
                 }`}
               >
                 <span>全部</span>
@@ -405,7 +414,7 @@ export const GalleryView: React.FC<GalleryViewProps> = ({
                 <span className="mx-0.5 h-4 w-px shrink-0 bg-white/[0.08]" />
               )}
 
-              {/* 一级分类胶囊（严格单选） */}
+              {/* 一级分类胶囊（严格单选，统一 ring-1 避免选中/未选中宽度抖动） */}
               {rootCategories.map((cat) => {
                 const isSelected = activeRootCategory?.id === cat.id;
                 const style = getCategoryColorStyle(cat.color);
@@ -421,7 +430,7 @@ export const GalleryView: React.FC<GalleryViewProps> = ({
                     className={`group inline-flex shrink-0 items-center gap-2 rounded-full px-3.5 py-1.5 text-xs font-medium transition-all duration-200 active:scale-[0.97] ${
                       isSelected
                         ? style.pillActive
-                        : "border border-white/[0.07] bg-white/[0.035] text-dy-muted hover:border-white/[0.15] hover:bg-white/[0.07] hover:text-white"
+                        : "bg-white/[0.035] text-dy-muted ring-1 ring-white/[0.08] hover:bg-white/[0.07] hover:text-white hover:ring-white/[0.16]"
                     }`}
                   >
                     <span
@@ -469,7 +478,7 @@ export const GalleryView: React.FC<GalleryViewProps> = ({
                     className={`group inline-flex shrink-0 items-center gap-1.5 rounded-full px-3 py-1.5 text-xs font-medium transition-all duration-200 active:scale-[0.97] ${
                       selectedCategoryId === UNCATEGORIZED_ID
                         ? "bg-white/15 text-white ring-1 ring-white/35 shadow-[0_0_16px_-4px_rgba(255,255,255,0.28)]"
-                        : "border border-white/[0.06] bg-white/[0.025] text-dy-muted hover:border-white/[0.14] hover:bg-white/[0.06] hover:text-dy-text"
+                        : "bg-white/[0.025] text-dy-muted ring-1 ring-white/[0.07] hover:bg-white/[0.06] hover:text-dy-text hover:ring-white/[0.15]"
                     }`}
                   >
                     <span>未分类</span>
@@ -539,7 +548,7 @@ export const GalleryView: React.FC<GalleryViewProps> = ({
             }}
             className="dpf-subbar-in mt-2.5 flex flex-wrap items-center justify-between gap-2.5 rounded-2xl border px-3.5 py-2 shadow-[0_8px_28px_-12px_rgba(0,0,0,0.7)] backdrop-blur-md"
           >
-            <div className="dpf-no-scrollbar flex min-w-0 flex-1 items-center gap-2 overflow-x-auto py-0.5">
+            <div className="dpf-no-scrollbar -mx-1 -my-1.5 flex min-w-0 flex-1 items-center gap-2 overflow-x-auto px-1 py-2">
               {/* 左侧父级锚点面包屑 */}
               <div className="inline-flex shrink-0 items-center gap-1.5 rounded-lg bg-black/25 px-2.5 py-1 ring-1 ring-white/[0.07]">
                 <span
@@ -566,8 +575,8 @@ export const GalleryView: React.FC<GalleryViewProps> = ({
                   onClick={() => onSelectCategory(activeRootCategory.id)}
                   className={`inline-flex shrink-0 items-center gap-1.5 rounded-full px-3 py-1 text-[11px] font-medium transition-all duration-150 active:scale-[0.97] ${
                     selectedCategoryId === activeRootCategory.id
-                      ? "bg-white text-[#12141E] shadow-[0_2px_10px_rgba(255,255,255,0.2)]"
-                      : "border border-white/[0.07] bg-black/25 text-dy-muted hover:border-white/[0.15] hover:bg-white/[0.08] hover:text-white"
+                      ? "bg-white text-[#12141E] ring-1 ring-white/40 shadow-[0_2px_10px_rgba(255,255,255,0.2)]"
+                      : "bg-black/25 text-dy-muted ring-1 ring-white/[0.08] hover:bg-white/[0.08] hover:text-white hover:ring-white/[0.16]"
                   }`}
                 >
                   <span>全部</span>
@@ -596,7 +605,7 @@ export const GalleryView: React.FC<GalleryViewProps> = ({
                       className={`group inline-flex shrink-0 items-center gap-1.5 rounded-full px-3 py-1 text-[11px] font-medium transition-all duration-150 active:scale-[0.97] ${
                         isSelected
                           ? style.subPillActive
-                          : "border border-white/[0.07] bg-black/25 text-dy-muted hover:border-white/[0.16] hover:bg-white/[0.08] hover:text-white"
+                          : "bg-black/25 text-dy-muted ring-1 ring-white/[0.08] hover:bg-white/[0.08] hover:text-white hover:ring-white/[0.16]"
                       }`}
                     >
                       <span
@@ -638,7 +647,7 @@ export const GalleryView: React.FC<GalleryViewProps> = ({
                         selectedCategoryId ===
                         makeSubUncategorizedId(activeRootCategory.id)
                           ? "bg-white/15 text-white ring-1 ring-white/35"
-                          : "border border-white/[0.06] bg-black/25 text-dy-muted hover:border-white/[0.15] hover:text-white"
+                          : "bg-black/25 text-dy-muted ring-1 ring-white/[0.07] hover:text-white hover:ring-white/[0.15]"
                       }`}
                     >
                       <span>未细分</span>
@@ -746,13 +755,15 @@ export const GalleryView: React.FC<GalleryViewProps> = ({
               const firstBadgeStyle = firstBadge
                 ? getCategoryColorStyle(firstBadge.color)
                 : null;
-              const isMenuOpen = quickAssignVideoId === video.aweme_id;
+              const isMenuOpen = quickAssignMenu?.videoId === video.aweme_id;
 
               return (
                 <div
                   key={video.aweme_id}
                   onClick={() => onSelectVideo(index)}
-                  className="group relative cursor-pointer select-none"
+                  className={`group relative cursor-pointer select-none ${
+                    isMenuOpen ? "z-30" : ""
+                  }`}
                 >
                   {/* 3:4 竖版圆角封面卡片 */}
                   <div className="relative aspect-[3/4] w-full overflow-hidden rounded-xl bg-dy-card ring-1 ring-white/[0.07] transition duration-200 group-hover:scale-[1.02] group-hover:ring-dy-accent/60">
@@ -791,14 +802,25 @@ export const GalleryView: React.FC<GalleryViewProps> = ({
                       type="button"
                       onClick={(e) => {
                         e.stopPropagation();
-                        setQuickAssignVideoId(
-                          isMenuOpen ? null : video.aweme_id
-                        );
+                        if (isMenuOpen) {
+                          setQuickAssignMenu(null);
+                          return;
+                        }
+                        const rect = e.currentTarget.getBoundingClientRect();
+                        const align = rect.right < 248 ? "left" : "right";
+                        const openUp =
+                          window.innerHeight - rect.bottom < 290 &&
+                          rect.top > 260;
+                        setQuickAssignMenu({
+                          videoId: video.aweme_id,
+                          align,
+                          openUp,
+                        });
                       }}
                       className={`absolute right-2 top-2 z-10 flex h-7 w-7 items-center justify-center rounded-full border border-white/15 bg-black/60 text-white backdrop-blur-md transition hover:border-dy-accent hover:bg-dy-accent ${
                         isMenuOpen
                           ? "opacity-100 ring-2 ring-dy-accent/60"
-                          : "opacity-0 group-hover:opacity-100"
+                          : "opacity-0 group-hover:opacity-100 focus-visible:opacity-100"
                       }`}
                       title="快捷归入 / 移出分类"
                     >
@@ -829,11 +851,13 @@ export const GalleryView: React.FC<GalleryViewProps> = ({
                     </div>
                   </div>
 
-                  {/* 快捷归组毛玻璃浮层菜单（支持一级 + 缩进二级分类） */}
-                  {isMenuOpen && (
+                  {/* 快捷归组毛玻璃浮层菜单（支持一级 + 缩进二级分类，自动避开窗口边缘） */}
+                  {isMenuOpen && quickAssignMenu && (
                     <div
                       onClick={(e) => e.stopPropagation()}
-                      className="dpf-pop-in absolute right-0 top-10 z-30 w-56 rounded-2xl border border-white/[0.12] bg-[#161826]/95 p-2 shadow-[0_20px_50px_rgba(0,0,0,0.72)] backdrop-blur-xl"
+                      className={`dpf-pop-in absolute z-40 w-56 rounded-2xl border border-white/[0.12] bg-[#161826]/95 p-2 shadow-[0_20px_50px_rgba(0,0,0,0.72)] backdrop-blur-xl ${
+                        quickAssignMenu.align === "left" ? "left-0" : "right-0"
+                      } ${quickAssignMenu.openUp ? "bottom-12" : "top-10"}`}
                     >
                       <div className="flex items-center justify-between px-2 py-1 text-[10px] font-medium tracking-wide text-dy-muted">
                         <span>归入分类</span>
@@ -845,7 +869,7 @@ export const GalleryView: React.FC<GalleryViewProps> = ({
                         <button
                           type="button"
                           onClick={() => {
-                            setQuickAssignVideoId(null);
+                            setQuickAssignMenu(null);
                             onOpenCategoryManager(null, null);
                           }}
                           className="mt-1 flex w-full items-center justify-center gap-1.5 rounded-xl border border-dashed border-dy-accent/50 bg-dy-accent/10 px-2.5 py-2 text-xs font-medium text-dy-accent transition hover:bg-dy-accent hover:text-white"
@@ -953,7 +977,7 @@ export const GalleryView: React.FC<GalleryViewProps> = ({
                         <button
                           type="button"
                           onClick={() => {
-                            setQuickAssignVideoId(null);
+                            setQuickAssignMenu(null);
                             onOpenCategoryManager(null, null);
                           }}
                           className="flex w-full items-center gap-1.5 rounded-lg px-2 py-1.5 text-[11px] text-dy-muted transition hover:bg-white/[0.06] hover:text-white"

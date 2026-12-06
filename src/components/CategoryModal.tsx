@@ -1,4 +1,4 @@
-import React, { useEffect, useMemo, useState } from "react";
+import React, { useEffect, useMemo, useRef, useState } from "react";
 import {
   Check,
   CheckSquare,
@@ -117,6 +117,37 @@ export const CategoryModal: React.FC<CategoryModalProps> = ({
   // 右侧视频筛选状态
   const [videoSearch, setVideoSearch] = useState("");
   const [videoScope, setVideoScope] = useState<VideoScope>("all");
+
+  const subCreateFormRef = useRef<HTMLFormElement | null>(null);
+
+  // 打开内联新建二级分类表单时确保滚动到可视区
+  useEffect(() => {
+    if (isOpen && creatingSubParentId) {
+      window.requestAnimationFrame(() => {
+        subCreateFormRef.current?.scrollIntoView({
+          block: "nearest",
+          behavior: "smooth",
+        });
+      });
+    }
+  }, [isOpen, creatingSubParentId]);
+
+  // Esc 快捷键：优先退出内联编辑/新建，否则关闭弹窗
+  useEffect(() => {
+    if (!isOpen) return;
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key !== "Escape") return;
+      if (editingId) {
+        setEditingId(null);
+      } else if (creatingSubParentId) {
+        setCreatingSubParentId(null);
+      } else {
+        onClose();
+      }
+    };
+    window.addEventListener("keydown", onKeyDown);
+    return () => window.removeEventListener("keydown", onKeyDown);
+  }, [isOpen, editingId, creatingSubParentId, onClose]);
 
   const rootCategories = useMemo(
     () => getRootCategories(categories),
@@ -395,19 +426,22 @@ export const CategoryModal: React.FC<CategoryModalProps> = ({
         onChange={(e) => setEditingName(e.target.value)}
         onKeyDown={(e) => {
           if (e.key === "Enter") saveEdit();
-          if (e.key === "Escape") setEditingId(null);
+          if (e.key === "Escape") {
+            e.stopPropagation();
+            setEditingId(null);
+          }
         }}
         className="w-full rounded-lg border border-white/15 bg-black/35 px-2.5 py-1.5 text-xs text-white focus:border-dy-accent focus:outline-none"
       />
       <div className="mt-2.5 flex items-center justify-between gap-2">
-        <div className="flex items-center gap-1.5">
+        <div className="flex flex-wrap items-center gap-1.5">
           {CATEGORY_COLOR_PRESETS.map((c) => (
             <button
               key={c.key}
               type="button"
               onClick={() => setEditingColor(c.key)}
               title={c.label}
-              className={`h-3.5 w-3.5 rounded-full transition-transform ${c.dot} ${
+              className={`h-3.5 w-3.5 shrink-0 rounded-full transition-transform ${c.dot} ${
                 editingColor === c.key
                   ? `scale-110 ring-2 ring-white ${c.dotGlow}`
                   : "opacity-50 hover:scale-110 hover:opacity-100"
@@ -415,29 +449,39 @@ export const CategoryModal: React.FC<CategoryModalProps> = ({
             />
           ))}
         </div>
-        <div className="flex items-center gap-1">
-          <button
-            type="button"
-            onClick={() => setEditingId(null)}
-            className="rounded-md px-2 py-1 text-[11px] text-dy-muted transition hover:bg-white/[0.06] hover:text-white"
-          >
-            取消
-          </button>
-          <button
-            type="button"
-            onClick={saveEdit}
-            className="rounded-md bg-dy-accent px-2.5 py-1 text-[11px] font-medium text-white shadow-sm transition hover:brightness-110"
-          >
-            保存
-          </button>
-        </div>
+        <span className="shrink-0 text-[10px] text-dy-muted">
+          {getCategoryColorStyle(editingColor).label}
+        </span>
+      </div>
+      <div className="mt-2.5 flex items-center justify-end gap-1.5 border-t border-white/[0.06] pt-2">
+        <button
+          type="button"
+          onClick={() => setEditingId(null)}
+          className="whitespace-nowrap rounded-md px-2.5 py-1 text-[11px] text-dy-muted transition hover:bg-white/[0.06] hover:text-white"
+        >
+          取消
+        </button>
+        <button
+          type="button"
+          onClick={saveEdit}
+          disabled={!editingName.trim()}
+          className="whitespace-nowrap rounded-md bg-dy-accent px-3 py-1 text-[11px] font-medium text-white shadow-sm transition hover:brightness-110 disabled:opacity-35"
+        >
+          保存
+        </button>
       </div>
     </div>
   );
 
   return (
-    <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/80 p-4 backdrop-blur-md">
-      <div className="dpf-pop-in relative flex h-[88vh] w-full max-w-5xl flex-col overflow-hidden rounded-3xl border border-white/[0.1] bg-[#131520] shadow-[0_28px_90px_rgba(0,0,0,0.8)]">
+    <div
+      onClick={onClose}
+      className="fixed inset-0 z-50 flex items-center justify-center bg-black/80 p-4 backdrop-blur-md"
+    >
+      <div
+        onClick={(e) => e.stopPropagation()}
+        className="dpf-pop-in relative flex h-[88vh] w-full max-w-5xl flex-col overflow-hidden rounded-3xl border border-white/[0.1] bg-[#131520] shadow-[0_28px_90px_rgba(0,0,0,0.8)]"
+      >
         {/* 顶部环境微光（随当前选中分类色彩变化） */}
         {activeStyle && (
           <div
@@ -612,7 +656,9 @@ export const CategoryModal: React.FC<CategoryModalProps> = ({
                                 e.stopPropagation();
                                 openCreateSubForm(root);
                               }}
-                              className="rounded-lg p-1 text-dy-muted opacity-0 transition hover:bg-dy-accent/20 hover:text-dy-accent group-hover:opacity-100"
+                              className={`rounded-lg p-1 text-dy-muted transition hover:bg-dy-accent/20 hover:text-dy-accent group-hover:opacity-100 group-focus-within:opacity-100 ${
+                                isActive ? "opacity-75" : "opacity-0"
+                              }`}
                               title={`在「${root.name}」下新建二级分类`}
                             >
                               <Plus className="h-3.5 w-3.5" />
@@ -623,7 +669,9 @@ export const CategoryModal: React.FC<CategoryModalProps> = ({
                                 e.stopPropagation();
                                 startEdit(root);
                               }}
-                              className="rounded-lg p-1 text-dy-muted opacity-0 transition hover:bg-white/10 hover:text-white group-hover:opacity-100"
+                              className={`rounded-lg p-1 text-dy-muted transition hover:bg-white/10 hover:text-white group-hover:opacity-100 group-focus-within:opacity-100 ${
+                                isActive ? "opacity-75" : "opacity-0"
+                              }`}
                               title="重命名 / 换色"
                             >
                               <Pencil className="h-3 w-3" />
@@ -634,7 +682,9 @@ export const CategoryModal: React.FC<CategoryModalProps> = ({
                                 e.stopPropagation();
                                 onDeleteCategory(root.id);
                               }}
-                              className="rounded-lg p-1 text-dy-muted opacity-0 transition hover:bg-rose-500/20 hover:text-rose-300 group-hover:opacity-100"
+                              className={`rounded-lg p-1 text-dy-muted transition hover:bg-rose-500/20 hover:text-rose-300 group-hover:opacity-100 group-focus-within:opacity-100 ${
+                                isActive ? "opacity-75" : "opacity-0"
+                              }`}
                               title="删除一级分类及其二级子分类（不会删除视频本身）"
                             >
                               <Trash2 className="h-3 w-3" />
@@ -696,7 +746,9 @@ export const CategoryModal: React.FC<CategoryModalProps> = ({
                                       e.stopPropagation();
                                       startEdit(sub);
                                     }}
-                                    className="rounded-lg p-1 text-dy-muted opacity-0 transition hover:bg-white/10 hover:text-white group-hover:opacity-100"
+                                    className={`rounded-lg p-1 text-dy-muted transition hover:bg-white/10 hover:text-white group-hover:opacity-100 group-focus-within:opacity-100 ${
+                                      isSubActive ? "opacity-75" : "opacity-0"
+                                    }`}
                                     title="重命名 / 换色"
                                   >
                                     <Pencil className="h-3 w-3" />
@@ -707,7 +759,9 @@ export const CategoryModal: React.FC<CategoryModalProps> = ({
                                       e.stopPropagation();
                                       onDeleteCategory(sub.id);
                                     }}
-                                    className="rounded-lg p-1 text-dy-muted opacity-0 transition hover:bg-rose-500/20 hover:text-rose-300 group-hover:opacity-100"
+                                    className={`rounded-lg p-1 text-dy-muted transition hover:bg-rose-500/20 hover:text-rose-300 group-hover:opacity-100 group-focus-within:opacity-100 ${
+                                      isSubActive ? "opacity-75" : "opacity-0"
+                                    }`}
                                     title="删除二级分类（视频仍保留在上级分类中）"
                                   >
                                     <Trash2 className="h-3 w-3" />
@@ -720,12 +774,15 @@ export const CategoryModal: React.FC<CategoryModalProps> = ({
                           {/* 内联新建二级分类表单 */}
                           {creatingSubParentId === root.id && (
                             <form
+                              ref={subCreateFormRef}
                               onSubmit={handleCreateSub}
                               className="dpf-pop-in rounded-xl border border-dy-accent/50 bg-[#1B1E2E] p-2.5 shadow-lg"
                             >
                               <div className="mb-1.5 flex items-center gap-1 text-[10px] font-medium text-dy-accent">
-                                <CornerDownRight className="h-3 w-3" />
-                                <span>在「{root.name}」下新建二级分类</span>
+                                <CornerDownRight className="h-3 w-3 shrink-0" />
+                                <span className="truncate">
+                                  在「{root.name}」下新建二级分类
+                                </span>
                               </div>
                               <input
                                 type="text"
@@ -734,21 +791,22 @@ export const CategoryModal: React.FC<CategoryModalProps> = ({
                                 onChange={(e) => setNewSubName(e.target.value)}
                                 onKeyDown={(e) => {
                                   if (e.key === "Escape") {
+                                    e.stopPropagation();
                                     setCreatingSubParentId(null);
                                   }
                                 }}
                                 placeholder="输入二级分类名（如 热血）"
                                 className="w-full rounded-lg border border-white/15 bg-black/35 px-2.5 py-1.5 text-xs text-white placeholder:text-dy-muted/60 focus:border-dy-accent focus:outline-none"
                               />
-                              <div className="mt-2.5 flex items-center justify-between gap-1">
-                                <div className="flex items-center gap-1.5">
+                              <div className="mt-2.5 flex items-center justify-between gap-2">
+                                <div className="flex flex-wrap items-center gap-1.5">
                                   {CATEGORY_COLOR_PRESETS.map((c) => (
                                     <button
                                       key={c.key}
                                       type="button"
                                       onClick={() => setNewSubColor(c.key)}
                                       title={c.label}
-                                      className={`h-3.5 w-3.5 rounded-full transition-transform ${c.dot} ${
+                                      className={`h-3.5 w-3.5 shrink-0 rounded-full transition-transform ${c.dot} ${
                                         newSubColor === c.key
                                           ? `scale-110 ring-2 ring-white ${c.dotGlow}`
                                           : "opacity-50 hover:scale-110 hover:opacity-100"
@@ -756,22 +814,25 @@ export const CategoryModal: React.FC<CategoryModalProps> = ({
                                     />
                                   ))}
                                 </div>
-                                <div className="flex items-center gap-1">
-                                  <button
-                                    type="button"
-                                    onClick={() => setCreatingSubParentId(null)}
-                                    className="rounded-md px-2 py-1 text-[11px] text-dy-muted transition hover:bg-white/[0.06] hover:text-white"
-                                  >
-                                    取消
-                                  </button>
-                                  <button
-                                    type="submit"
-                                    disabled={!newSubName.trim()}
-                                    className="rounded-md bg-dy-accent px-2.5 py-1 text-[11px] font-medium text-white shadow-sm transition hover:brightness-110 disabled:opacity-35"
-                                  >
-                                    创建
-                                  </button>
-                                </div>
+                                <span className="shrink-0 text-[10px] text-dy-muted">
+                                  {getCategoryColorStyle(newSubColor).label}
+                                </span>
+                              </div>
+                              <div className="mt-2.5 flex items-center justify-end gap-1.5 border-t border-white/[0.06] pt-2">
+                                <button
+                                  type="button"
+                                  onClick={() => setCreatingSubParentId(null)}
+                                  className="whitespace-nowrap rounded-md px-2.5 py-1 text-[11px] text-dy-muted transition hover:bg-white/[0.06] hover:text-white"
+                                >
+                                  取消
+                                </button>
+                                <button
+                                  type="submit"
+                                  disabled={!newSubName.trim()}
+                                  className="whitespace-nowrap rounded-md bg-dy-accent px-3 py-1 text-[11px] font-medium text-white shadow-sm transition hover:brightness-110 disabled:opacity-35"
+                                >
+                                  创建
+                                </button>
                               </div>
                             </form>
                           )}
