@@ -462,22 +462,54 @@ export interface ResolvedMedia {
   cover_url?: string | null;
 }
 
+const RESOLVED_MEDIA_TTL_MS = 20 * 60 * 1000;
+const resolvedMediaCache = new Map<string, { data: ResolvedMedia; ts: number }>();
+
+/** 同步读取前端内存中的已解析代理地址，实现上下刷切集首帧零闪烁 */
+export function getSyncCachedVideoMedia(awemeId: string): ResolvedMedia | null {
+  const hit = resolvedMediaCache.get(awemeId);
+  if (!hit) return null;
+  if (Date.now() - hit.ts >= RESOLVED_MEDIA_TTL_MS) {
+    resolvedMediaCache.delete(awemeId);
+    return null;
+  }
+  return hit.data;
+}
+
+function putSyncCachedVideoMedia(awemeId: string, data: ResolvedMedia) {
+  resolvedMediaCache.set(awemeId, { data, ts: Date.now() });
+  if (resolvedMediaCache.size > 160) {
+    const oldestKey = resolvedMediaCache.keys().next().value;
+    if (oldestKey) resolvedMediaCache.delete(oldestKey);
+  }
+}
+
 export async function resolveVideoMedia(
   awemeId: string,
   forceRefresh = false
 ): Promise<ResolvedMedia> {
+  if (forceRefresh) {
+    resolvedMediaCache.delete(awemeId);
+  } else {
+    const syncHit = getSyncCachedVideoMedia(awemeId);
+    if (syncHit) return syncHit;
+  }
   if (isTauriDesktop()) {
-    return await invoke<ResolvedMedia>("resolve_video_media", {
+    const res = await invoke<ResolvedMedia>("resolve_video_media", {
       awemeId,
       forceRefresh,
     });
+    putSyncCachedVideoMedia(awemeId, res);
+    return res;
   }
   if (isAndroidApp()) {
-    return await invokeAndroid<ResolvedMedia>(
+    const res = await invokeAndroid<ResolvedMedia>(
       "resolve_video_media",
       { awemeId, forceRefresh },
       25000
     );
+    putSyncCachedVideoMedia(awemeId, res);
+    return res;
   }
   throw new Error("原生视频流解析仅在桌面端或安卓客户端中可用");
 }
@@ -488,8 +520,94 @@ export async function prefetchVideoMedia(awemeId: string): Promise<void> {
     return;
   }
   if (isAndroidApp()) {
-    await invokeAndroid<void>("prefetch_video_media", { awemeId }, 20000);
+    await invokeAndroid<void>("prefetch_video_media", { awemeId }, 5000);
   }
+}
+
+/** 批量提交高优先级预取队列（Android 原生同时解析直链并并行缓冲首段 1.5 MB 到内存） */
+export async function prefetchVideoBatch(awemeIds: string[]): Promise<void> {
+  const unique = Array.from(new Set(awemeIds.filter(Boolean)));
+  if (unique.length === 0) return;
+  if (isAndroidApp()) {
+    await invokeAndroid<void>("prefetch_video_batch", { awemeIds: unique }, 5000).catch(
+      () => {}
+    );
+    return;
+  }
+  if (isTauriDesktop()) {
+    await invoke("prefetch_video_media", { awemeId: unique[0] }).catch(() => {});
+  }
+}
+
+/** 非阻塞查询 Android 原生已预热完成的代理流信息（不触发网络加载），用于静默挂载下一条 <video> */
+export async function getCachedVideoMedia(
+  awemeId: string
+): Promise<ResolvedMedia | null> {
+  const syncHit = getSyncCachedVideoMedia(awemeId);
+  if (syncHit) return syncHit;
+  if (!isAndroidApp()) return null;
+  try {
+    const res = await invokeAndroid<ResolvedMedia | null>(
+      "get_cached_video_media",
+      { awemeId },
+      3000
+    );
+    if (res && res.aweme_id === awemeId) {
+      putSyncCachedVideoMedia(awemeId, res);
+      return res;
+    }
+    return null;
+  } catch {
+    return null;
+  }
+}
+
+export interface MediaWarmupStatus {
+  started: boolean;
+  reason?: string | null;
+  running: boolean;
+  phase: "idle" | "harvest" | "resolving" | "buffering" | "done" | "skipped" | string;
+  ready: number;
+  target: number;
+  resolvedCount: number;
+  bufferedCount: number;
+  cacheMb: number;
+}
+
+/** 启动 Android 视频流与首段内存预热（未登录自动跳过，绝不写视频到本地硬盘） */
+export async function startMediaWarmup(
+  awemeIds: string[],
+  targetCount = 6,
+  bgLimit = 14,
+  forceRestartHarvest = false
+): Promise<MediaWarmupStatus | null> {
+  if (!isAndroidApp()) return null;
+  try {
+    return await invokeAndroid<MediaWarmupStatus>(
+      "start_media_warmup",
+      { awemeIds, targetCount, bgLimit, forceRestartHarvest },
+      8000
+    );
+  } catch {
+    return null;
+  }
+}
+
+export function listenAndroidWarmupProgress(
+  handler: (status: MediaWarmupStatus) => void
+): () => void {
+  if (!isAndroidApp()) return () => {};
+  return subscribeAndroidEvent<MediaWarmupStatus>(
+    "android-warmup-progress",
+    handler
+  );
+}
+
+export function listenAndroidBrowserClosed(handler: () => void): () => void {
+  if (!isAndroidApp()) return () => {};
+  return subscribeAndroidEvent<unknown>("android-browser-closed", () => {
+    handler();
+  });
 }
 
 export type WindowMode = "gallery" | "feed" | "theater";

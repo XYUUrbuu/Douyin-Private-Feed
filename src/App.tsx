@@ -1,4 +1,5 @@
 import React, { useEffect, useMemo, useRef, useState } from "react";
+import { Loader2, RefreshCw, Zap } from "lucide-react";
 import { GalleryView } from "./components/GalleryView";
 import { FeedView } from "./components/FeedView";
 import { ImportModal } from "./components/ImportModal";
@@ -9,15 +10,20 @@ import {
   exportBackupJson,
   getDataPaths,
   isAndroidApp,
+  listenAndroidBrowserClosed,
   listenAndroidExtractResult,
+  listenAndroidWarmupProgress,
   listenCoverProgress,
   loadCategories,
   loadVideos,
+  MediaWarmupStatus,
   openDouyinLoginWindow,
   openVideoWindow,
+  prefetchVideoBatch,
   saveCategories,
   saveVideos,
   setWindowMode,
+  startMediaWarmup,
 } from "./lib/tauriBridge";
 import {
   CategoryColorKey,
@@ -74,6 +80,10 @@ export default function App() {
     completed: number;
     total: number;
   } | null>(null);
+  const [warmupStatus, setWarmupStatus] = useState<MediaWarmupStatus | null>(null);
+  const [showStartupWarmup, setShowStartupWarmup] = useState(false);
+  const startupWarmupStartedRef = useRef(false);
+  const startupWarmupTimerRef = useRef<number | null>(null);
   const [toast, setToast] = useState<{
     message: string;
     type: "info" | "error";
@@ -143,9 +153,40 @@ export default function App() {
     return unlisten;
   }, []);
 
+  // 监听 Android 后台视频流与首段内存预热进度
+  useEffect(() => {
+    if (!isAndroidApp()) return;
+    const unlistenProgress = listenAndroidWarmupProgress((status) => {
+      setWarmupStatus(status);
+      if (
+        (status.target > 0 && status.ready >= status.target) ||
+        (!status.running && status.phase !== "idle")
+      ) {
+        if (startupWarmupTimerRef.current) {
+          window.clearTimeout(startupWarmupTimerRef.current);
+          startupWarmupTimerRef.current = null;
+        }
+        window.setTimeout(() => {
+          setShowStartupWarmup(false);
+        }, 280);
+      }
+    });
+    return () => {
+      unlistenProgress();
+      if (startupWarmupTimerRef.current) {
+        window.clearTimeout(startupWarmupTimerRef.current);
+        startupWarmupTimerRef.current = null;
+      }
+    };
+  }, []);
+
   // 统一处理 Android 物理返回键 / 全面屏侧滑返回手势
   useEffect(() => {
     window.__DPF_HANDLE_BACK__ = () => {
+      if (showStartupWarmup) {
+        setShowStartupWarmup(false);
+        return "handled";
+      }
       if (isImportOpen) {
         setIsImportOpen(false);
         return "handled";
@@ -168,7 +209,7 @@ export default function App() {
     return () => {
       delete window.__DPF_HANDLE_BACK__;
     };
-  }, [isImportOpen, isCategoryModalOpen, viewMode]);
+  }, [showStartupWarmup, isImportOpen, isCategoryModalOpen, viewMode]);
 
   // 自动在画廊模式、紧凑 9:16 竖屏上下刷模式、大屏横屏影院模式之间切换窗口尺寸（打开弹窗时临时恢复画廊宽屏）
   useEffect(() => {
@@ -294,6 +335,72 @@ export default function App() {
     }
     return resolved;
   }, [playbackQueueIds, videos, filteredVideos]);
+
+  const filteredIdsRef = useRef<string[]>([]);
+  filteredIdsRef.current = useMemo(
+    () => filteredVideos.map((v) => v.aweme_id),
+    [filteredVideos]
+  );
+
+  // Android 冷启动自动预热：批量收割私密页直链 + 并行预缓冲前排首段到内存（未登录自动跳过，最长阻塞 10 秒且随时可跳过）
+  useEffect(() => {
+    if (!isAndroidApp() || isDemoMode || videos.length === 0) return;
+    if (startupWarmupStartedRef.current) return;
+    const ids = filteredIdsRef.current;
+    if (ids.length === 0) return;
+    startupWarmupStartedRef.current = true;
+    const targetCount = Math.min(6, ids.length);
+    const bgLimit = Math.min(16, ids.length);
+
+    startMediaWarmup(ids, targetCount, bgLimit, false).then((status) => {
+      if (!status) return;
+      setWarmupStatus(status);
+      if (status.started && status.ready < status.target) {
+        setShowStartupWarmup(true);
+        if (startupWarmupTimerRef.current) {
+          window.clearTimeout(startupWarmupTimerRef.current);
+        }
+        startupWarmupTimerRef.current = window.setTimeout(() => {
+          startupWarmupTimerRef.current = null;
+          setShowStartupWarmup(false);
+        }, 10000);
+      }
+    });
+  }, [videos.length, isDemoMode]);
+
+  // Android 内置抖音浏览器关闭后（例如刚登录完账号或刚导入完），静默触发一轮后台预热
+  useEffect(() => {
+    if (!isAndroidApp()) return;
+    return listenAndroidBrowserClosed(() => {
+      if (isDemoMode) return;
+      const ids = filteredIdsRef.current;
+      if (ids.length === 0) return;
+      startMediaWarmup(ids, Math.min(6, ids.length), Math.min(16, ids.length), true).then(
+        (status) => {
+          if (status) setWarmupStatus(status);
+        }
+      );
+    });
+  }, [isDemoMode]);
+
+  // 在 Android 画廊切换分类或排序时，防抖静默预取当前视图前 6 条视频首段到内存
+  useEffect(() => {
+    if (!isAndroidApp() || isDemoMode || viewMode !== "gallery") return;
+    if (!startupWarmupStartedRef.current) return;
+    const topIds = filteredIdsRef.current.slice(0, 6);
+    if (topIds.length === 0) return;
+    const timer = window.setTimeout(() => {
+      prefetchVideoBatch(topIds).catch(() => {});
+    }, 650);
+    return () => window.clearTimeout(timer);
+  }, [
+    viewMode,
+    isDemoMode,
+    selectedCategoryId,
+    selectedTag,
+    sortMode,
+    shuffleSeed,
+  ]);
 
   // 分类 CRUD（最多支持两级：一级分类 -> 二级子分类）
   const handleCreateCategory = (
@@ -950,6 +1057,133 @@ export default function App() {
         onDeleteCategory={handleDeleteCategory}
         onSetCategoryVideos={handleSetCategoryVideos}
       />
+
+      {/* Android 启动预热遮罩（短暂预加载首屏直链与首段内存缓冲，未登录自动跳过，随时可点跳过后台继续） */}
+      {showStartupWarmup && warmupStatus && (
+        <div className="fixed inset-0 z-[60] flex flex-col items-center justify-center bg-[#10121C]/92 px-8 text-center backdrop-blur-xl">
+          <div className="flex w-full max-w-[300px] flex-col items-center rounded-3xl border border-white/10 bg-[#1A1D2B]/95 px-6 py-7 shadow-[0_24px_80px_rgba(0,0,0,0.75)]">
+            <div className="mb-4 flex h-12 w-12 items-center justify-center rounded-2xl bg-dy-accent/15 text-dy-accent ring-1 ring-dy-accent/35">
+              <Zap className="h-6 w-6 fill-current" />
+            </div>
+            <h2 className="text-[15px] font-semibold tracking-tight text-white">
+              正在预热视频流
+            </h2>
+            <p className="mt-1.5 text-xs text-dy-muted">
+              {warmupStatus.phase === "harvest"
+                ? "正在批量获取私密作品地址…"
+                : warmupStatus.phase === "resolving"
+                ? "正在解析首屏视频流…"
+                : warmupStatus.phase === "buffering"
+                ? "正在预缓冲首段画面到内存…"
+                : "准备就绪，即将进入…"}
+            </p>
+
+            {(() => {
+              const target = Math.max(1, warmupStatus.target || 6);
+              const readyRatio = Math.min(1, warmupStatus.ready / target);
+              const resolveBonus =
+                warmupStatus.ready === 0
+                  ? Math.min(0.28, (warmupStatus.resolvedCount / target) * 0.22 + 0.1)
+                  : 0;
+              const pct = Math.round(Math.max(readyRatio, resolveBonus) * 100);
+              return (
+                <>
+                  <div className="mt-5 h-1.5 w-full overflow-hidden rounded-full bg-white/10">
+                    <div
+                      style={{ width: `${pct}%` }}
+                      className="h-full rounded-full bg-gradient-to-r from-[#FE2C55] to-[#FF6B8A] transition-all duration-300"
+                    />
+                  </div>
+                  <div className="mt-2.5 flex items-center justify-center gap-2 font-mono text-[11px] tabular-nums text-white/75">
+                    <span>
+                      已就绪 {warmupStatus.ready}/{target}
+                    </span>
+                    {warmupStatus.resolvedCount > 0 && (
+                      <>
+                        <span className="text-white/25">·</span>
+                        <span>直链 {warmupStatus.resolvedCount}</span>
+                      </>
+                    )}
+                    {warmupStatus.cacheMb > 0 && (
+                      <>
+                        <span className="text-white/25">·</span>
+                        <span>{warmupStatus.cacheMb.toFixed(1)}MB</span>
+                      </>
+                    )}
+                  </div>
+                </>
+              );
+            })()}
+
+            <p className="mt-3 text-[10px] text-white/40">
+              仅暂存运行内存，不下载视频到本地存储
+            </p>
+
+            <button
+              type="button"
+              onClick={() => {
+                if (startupWarmupTimerRef.current) {
+                  window.clearTimeout(startupWarmupTimerRef.current);
+                  startupWarmupTimerRef.current = null;
+                }
+                setShowStartupWarmup(false);
+              }}
+              className="mt-5 w-full rounded-full border border-white/12 bg-white/[0.06] py-2 text-xs font-medium text-white/85 transition active:scale-[0.97] hover:bg-white/[0.12]"
+            >
+              直接进入（后台继续）
+            </button>
+          </div>
+        </div>
+      )}
+
+      {/* Android 画廊右下角轻量后台预热状态胶囊（可点击手动刷新预热） */}
+      {isAndroidApp() &&
+        viewMode === "gallery" &&
+        !isDemoMode &&
+        !showStartupWarmup &&
+        !isImportOpen &&
+        !isCategoryModalOpen &&
+        warmupStatus &&
+        warmupStatus.phase !== "skipped" &&
+        warmupStatus.phase !== "idle" &&
+        (warmupStatus.running || warmupStatus.bufferedCount > 0 || warmupStatus.resolvedCount > 0) && (
+          <button
+            type="button"
+            onClick={() => {
+              if (warmupStatus.running) return;
+              const ids = filteredIdsRef.current;
+              if (ids.length === 0) return;
+              startMediaWarmup(
+                ids,
+                Math.min(6, ids.length),
+                Math.min(16, ids.length),
+                true
+              ).then((st) => {
+                if (st) setWarmupStatus(st);
+              });
+            }}
+            style={{ bottom: "calc(16px + var(--dpf-sab, 0px))" }}
+            className="fixed right-3.5 z-30 inline-flex h-7 items-center gap-1.5 rounded-full border border-white/10 bg-[#1B1E2C]/85 px-2.5 text-[11px] font-medium text-white/80 shadow-lg backdrop-blur-md transition active:scale-95"
+            title={warmupStatus.running ? "后台正在预缓冲视频首段" : "点击重新预热当前列表"}
+          >
+            {warmupStatus.running ? (
+              <>
+                <Loader2 className="h-3 w-3 animate-spin text-dy-accent" />
+                <span className="font-mono tabular-nums">
+                  预热中 {warmupStatus.bufferedCount}/{Math.max(warmupStatus.target || 1, warmupStatus.bufferedCount)}
+                </span>
+              </>
+            ) : (
+              <>
+                <span className="h-1.5 w-1.5 rounded-full bg-emerald-400" />
+                <span className="font-mono tabular-nums">
+                  已预热 {warmupStatus.bufferedCount > 0 ? warmupStatus.bufferedCount : warmupStatus.resolvedCount}
+                </span>
+                <RefreshCw className="h-2.5 w-2.5 text-white/45" />
+              </>
+            )}
+          </button>
+        )}
 
       {toast && (
         <div className="pointer-events-none fixed bottom-5 left-1/2 z-50 -translate-x-1/2">

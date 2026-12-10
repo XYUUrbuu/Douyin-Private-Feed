@@ -2,11 +2,13 @@ package com.xyuurbuu.douyinprivatefeed
 
 import android.util.Log
 import android.webkit.CookieManager
+import okhttp3.ConnectionPool
 import okhttp3.OkHttpClient
 import okhttp3.Request
 import okhttp3.Response
 import java.io.BufferedInputStream
 import java.io.BufferedReader
+import java.io.ByteArrayOutputStream
 import java.io.File
 import java.io.InputStreamReader
 import java.io.OutputStream
@@ -15,24 +17,54 @@ import java.net.ServerSocket
 import java.net.Socket
 import java.net.URI
 import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.CountDownLatch
 import java.util.concurrent.ExecutorService
 import java.util.concurrent.Executors
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.atomic.AtomicLong
 
 /**
  * 零落盘本地 HTTP/1.1 Range 流式代理与本地封面缩略图服务。
- * - 视频/音频/图文流完全在内存中逐块转发，绝不写入任何本地视频文件；
- * - 完整透传 Range 请求头与 206 Partial Content，支持进度条秒拖；
- * - 同步读取 Android CookieManager 中持久化的抖音登录态 Cookie。
+ * - 视频/音频/图文流完全在内存中转发与预热，绝不写入任何本地视频文件；
+ * - 内置有界 LRU 首段内存缓冲池（默认单条首段 1.5 MB、总上限按堆内存自适应 16~36 MB），
+ *   命中时毫秒级吐出首段并在同一条 HTTP 连接上无缝拼接后续上游 Range 流，实现上下刷秒开；
+ * - 针对 moov 原子位于文件尾部的 MP4，自动补充预取尾部 256 KB 元数据；
+ * - 同步读取 Android CookieManager 中持久化的抖音登录态 Cookie，并优先复用已验证可用的 CDN 节点。
  */
-class LocalMediaProxy(private val coversDir: File) {
+class LocalMediaProxy(
+    private val coversDir: File,
+    private val maxCacheBytes: Long = defaultCacheBudgetBytes(),
+    private val headPrefetchBytes: Int = DEFAULT_HEAD_PREFETCH_BYTES,
+    private val tailMoovBytes: Int = DEFAULT_TAIL_MOOV_BYTES
+) {
 
     private data class ProxyEntry(
         val urls: List<String>,
         val defaultMime: String,
-        val cookieHeader: String?
+        val cookieHeader: String?,
+        @Volatile var preferredUrl: String? = null
+    )
+
+    private data class PrefetchBuffer(
+        val headBytes: ByteArray,
+        val tailStart: Long,
+        val tailBytes: ByteArray?,
+        val totalLength: Long,
+        val contentType: String,
+        val preferredUrl: String,
+        val timestampMs: Long
+    ) {
+        val byteSize: Long
+            get() = headBytes.size.toLong() + (tailBytes?.size?.toLong() ?: 0L)
+    }
+
+    private data class ByteRange(
+        val start: Long,
+        val end: Long,
+        val isPartial: Boolean,
+        val unsat: Boolean = false
     )
 
     private val token: String = "dpf${java.lang.Long.toHexString(System.nanoTime())}"
@@ -40,9 +72,17 @@ class LocalMediaProxy(private val coversDir: File) {
     private val entries = ConcurrentHashMap<String, ProxyEntry>()
     private val running = AtomicBoolean(false)
 
+    // 有界访问序 LRU 内存缓冲池（纯 RAM，绝不落盘）
+    private val cacheLock = Any()
+    private val memoryCache = LinkedHashMap<String, PrefetchBuffer>(32, 0.75f, true)
+    private var currentCacheBytes: Long = 0L
+    private val inFlightWarms = ConcurrentHashMap<String, CountDownLatch>()
+    private val prefetchThreadSeq = AtomicInteger(1)
+
     private var serverSocket: ServerSocket? = null
     private var acceptExecutor: ExecutorService? = null
     private var workerExecutor: ExecutorService? = null
+    private var prefetchExecutor: ExecutorService? = null
 
     @Volatile
     var port: Int = 0
@@ -52,6 +92,7 @@ class LocalMediaProxy(private val coversDir: File) {
         get() = "http://127.0.0.1:$port"
 
     private val httpClient: OkHttpClient = OkHttpClient.Builder()
+        .connectionPool(ConnectionPool(8, 2, TimeUnit.MINUTES))
         .connectTimeout(12, TimeUnit.SECONDS)
         .readTimeout(30, TimeUnit.SECONDS)
         .followRedirects(true)
@@ -72,6 +113,12 @@ class LocalMediaProxy(private val coversDir: File) {
         workerExecutor = Executors.newCachedThreadPool { r ->
             Thread(r, "dpf-proxy-worker").apply { isDaemon = true }
         }
+        prefetchExecutor = Executors.newFixedThreadPool(PREFETCH_CONCURRENCY) { r ->
+            Thread(r, "dpf-proxy-prefetch-${prefetchThreadSeq.getAndIncrement()}").apply {
+                isDaemon = true
+                priority = Thread.NORM_PRIORITY - 1
+            }
+        }
 
         acceptExecutor?.execute {
             while (running.get()) {
@@ -84,7 +131,7 @@ class LocalMediaProxy(private val coversDir: File) {
             }
         }
 
-        Log.i(TAG, "LocalMediaProxy started on $baseUrl")
+        safeLogInfo("LocalMediaProxy started on $baseUrl (ramBudget=${maxCacheBytes / (1024 * 1024)}MB)")
         return port
     }
 
@@ -95,25 +142,235 @@ class LocalMediaProxy(private val coversDir: File) {
         serverSocket = null
         acceptExecutor?.shutdownNow()
         workerExecutor?.shutdownNow()
+        prefetchExecutor?.shutdownNow()
         acceptExecutor = null
         workerExecutor = null
+        prefetchExecutor = null
         entries.clear()
+        clearMemoryCache()
     }
 
     fun register(urls: List<String>, defaultMime: String, cookieHeader: String?): String {
-        val activePort = start()
         val seq = counter.getAndIncrement()
         val key = "m$seq"
-
-        if (entries.size > 400) {
-            val dropBefore = (seq - 200).coerceAtLeast(0)
+        if (entries.size > 480) {
+            val dropBefore = (seq - 240).coerceAtLeast(0)
             entries.keys.removeIf { k ->
-                val n = k.removePrefix("m").toLongOrNull() ?: 0L
+                val n = k.removePrefix("m").toLongOrNull() ?: return@removeIf false
                 n < dropBefore
             }
         }
-        entries[key] = ProxyEntry(urls, defaultMime, cookieHeader)
+        return registerForKey(key, urls, defaultMime, cookieHeader, invalidateBuffer = false)
+    }
+
+    /** 使用稳定 key（如 v_{awemeId}）注册媒体流，保证预热缓冲与实际播放命中同一地址与同一块内存 */
+    fun registerForKey(
+        key: String,
+        urls: List<String>,
+        defaultMime: String,
+        cookieHeader: String?,
+        invalidateBuffer: Boolean = false
+    ): String {
+        val activePort = start()
+        val existingPreferred = if (invalidateBuffer) null else entries[key]?.preferredUrl?.takeIf { it in urls }
+        entries[key] = ProxyEntry(urls, defaultMime, cookieHeader, existingPreferred)
+        if (invalidateBuffer) {
+            evictKey(key)
+        }
         return "http://127.0.0.1:$activePort/media/$token/$key"
+    }
+
+    fun isBuffered(key: String): Boolean = getFreshBuffer(key) != null
+
+    fun cachedCount(): Int = synchronized(cacheLock) {
+        pruneExpiredLocked(System.currentTimeMillis())
+        memoryCache.size
+    }
+
+    fun cachedBytes(): Long = synchronized(cacheLock) {
+        pruneExpiredLocked(System.currentTimeMillis())
+        currentCacheBytes
+    }
+
+    fun evictKey(key: String) {
+        synchronized(cacheLock) {
+            val removed = memoryCache.remove(key)
+            if (removed != null) {
+                currentCacheBytes = (currentCacheBytes - removed.byteSize).coerceAtLeast(0L)
+            }
+        }
+    }
+
+    fun clearMemoryCache() {
+        synchronized(cacheLock) {
+            memoryCache.clear()
+            currentCacheBytes = 0L
+        }
+    }
+
+    /** 响应 Android 内存紧张回调，按比例释放最久未访问的首段缓冲 */
+    fun trimMemoryCache(keepRatio: Double) {
+        val targetBytes = (maxCacheBytes * keepRatio.coerceIn(0.0, 1.0)).toLong()
+        synchronized(cacheLock) {
+            pruneExpiredLocked(System.currentTimeMillis())
+            val it = memoryCache.entries.iterator()
+            while (currentCacheBytes > targetBytes && it.hasNext()) {
+                val e = it.next()
+                currentCacheBytes = (currentCacheBytes - e.value.byteSize).coerceAtLeast(0L)
+                it.remove()
+            }
+        }
+    }
+
+    /** 异步提交首段内存预热任务（3 并发限流 + 同 key 去重） */
+    fun warmStreamAsync(key: String, onComplete: ((Boolean) -> Unit)? = null) {
+        if (!running.get() || headPrefetchBytes <= 0 || maxCacheBytes <= 0) {
+            onComplete?.invoke(false)
+            return
+        }
+        if (getFreshBuffer(key) != null) {
+            onComplete?.invoke(true)
+            return
+        }
+        val exec = prefetchExecutor
+        if (exec == null || exec.isShutdown) {
+            onComplete?.invoke(false)
+            return
+        }
+        runCatching {
+            exec.execute {
+                val ok = runCatching { warmStreamSync(key) }.getOrDefault(false)
+                onComplete?.invoke(ok)
+            }
+        }.onFailure {
+            onComplete?.invoke(false)
+        }
+    }
+
+    /** 同步预取指定 key 的首段字节到内存 LRU 池（必要时顺带预取尾部 moov 元数据） */
+    fun warmStreamSync(key: String): Boolean {
+        if (!running.get() || headPrefetchBytes <= 0 || maxCacheBytes <= 0) return false
+        if (getFreshBuffer(key) != null) return true
+        val entry = entries[key] ?: return false
+        if (entry.urls.isEmpty()) return false
+
+        val myLatch = CountDownLatch(1)
+        val existingLatch = inFlightWarms.putIfAbsent(key, myLatch)
+        if (existingLatch != null) {
+            runCatching { existingLatch.await(18, TimeUnit.SECONDS) }
+            return getFreshBuffer(key) != null
+        }
+
+        try {
+            if (getFreshBuffer(key) != null) return true
+            val opened = openUpstream(entry, "bytes=0-${headPrefetchBytes - 1}", preferredOverride = entry.preferredUrl)
+                ?: return false
+            val (chosenUrl, resp) = opened
+            resp.use { r ->
+                val contentType = resolveContentType(r, entry.defaultMime)
+                val bodyStream = r.body?.byteStream() ?: return false
+                val rawBytes = readUpTo(bodyStream, headPrefetchBytes)
+                if (rawBytes.isEmpty()) return false
+
+                val totalLength = when (r.code) {
+                    206 -> parseContentRangeTotal(r.header("Content-Range")) ?: return false
+                    200 -> {
+                        val cl = r.header("Content-Length")?.trim()?.toLongOrNull()
+                        if (cl != null && cl >= rawBytes.size) cl
+                        else if (rawBytes.size < headPrefetchBytes) rawBytes.size.toLong()
+                        else return false
+                    }
+                    else -> return false
+                }
+                if (totalLength <= 0L) return false
+
+                var tailStart = totalLength
+                var tailBytes: ByteArray? = null
+                if (entry.defaultMime.startsWith("video/") &&
+                    tailMoovBytes > 0 &&
+                    totalLength > rawBytes.size.toLong() &&
+                    !containsAsciiToken(rawBytes, MOOV_BYTES)
+                ) {
+                    val fetchStart = (totalLength - tailMoovBytes.toLong()).coerceAtLeast(rawBytes.size.toLong())
+                    val tailOpened = openUpstream(entry, "bytes=$fetchStart-${totalLength - 1}", preferredOverride = chosenUrl)
+                    tailOpened?.second?.use { tr ->
+                        if (tr.code == 206) {
+                            val crStart = parseContentRangeStart(tr.header("Content-Range"))
+                            val expectedLen = (totalLength - fetchStart).toInt()
+                            val tb = tr.body?.byteStream()?.let { readUpTo(it, expectedLen) }
+                            if (crStart == fetchStart && tb != null && tb.isNotEmpty()) {
+                                tailStart = fetchStart
+                                tailBytes = tb
+                            }
+                        }
+                    }
+                }
+
+                entry.preferredUrl = chosenUrl
+                val buffer = PrefetchBuffer(
+                    headBytes = rawBytes,
+                    tailStart = tailStart,
+                    tailBytes = tailBytes,
+                    totalLength = totalLength,
+                    contentType = contentType,
+                    preferredUrl = chosenUrl,
+                    timestampMs = System.currentTimeMillis()
+                )
+                return putBuffer(key, buffer)
+            }
+        } catch (_: Exception) {
+            return false
+        } finally {
+            inFlightWarms.remove(key, myLatch)
+            myLatch.countDown()
+        }
+    }
+
+    private fun getFreshBuffer(key: String): PrefetchBuffer? {
+        val now = System.currentTimeMillis()
+        synchronized(cacheLock) {
+            val buf = memoryCache[key] ?: return null
+            if (now - buf.timestampMs >= BUFFER_TTL_MS) {
+                memoryCache.remove(key)
+                currentCacheBytes = (currentCacheBytes - buf.byteSize).coerceAtLeast(0L)
+                return null
+            }
+            return buf
+        }
+    }
+
+    private fun putBuffer(key: String, buffer: PrefetchBuffer): Boolean {
+        val size = buffer.byteSize
+        if (size <= 0L || size > maxCacheBytes) return false
+        val now = System.currentTimeMillis()
+        synchronized(cacheLock) {
+            pruneExpiredLocked(now)
+            val prev = memoryCache.remove(key)
+            if (prev != null) {
+                currentCacheBytes = (currentCacheBytes - prev.byteSize).coerceAtLeast(0L)
+            }
+            val it = memoryCache.entries.iterator()
+            while (currentCacheBytes + size > maxCacheBytes && it.hasNext()) {
+                val oldest = it.next()
+                currentCacheBytes = (currentCacheBytes - oldest.value.byteSize).coerceAtLeast(0L)
+                it.remove()
+            }
+            if (currentCacheBytes + size > maxCacheBytes) return false
+            memoryCache[key] = buffer
+            currentCacheBytes += size
+            return true
+        }
+    }
+
+    private fun pruneExpiredLocked(now: Long) {
+        val it = memoryCache.entries.iterator()
+        while (it.hasNext()) {
+            val e = it.next()
+            if (now - e.value.timestampMs >= BUFFER_TTL_MS) {
+                currentCacheBytes = (currentCacheBytes - e.value.byteSize).coerceAtLeast(0L)
+                it.remove()
+            }
+        }
     }
 
     fun collectDouyinCookieHeader(): String? {
@@ -143,10 +400,22 @@ class LocalMediaProxy(private val coversDir: File) {
         }
     }
 
+    /** 粗略检查 CookieManager 中是否存在已登录抖音会话，避免未登录时启动白等预热 */
+    fun hasLikelyDouyinLogin(): Boolean {
+        val raw = collectDouyinCookieHeader() ?: return false
+        return raw.contains("sessionid=") ||
+            raw.contains("sessionid_ss=") ||
+            raw.contains("sid_tt=") ||
+            raw.contains("uid_tt=") ||
+            raw.contains("uid_tt_ss=") ||
+            raw.contains("passport_auth_status=")
+    }
+
     private fun handleClient(socket: Socket) {
         socket.use { sock ->
             try {
                 sock.soTimeout = 20_000
+                sock.tcpNoDelay = true
                 val reader = BufferedReader(InputStreamReader(sock.getInputStream(), Charsets.ISO_8859_1))
                 val out = sock.getOutputStream()
 
@@ -205,11 +474,158 @@ class LocalMediaProxy(private val coversDir: File) {
                     return
                 }
 
-                streamUpstream(entry, rangeHeader, method == "HEAD", out)
+                val headOnly = method == "HEAD"
+                if (tryServeFromMemory(entry, key, rangeHeader, headOnly, out)) {
+                    return
+                }
+                streamUpstream(entry, rangeHeader, headOnly, out)
             } catch (_: Exception) {
-                // 客户端拖拽进度条中止连接属于正常现象
+                // 客户端切集或拖拽进度条中止连接属于正常现象
             }
         }
+    }
+
+    private fun tryServeFromMemory(
+        entry: ProxyEntry,
+        key: String,
+        rangeHeader: String?,
+        headOnly: Boolean,
+        out: OutputStream
+    ): Boolean {
+        val buf = getFreshBuffer(key) ?: return false
+        val range = parseSingleByteRange(rangeHeader, buf.totalLength) ?: return false
+        if (range.unsat) {
+            val resp = "HTTP/1.1 416 Range Not Satisfiable\r\n" +
+                "Content-Range: bytes */${buf.totalLength}\r\n" +
+                "Accept-Ranges: bytes\r\n" +
+                "Access-Control-Allow-Origin: *\r\n" +
+                "Content-Length: 0\r\n" +
+                "Connection: close\r\n\r\n"
+            out.write(resp.toByteArray(Charsets.ISO_8859_1))
+            out.flush()
+            return true
+        }
+
+        val start = range.start
+        val end = range.end
+        val respLength = end - start + 1
+        val headLen = buf.headBytes.size.toLong()
+        val tail = buf.tailBytes
+
+        val inHeadOnly = end < headLen
+        val inTailOnly = tail != null && start >= buf.tailStart && end < buf.tailStart + tail.size.toLong()
+        val startsInHead = start < headLen
+
+        if (!headOnly && !inHeadOnly && !inTailOnly && !startsInHead) {
+            return false
+        }
+
+        val code = if (range.isPartial) 206 else 200
+        val reason = if (range.isPartial) "Partial Content" else "OK"
+        val contentRange = if (range.isPartial) "bytes $start-$end/${buf.totalLength}" else null
+
+        writeMediaHeaders(out, code, reason, buf.contentType, respLength.toString(), contentRange)
+        if (headOnly) {
+            out.flush()
+            return true
+        }
+
+        if (inHeadOnly) {
+            out.write(buf.headBytes, start.toInt(), respLength.toInt())
+            out.flush()
+            return true
+        }
+
+        if (inTailOnly && tail != null) {
+            val offset = (start - buf.tailStart).toInt()
+            out.write(tail, offset, respLength.toInt())
+            out.flush()
+            return true
+        }
+
+        // 先毫秒级刷出内存中的首段数据，让播放器立刻解码起播
+        val firstPartLen = (headLen - start).toInt()
+        out.write(buf.headBytes, start.toInt(), firstPartLen)
+        out.flush()
+
+        val remainingStart = headLen
+        val tailRange = if (end == buf.totalLength - 1) {
+            "bytes=$remainingStart-"
+        } else {
+            "bytes=$remainingStart-$end"
+        }
+
+        val opened = openUpstream(entry, tailRange, preferredOverride = buf.preferredUrl) ?: return true
+        opened.second.use { upstream ->
+            val stream = upstream.body?.byteStream() ?: return true
+            val crStart = parseContentRangeStart(upstream.header("Content-Range"))
+            if (upstream.code != 206 || crStart != remainingStart) {
+                // 上游拒绝断点续传或偏移不匹配时中止连接，交给播放器重新发起干净请求
+                return true
+            }
+            var remaining = end - remainingStart + 1
+            val chunk = ByteArray(32 * 1024)
+            while (remaining > 0L) {
+                val want = remaining.coerceAtMost(chunk.size.toLong()).toInt()
+                val n = stream.read(chunk, 0, want)
+                if (n <= 0) break
+                out.write(chunk, 0, n)
+                remaining -= n.toLong()
+            }
+            out.flush()
+        }
+        return true
+    }
+
+    private fun openUpstream(
+        entry: ProxyEntry,
+        rangeHeader: String?,
+        preferredOverride: String?
+    ): Pair<String, Response>? {
+        val liveCookie = collectDouyinCookieHeader() ?: entry.cookieHeader
+        val orderedUrls = if (!preferredOverride.isNullOrEmpty() && entry.urls.contains(preferredOverride)) {
+            buildList(entry.urls.size) {
+                add(preferredOverride)
+                for (u in entry.urls) {
+                    if (u != preferredOverride) add(u)
+                }
+            }
+        } else {
+            entry.urls
+        }
+
+        for (url in orderedUrls) {
+            val host = runCatching { URI(url).host.orEmpty() }.getOrDefault("")
+            val builder = Request.Builder()
+                .url(url)
+                .header("User-Agent", DouyinScripts.DOUYIN_DESKTOP_UA)
+                .header("Referer", "https://www.douyin.com/")
+                .header("Accept", "*/*")
+
+            if (!liveCookie.isNullOrEmpty() && (host.endsWith("douyin.com") || host.endsWith("iesdouyin.com"))) {
+                builder.header("Cookie", liveCookie)
+            }
+            if (!rangeHeader.isNullOrEmpty()) {
+                builder.header("Range", rangeHeader)
+            }
+
+            try {
+                val resp = httpClient.newCall(builder.build()).execute()
+                val rawCt = resp.header("Content-Type")?.lowercase().orEmpty()
+                val isUnexpectedNonMedia =
+                    (entry.defaultMime.startsWith("video/") || entry.defaultMime.startsWith("audio/")) &&
+                        (rawCt.contains("text/html") || rawCt.contains("application/json") || rawCt.contains("text/plain"))
+                if (resp.isSuccessful && !isUnexpectedNonMedia) {
+                    entry.preferredUrl = url
+                    return url to resp
+                } else {
+                    resp.close()
+                }
+            } catch (_: Exception) {
+                // 尝试下一个候选节点
+            }
+        }
+        return null
     }
 
     private fun serveCover(fileName: String, headOnly: Boolean, out: OutputStream) {
@@ -254,76 +670,20 @@ class LocalMediaProxy(private val coversDir: File) {
         headOnly: Boolean,
         out: OutputStream
     ) {
-        val liveCookie = collectDouyinCookieHeader() ?: entry.cookieHeader
-        var chosenResp: Response? = null
-
-        for (url in entry.urls) {
-            val host = runCatching { URI(url).host.orEmpty() }.getOrDefault("")
-            val builder = Request.Builder()
-                .url(url)
-                .header("User-Agent", DouyinScripts.DOUYIN_DESKTOP_UA)
-                .header("Referer", "https://www.douyin.com/")
-                .header("Accept", "*/*")
-
-            if (!liveCookie.isNullOrEmpty() && (host.endsWith("douyin.com") || host.endsWith("iesdouyin.com"))) {
-                builder.header("Cookie", liveCookie)
-            }
-            if (!rangeHeader.isNullOrEmpty()) {
-                builder.header("Range", rangeHeader)
-            }
-
-            try {
-                val resp = httpClient.newCall(builder.build()).execute()
-                val rawCt = resp.header("Content-Type")?.lowercase().orEmpty()
-                val isUnexpectedNonMedia =
-                    (entry.defaultMime.startsWith("video/") || entry.defaultMime.startsWith("audio/")) &&
-                        (rawCt.contains("text/html") || rawCt.contains("application/json") || rawCt.contains("text/plain"))
-                if (resp.isSuccessful && !isUnexpectedNonMedia) {
-                    chosenResp = resp
-                    break
-                } else {
-                    resp.close()
-                }
-            } catch (_: Exception) {
-                // 尝试下一个候选节点
-            }
-        }
-
-        val resp = chosenResp
-        if (resp == null) {
+        val opened = openUpstream(entry, rangeHeader, preferredOverride = entry.preferredUrl)
+        if (opened == null) {
             writeError(out, "502 Bad Gateway", "Upstream media unavailable")
             return
         }
 
-        resp.use { r ->
+        opened.second.use { r ->
             val code = r.code
             val reason = r.message.ifBlank { if (code == 206) "Partial Content" else "OK" }
-            val rawMime = r.header("Content-Type")
-            val contentType =
-                if (!rawMime.isNullOrBlank() && !rawMime.contains("octet-stream", ignoreCase = true)) {
-                    rawMime
-                } else {
-                    entry.defaultMime
-                }
+            val contentType = resolveContentType(r, entry.defaultMime)
             val contentLength = r.header("Content-Length")
             val contentRange = r.header("Content-Range")
 
-            val sb = StringBuilder()
-            sb.append("HTTP/1.1 ").append(code).append(' ').append(reason).append("\r\n")
-            sb.append("Content-Type: ").append(contentType).append("\r\n")
-            sb.append("Accept-Ranges: bytes\r\n")
-            sb.append("Access-Control-Allow-Origin: *\r\n")
-            sb.append("Access-Control-Expose-Headers: Content-Length, Content-Range, Accept-Ranges\r\n")
-            sb.append("Cache-Control: no-store\r\n")
-            if (!contentLength.isNullOrBlank()) {
-                sb.append("Content-Length: ").append(contentLength).append("\r\n")
-            }
-            if (!contentRange.isNullOrBlank()) {
-                sb.append("Content-Range: ").append(contentRange).append("\r\n")
-            }
-            sb.append("Connection: close\r\n\r\n")
-
-            out.write(sb.toString().toByteArray(Charsets.ISO_8859_1))
+            writeMediaHeaders(out, code, reason, contentType, contentLength, contentRange)
             if (headOnly) {
                 out.flush()
                 return
@@ -340,6 +700,40 @@ class LocalMediaProxy(private val coversDir: File) {
         }
     }
 
+    private fun resolveContentType(r: Response, defaultMime: String): String {
+        val rawMime = r.header("Content-Type")
+        return if (!rawMime.isNullOrBlank() && !rawMime.contains("octet-stream", ignoreCase = true)) {
+            rawMime
+        } else {
+            defaultMime
+        }
+    }
+
+    private fun writeMediaHeaders(
+        out: OutputStream,
+        code: Int,
+        reason: String,
+        contentType: String,
+        contentLength: String?,
+        contentRange: String?
+    ) {
+        val sb = StringBuilder()
+        sb.append("HTTP/1.1 ").append(code).append(' ').append(reason).append("\r\n")
+        sb.append("Content-Type: ").append(contentType).append("\r\n")
+        sb.append("Accept-Ranges: bytes\r\n")
+        sb.append("Access-Control-Allow-Origin: *\r\n")
+        sb.append("Access-Control-Expose-Headers: Content-Length, Content-Range, Accept-Ranges\r\n")
+        sb.append("Cache-Control: no-store\r\n")
+        if (!contentLength.isNullOrBlank()) {
+            sb.append("Content-Length: ").append(contentLength).append("\r\n")
+        }
+        if (!contentRange.isNullOrBlank()) {
+            sb.append("Content-Range: ").append(contentRange).append("\r\n")
+        }
+        sb.append("Connection: close\r\n\r\n")
+        out.write(sb.toString().toByteArray(Charsets.ISO_8859_1))
+    }
+
     private fun writeError(out: OutputStream, status: String, body: String) {
         val bytes = body.toByteArray(Charsets.UTF_8)
         val resp = "HTTP/1.1 $status\r\n" +
@@ -352,7 +746,98 @@ class LocalMediaProxy(private val coversDir: File) {
         out.flush()
     }
 
+    private fun readUpTo(input: java.io.InputStream, maxBytes: Int): ByteArray {
+        val out = ByteArrayOutputStream(maxBytes.coerceAtMost(64 * 1024))
+        val buf = ByteArray(32 * 1024)
+        var remaining = maxBytes
+        while (remaining > 0) {
+            val n = input.read(buf, 0, remaining.coerceAtMost(buf.size))
+            if (n <= 0) break
+            out.write(buf, 0, n)
+            remaining -= n
+        }
+        return out.toByteArray()
+    }
+
+    private fun parseSingleByteRange(rangeHeader: String?, totalLength: Long): ByteRange? {
+        if (totalLength <= 0L) return null
+        if (rangeHeader.isNullOrBlank()) {
+            return ByteRange(0L, totalLength - 1L, isPartial = false)
+        }
+        val trimmed = rangeHeader.trim()
+        if (!trimmed.startsWith("bytes=", ignoreCase = true)) return null
+        val spec = trimmed.substring(6).trim()
+        if (spec.isEmpty() || spec.contains(',')) return null
+        val dash = spec.indexOf('-')
+        if (dash < 0) return null
+        val startStr = spec.substring(0, dash).trim()
+        val endStr = spec.substring(dash + 1).trim()
+        return if (startStr.isEmpty()) {
+            val suffix = endStr.toLongOrNull() ?: return null
+            if (suffix <= 0L) ByteRange(0, 0, isPartial = true, unsat = true)
+            else ByteRange((totalLength - suffix).coerceAtLeast(0L), totalLength - 1L, isPartial = true)
+        } else {
+            val start = startStr.toLongOrNull() ?: return null
+            if (start < 0L || start >= totalLength) {
+                ByteRange(0, 0, isPartial = true, unsat = true)
+            } else {
+                val end = if (endStr.isEmpty()) {
+                    totalLength - 1L
+                } else {
+                    val parsedEnd = endStr.toLongOrNull() ?: return null
+                    if (parsedEnd < start) return ByteRange(0, 0, isPartial = true, unsat = true)
+                    parsedEnd.coerceAtMost(totalLength - 1L)
+                }
+                ByteRange(start, end, isPartial = true)
+            }
+        }
+    }
+
+    private fun parseContentRangeTotal(header: String?): Long? {
+        if (header.isNullOrBlank()) return null
+        val slash = header.lastIndexOf('/')
+        if (slash < 0) return null
+        val total = header.substring(slash + 1).trim()
+        return if (total == "*") null else total.toLongOrNull()
+    }
+
+    private fun parseContentRangeStart(header: String?): Long? {
+        if (header.isNullOrBlank()) return null
+        val trimmed = header.trim()
+        if (!trimmed.startsWith("bytes ", ignoreCase = true)) return null
+        val rest = trimmed.substring(6).trim()
+        val dash = rest.indexOf('-')
+        if (dash <= 0) return null
+        return rest.substring(0, dash).trim().toLongOrNull()
+    }
+
+    private fun containsAsciiToken(haystack: ByteArray, needle: ByteArray): Boolean {
+        if (needle.isEmpty() || haystack.size < needle.size) return false
+        val limit = haystack.size - needle.size
+        outer@ for (i in 0..limit) {
+            for (j in needle.indices) {
+                if (haystack[i + j] != needle[j]) continue@outer
+            }
+            return true
+        }
+        return false
+    }
+
+    private fun safeLogInfo(msg: String) {
+        runCatching { Log.i(TAG, msg) }
+    }
+
     companion object {
         private const val TAG = "DPF_PROXY"
+        const val DEFAULT_HEAD_PREFETCH_BYTES = 1_536 * 1024 // 单条首段 1.5 MB（覆盖 moov + 前数秒关键帧）
+        const val DEFAULT_TAIL_MOOV_BYTES = 256 * 1024       // moov 位于尾部时补充预取最后 256 KB
+        private const val PREFETCH_CONCURRENCY = 3
+        private const val BUFFER_TTL_MS = 20L * 60L * 1000L
+        private val MOOV_BYTES = byteArrayOf('m'.code.toByte(), 'o'.code.toByte(), 'o'.code.toByte(), 'v'.code.toByte())
+
+        fun defaultCacheBudgetBytes(): Long {
+            val sixth = Runtime.getRuntime().maxMemory() / 6L
+            return sixth.coerceIn(16L * 1024L * 1024L, 36L * 1024L * 1024L)
+        }
     }
 }

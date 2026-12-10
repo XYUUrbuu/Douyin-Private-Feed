@@ -110,13 +110,23 @@ class MainActivity : AppCompatActivity() {
         }
         setContentView(rootContainer)
 
-        resolverManager = DouyinResolverManager(this, rootContainer, mediaProxy)
+        resolverManager = DouyinResolverManager(
+            context = this,
+            hostContainer = rootContainer,
+            proxy = mediaProxy,
+            scope = scope,
+            onWarmupProgress = { statusJson ->
+                emitToJs("android-warmup-progress", statusJson.toString())
+            }
+        )
         browserOverlay = DouyinBrowserOverlay(
             context = this,
             onExtractDelivered = { extractedJson ->
                 emitToJs("android-extract-result", extractedJson.toString())
             },
-            onClosed = {}
+            onClosed = {
+                emitToJs("android-browser-closed", "{}")
+            }
         )
 
         val assetLoader = WebViewAssetLoader.Builder()
@@ -316,6 +326,21 @@ class MainActivity : AppCompatActivity() {
         runCatching { CookieManager.getInstance().flush() }
     }
 
+    @Suppress("DEPRECATION")
+    override fun onTrimMemory(level: Int) {
+        super.onTrimMemory(level)
+        if (!::mediaProxy.isInitialized) return
+        when {
+            level >= android.content.ComponentCallbacks2.TRIM_MEMORY_RUNNING_CRITICAL ||
+                level >= android.content.ComponentCallbacks2.TRIM_MEMORY_COMPLETE -> {
+                mediaProxy.clearMemoryCache()
+            }
+            level >= android.content.ComponentCallbacks2.TRIM_MEMORY_RUNNING_LOW -> {
+                mediaProxy.trimMemoryCache(0.35)
+            }
+        }
+    }
+
     override fun onDestroy() {
         super.onDestroy()
         fileChooserCallback?.onReceiveValue(null)
@@ -474,6 +499,39 @@ class MainActivity : AppCompatActivity() {
                 val awemeId = args.optString("awemeId", "")
                 resolverManager.prefetch(awemeId)
                 "null"
+            }
+
+            "prefetch_video_batch" -> {
+                val arr = args.optJSONArray("awemeIds") ?: JSONArray()
+                val ids = ArrayList<String>(arr.length())
+                for (i in 0 until arr.length()) {
+                    val id = arr.optString(i, "").trim()
+                    if (id.isNotEmpty()) ids.add(id)
+                }
+                resolverManager.prefetchBatch(ids)
+                "null"
+            }
+
+            "get_cached_video_media" -> {
+                val awemeId = args.optString("awemeId", "")
+                resolverManager.getCachedProxied(awemeId)?.toString() ?: "null"
+            }
+
+            "start_media_warmup" -> {
+                val arr = args.optJSONArray("awemeIds") ?: JSONArray()
+                val ids = ArrayList<String>(arr.length())
+                for (i in 0 until arr.length()) {
+                    val id = arr.optString(i, "").trim()
+                    if (id.isNotEmpty()) ids.add(id)
+                }
+                val targetCount = args.optInt("targetCount", 6)
+                val bgLimit = args.optInt("bgLimit", 14)
+                val forceRestart = args.optBoolean("forceRestartHarvest", false)
+                resolverManager.startWarmup(ids, targetCount, bgLimit, forceRestart).toString()
+            }
+
+            "get_media_warmup_status" -> {
+                resolverManager.getWarmupStatus().toString()
             }
 
             "set_keep_screen_on" -> {

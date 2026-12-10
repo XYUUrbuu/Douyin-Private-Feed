@@ -19,7 +19,7 @@
     };
   } catch (_) {}
 
-  function notifyResolved(awemeId, payload) {
+  function notifyResolved(awemeId, payload, silentTitle) {
     try {
       if (
         window.__DPF_RESOLVER_NATIVE__ &&
@@ -28,10 +28,37 @@
         window.__DPF_RESOLVER_NATIVE__.onResolved(awemeId, JSON.stringify(payload));
       }
     } catch (_) {}
+    if (!silentTitle) {
+      try {
+        sigSeq += 1;
+        document.title = "__DPF_RES__:" + awemeId + ":" + Date.now() + ":" + sigSeq;
+      } catch (_) {}
+    }
+  }
+
+  function notifyBatchResolved(payloads) {
+    if (!Array.isArray(payloads) || payloads.length === 0) return;
     try {
-      sigSeq += 1;
-      document.title = "__DPF_RES__:" + awemeId + ":" + Date.now() + ":" + sigSeq;
+      if (
+        window.__DPF_RESOLVER_NATIVE__ &&
+        typeof window.__DPF_RESOLVER_NATIVE__.onBatchResolved === "function"
+      ) {
+        window.__DPF_RESOLVER_NATIVE__.onBatchResolved(JSON.stringify(payloads));
+        return;
+      }
     } catch (_) {}
+    for (const p of payloads) {
+      notifyResolved(p.aweme_id, p, true);
+    }
+  }
+
+  function isPrivateListPage() {
+    try {
+      const href = String(location.href || "");
+      return href.includes("douyin.com/user/self");
+    } catch (_) {
+      return false;
+    }
   }
 
   function isJunkMediaUrl(u) {
@@ -108,7 +135,7 @@
     return id;
   }
 
-  function extractFromAwemeDetail(item, expectedId, sourceTag) {
+  function extractFromAwemeDetail(item, expectedId, sourceTag, deferNotify) {
     if (!item || typeof item !== "object") return null;
     const rawId = item.aweme_id || item.awemeId;
     if (!rawId) return null;
@@ -220,7 +247,9 @@
     };
 
     cache[awemeId] = payload;
-    notifyResolved(awemeId, payload);
+    if (!deferNotify) {
+      notifyResolved(awemeId, payload, false);
+    }
     return payload;
   }
 
@@ -295,26 +324,86 @@
 
   function inspectNetworkJson(json, reqUrl) {
     try {
+      const urlStr = String(reqUrl || "");
       const targetId = currentTargetId();
+
+      // 私密页 / 个人作品列表接口：一次响应包含 15~30 条官方完整直链，按每条自身 aweme_id 严格校验后批量入内存缓存
+      if (
+        json &&
+        Array.isArray(json.aweme_list) &&
+        (urlStr.includes("/aweme/private") || urlStr.includes("/aweme/post"))
+      ) {
+        const batch = [];
+        for (const item of json.aweme_list) {
+          const ownId = String((item && (item.aweme_id || item.awemeId)) || "").trim();
+          if (!/^\d{15,22}$/.test(ownId)) continue;
+          const isCurrent = !!targetId && ownId === targetId;
+          const payload = extractFromAwemeDetail(
+            item,
+            ownId,
+            isCurrent ? "network_list" : "network_batch",
+            !isCurrent
+          );
+          if (payload && !isCurrent) {
+            batch.push(payload);
+          }
+        }
+        if (batch.length > 0) {
+          notifyBatchResolved(batch);
+        }
+        return;
+      }
+
       if (!targetId) return;
       if (json && json.aweme_detail) {
-        extractFromAwemeDetail(json.aweme_detail, targetId, "network_detail");
+        extractFromAwemeDetail(json.aweme_detail, targetId, "network_detail", false);
         return;
       }
       if (json && Array.isArray(json.aweme_list)) {
         for (const item of json.aweme_list) {
           if (String((item && (item.aweme_id || item.awemeId)) || "") === targetId) {
-            extractFromAwemeDetail(item, targetId, "network_list");
+            extractFromAwemeDetail(item, targetId, "network_list", false);
             return;
           }
         }
         return;
       }
-      if (String(reqUrl || "").includes("detail")) {
+      if (urlStr.includes("detail")) {
         walkAndExtract(json, targetId, 0, "network_walk");
       }
     } catch (_) {}
   }
+
+  // 供原生启动预热调用：在个人主页静默确保切到「私密」子标签并轻滚触发下一页列表直链
+  window.__DPF_ENSURE_PRIVATE_TAB_AND_SCROLL__ = function (step) {
+    try {
+      if (!isPrivateListPage()) return "not_self_page";
+      if (step === 0) {
+        const tabs = Array.from(document.querySelectorAll('[role="tab"], [data-e2e*="tab"], div, span'));
+        for (const el of tabs) {
+          if (!el || el.children.length > 2) continue;
+          const txt = (el.textContent || "").trim();
+          if (/^私密(\s*\d+)?$/.test(txt)) {
+            const rect = el.getBoundingClientRect();
+            if (rect.width > 0 && rect.height > 0 && rect.top < 700) {
+              const selected = el.getAttribute("aria-selected") === "true" || /active/i.test(String(el.className || ""));
+              if (!selected) {
+                el.click();
+                return "clicked_private_tab";
+              }
+              return "already_private_tab";
+            }
+          }
+        }
+        return "tab_not_found";
+      }
+      const nextY = Math.min(document.documentElement.scrollHeight || 3000, step * 1400);
+      window.scrollTo(0, nextY);
+      return "scrolled_" + nextY;
+    } catch (_) {
+      return "err";
+    }
+  };
 
   const origFetch = window.fetch;
   if (typeof origFetch === "function") {

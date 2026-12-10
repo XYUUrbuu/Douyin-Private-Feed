@@ -40,11 +40,14 @@ import {
 } from "lucide-react";
 import {
   copyTextReliable,
+  getCachedVideoMedia,
+  getSyncCachedVideoMedia,
   hideFeedPlayer,
   isAndroidApp,
   isTauriRuntime,
   listenAndroidOrientationChange,
-  prefetchVideoMedia,
+  listenAndroidWarmupProgress,
+  prefetchVideoBatch,
   ResolvedMedia,
   resolveCoverSrc,
   resolveVideoMedia,
@@ -191,9 +194,13 @@ export const FeedView: React.FC<FeedViewProps> = ({
   const [slideDir, setSlideDir] = useState<"up" | "down" | null>(null);
   const [dragOffsetY, setDragOffsetY] = useState(0);
 
-  // 媒体流状态
-  const [media, setMedia] = useState<ResolvedMedia | null>(null);
+  // 媒体流状态（优先同步命中前端缓存，避免切集首帧闪烁）
+  const [media, setMedia] = useState<ResolvedMedia | null>(() =>
+    currentVideo ? getSyncCachedVideoMedia(currentVideo.aweme_id) : null
+  );
+  const [nextPreloadMedia, setNextPreloadMedia] = useState<ResolvedMedia | null>(null);
   const [isResolving, setIsResolving] = useState(false);
+  const [showLoadingSpinner, setShowLoadingSpinner] = useState(false);
   const [mediaError, setMediaError] = useState<string | null>(null);
   const [videoReady, setVideoReady] = useState(false);
   const [isPlaying, setIsPlaying] = useState(true);
@@ -486,20 +493,67 @@ export const FeedView: React.FC<FeedViewProps> = ({
     onChangeIndex(computeNextIndex());
   }, [videos.length, computeNextIndex, onChangeIndex]);
 
-  // 解析当前视频流
+  const triggerNeighborPrefetch = useCallback(
+    (anchorIndex: number, anchorId: string) => {
+      if (!inTauri || videos.length <= 1) return;
+      const offsets = onAndroid ? [1, 2, 3, -1] : [1];
+      const ids: string[] = [];
+      for (const offset of offsets) {
+        const idx = (anchorIndex + offset + videos.length) % videos.length;
+        const vid = videos[idx];
+        if (vid && vid.aweme_id !== anchorId && !ids.includes(vid.aweme_id)) {
+          ids.push(vid.aweme_id);
+        }
+      }
+      if (ids.length > 0) {
+        prefetchVideoBatch(ids).catch(() => {});
+      }
+    },
+    [inTauri, onAndroid, videos]
+  );
+
+  // 解析当前视频流（命中内存缓存时同步切入并保留预挂载的 <video> 解码实例）
   const loadMediaForCurrent = useCallback(
     (forceRefresh = false) => {
       if (!currentVideo || !inTauri) return;
+      const targetId = currentVideo.aweme_id;
       const seq = ++resolveSeqRef.current;
-      setIsResolving(true);
+      const syncHit = forceRefresh ? null : getSyncCachedVideoMedia(targetId);
+
       setMediaError(null);
-      setVideoReady(false);
       setCurrentTime(0);
       setDuration(0);
       setBufferedRatio(0);
       setSlideImgIndex(0);
 
-      resolveVideoMedia(currentVideo.aweme_id, forceRefresh)
+      if (syncHit) {
+        setMedia(syncHit);
+        setIsResolving(false);
+        if (syncHit.width > 0 && syncHit.height > 0) {
+          fitWindowToMediaDims(syncHit.width, syncHit.height);
+        }
+        if (syncHit.media_type === "images") {
+          setVideoReady(true);
+          setIsPlaying(true);
+        } else {
+          const existingEl = videoRef.current;
+          const alreadyDecoded =
+            !!existingEl &&
+            existingEl.dataset.awemeId === targetId &&
+            existingEl.readyState >= 2;
+          setVideoReady(alreadyDecoded);
+        }
+        triggerNeighborPrefetch(currentIndex, targetId);
+        return;
+      }
+
+      if (forceRefresh) {
+        setMedia(null);
+      }
+      setIsResolving(true);
+      setVideoReady(false);
+
+      resolveVideoMedia(targetId, forceRefresh)
         .then((res) => {
           if (resolveSeqRef.current !== seq) return;
           setMedia(res);
@@ -511,14 +565,7 @@ export const FeedView: React.FC<FeedViewProps> = ({
             setVideoReady(true);
             setIsPlaying(true);
           }
-          // 后台静默预解析下一条视频，让下次下滑秒开
-          if (videos.length > 1 && !randomNext) {
-            const nextIdx = (currentIndex + 1) % videos.length;
-            const nextVid = videos[nextIdx];
-            if (nextVid && nextVid.aweme_id !== currentVideo.aweme_id) {
-              prefetchVideoMedia(nextVid.aweme_id).catch(() => {});
-            }
-          }
+          triggerNeighborPrefetch(currentIndex, targetId);
         })
         .catch((err) => {
           if (resolveSeqRef.current !== seq) return;
@@ -528,18 +575,95 @@ export const FeedView: React.FC<FeedViewProps> = ({
           setMediaError(msg.replace(/^Error:\s*/i, ""));
         });
     },
-    [currentVideo?.aweme_id, inTauri, videos, currentIndex, randomNext]
+    [currentVideo?.aweme_id, inTauri, currentIndex, triggerNeighborPrefetch]
   );
+
+  // 当前视频已首帧就绪后，静默将下一条已预热好的视频挂入隐藏预解码槽（最多保持 1 个隐藏槽防止 MediaCodec 紧张）
+  useEffect(() => {
+    if (!onAndroid || !inTauri || !currentVideo || !videoReady || videos.length <= 1 || randomNext) {
+      if (!currentVideo || videos.length <= 1) setNextPreloadMedia(null);
+      return;
+    }
+    const nextVid = videos[(currentIndex + 1) % videos.length];
+    if (!nextVid || nextVid.aweme_id === currentVideo.aweme_id) {
+      setNextPreloadMedia(null);
+      return;
+    }
+    const nextId = nextVid.aweme_id;
+    let cancelled = false;
+
+    const applyCandidate = (res: ResolvedMedia | null) => {
+      if (cancelled || !res || res.aweme_id !== nextId) return false;
+      if (res.media_type === "images") {
+        res.image_urls.slice(0, 2).forEach((u) => {
+          const img = new Image();
+          img.src = u;
+        });
+        setNextPreloadMedia(null);
+        return true;
+      }
+      if (res.media_type === "video" && res.stream_url) {
+        setNextPreloadMedia((prev) =>
+          prev?.aweme_id === res.aweme_id && prev.stream_url === res.stream_url
+            ? prev
+            : res
+        );
+        return true;
+      }
+      return false;
+    };
+
+    const syncNext = getSyncCachedVideoMedia(nextId);
+    if (applyCandidate(syncNext)) {
+      return;
+    }
+    setNextPreloadMedia((prev) => (prev?.aweme_id === nextId ? prev : null));
+
+    const checkNative = () => {
+      getCachedVideoMedia(nextId)
+        .then((res) => {
+          applyCandidate(res);
+        })
+        .catch(() => {});
+    };
+
+    checkNative();
+    const unlistenWarmup = listenAndroidWarmupProgress(() => {
+      if (!cancelled) checkNative();
+    });
+    const timer = window.setInterval(checkNative, 1200);
+    return () => {
+      cancelled = true;
+      unlistenWarmup();
+      window.clearInterval(timer);
+    };
+  }, [onAndroid, inTauri, currentVideo?.aweme_id, currentIndex, videoReady, videos, randomNext]);
+
+  // 延迟 180ms 才显示「正在解析/缓冲」浮标，已预热秒开的视频完全不闪 loading
+  const isWaitingMedia =
+    isResolving || (media?.media_type === "video" && !videoReady && !mediaError);
+  useEffect(() => {
+    if (!isWaitingMedia) {
+      setShowLoadingSpinner(false);
+      return;
+    }
+    const t = window.setTimeout(() => setShowLoadingSpinner(true), 180);
+    return () => window.clearTimeout(t);
+  }, [isWaitingMedia, currentVideo?.aweme_id]);
 
   // 当前作品切换时初始化状态与触发解析（延迟 500ms 记录观看次数，避免快速滚动时频繁写盘）
   useEffect(() => {
     if (!currentVideo) return;
+    const targetId = currentVideo.aweme_id;
+    const syncHit = getSyncCachedVideoMedia(targetId);
     retryCountRef.current = 0;
     rawMediaDimsRef.current = null;
     const savedRot = ((currentVideo.rotation ?? 0) % 360 + 360) % 360;
     rotationRef.current = savedRot;
     setRotation(savedRot);
-    setMedia(null);
+    if (!syncHit) {
+      setMedia(null);
+    }
     setTitleExpanded(false);
     setActiveSheet(null);
     setNewTagInput("");
@@ -563,7 +687,6 @@ export const FeedView: React.FC<FeedViewProps> = ({
     setMouseHoldSpeedRate(null);
     setGestureSeek(null);
 
-    const targetId = currentVideo.aweme_id;
     const viewTimer = window.setTimeout(() => {
       if (recordedIdRef.current !== targetId) {
         recordedIdRef.current = targetId;
@@ -645,6 +768,39 @@ export const FeedView: React.FC<FeedViewProps> = ({
 
   // 同步音量、静音与倍速到原生 <video> / <audio>
   const effectiveRate = activeHoldRate ?? playbackRate;
+
+  // 当预解码好的下一条 <video> 晋升为当前条时，直接读取元数据并零延迟起播
+  useEffect(() => {
+    const v = videoRef.current;
+    if (!v || !currentVideo || media?.media_type !== "video" || !media.stream_url) {
+      return;
+    }
+    if (v.dataset.awemeId !== currentVideo.aweme_id) return;
+    v.muted = muted;
+    v.volume = volume;
+    v.playbackRate = effectiveRate;
+    v.loop = loopSingle;
+    if (v.readyState >= 1) {
+      if (Number.isFinite(v.duration) && v.duration > 0) {
+        setDuration(v.duration);
+      }
+      if (v.videoWidth > 0 && v.videoHeight > 0) {
+        fitWindowToMediaDims(v.videoWidth, v.videoHeight);
+      }
+    }
+    if (v.readyState >= 2) {
+      setVideoReady(true);
+    }
+    if (!isObstructed && v.paused) {
+      v.play().catch(() => {
+        if (!v.muted) {
+          setMuted(true);
+          v.muted = true;
+          v.play().catch(() => {});
+        }
+      });
+    }
+  }, [currentVideo?.aweme_id, media?.aweme_id, media?.stream_url, media?.media_type, isObstructed]);
 
   useEffect(() => {
     const v = videoRef.current;
@@ -1326,91 +1482,153 @@ export const FeedView: React.FC<FeedViewProps> = ({
               : "h-full max-h-[920px] aspect-[9/16] max-w-full rounded-[28px] shadow-[0_24px_80px_rgba(0,0,0,0.85)] ring-1 ring-white/15"
           }`}
         >
-          {/* 视频 / 图文主画布（带上下切换动画与完整手势） */}
+          {/* 视频 / 图文主画布（常驻挂载以复用预解码的下一条 <video> 实例，上下刷实现零重建秒开） */}
           <div
-            key={currentVideo.aweme_id}
             onPointerDown={handleStagePointerDown}
             onPointerMove={handleStagePointerMove}
             onPointerUp={handleStagePointerUp}
             onPointerCancel={handleStagePointerCancel}
             onContextMenu={(e) => e.preventDefault()}
-            className={`dpf-touch-stage relative h-full w-full cursor-pointer overflow-hidden bg-black ${slideAnimClass}`}
+            className="dpf-touch-stage relative h-full w-full cursor-pointer overflow-hidden bg-black"
           >
             {/* 可旋转媒体承载层（仅旋转画面本身，保证所有操作控件始终正向） */}
             <div style={rotatedMediaStyle} className="relative bg-black">
               {/* 底层封面占位图：解析与首帧解码前秒出画面，杜绝黑屏 */}
               {coverSrc && (
                 <img
+                  key={`cover-${currentVideo.aweme_id}`}
                   src={coverSrc}
                   alt={currentVideo.title}
                   referrerPolicy="no-referrer"
-                  className={`pointer-events-none absolute inset-0 h-full w-full transition-opacity duration-300 ${
+                  className={`pointer-events-none absolute inset-0 z-[2] h-full w-full transition-opacity duration-100 ${
                     fillMode === "cover" ? "object-cover" : "object-contain"
                   } ${
                     videoReady && media?.media_type === "video"
                       ? "opacity-0"
                       : "opacity-100"
-                  }`}
+                  } ${slideAnimClass}`}
                 />
               )}
 
-              {/* 原生 HTML5 视频播放器 */}
-              {media?.media_type === "video" && media.stream_url && (
-                <video
-                  ref={videoRef}
-                  src={media.stream_url}
-                  autoPlay
-                  playsInline
-                  loop={loopSingle}
-                  muted={muted}
-                  onLoadedMetadata={(e) => {
-                    const v = e.currentTarget;
-                    setDuration(v.duration || 0);
-                    v.volume = volume;
-                    v.playbackRate = effectiveRate;
-                    if (v.videoWidth > 0 && v.videoHeight > 0) {
-                      fitWindowToMediaDims(v.videoWidth, v.videoHeight);
-                    }
-                  }}
-                  onCanPlay={(e) => {
-                    setVideoReady(true);
-                    const v = e.currentTarget;
-                    if (!isObstructed && v.paused) {
-                      v.play().catch(() => {
-                        if (!v.muted) {
-                          setMuted(true);
-                          v.muted = true;
-                          v.play().catch(() => {});
-                        }
-                      });
-                    }
-                  }}
-                  onPlay={(e) => {
-                    setIsPlaying(true);
-                    e.currentTarget.playbackRate = effectiveRate;
-                  }}
-                  onPause={() => setIsPlaying(false)}
-                  onTimeUpdate={(e) => {
-                    const v = e.currentTarget;
-                    if (!isScrubbing) {
-                      setCurrentTime(v.currentTime);
-                    }
-                    if (v.buffered.length > 0 && v.duration > 0) {
-                      const end = v.buffered.end(v.buffered.length - 1);
-                      setBufferedRatio(Math.min(1, end / v.duration));
-                    }
-                  }}
-                  onEnded={() => {
-                    if (!loopSingle && videos.length > 1) {
-                      goNext();
-                    }
-                  }}
-                  onError={handleVideoError}
-                  className={`h-full w-full bg-black transition-opacity duration-300 ${
-                    fillMode === "cover" ? "object-cover" : "object-contain"
-                  } ${videoReady ? "opacity-100" : "opacity-0"}`}
-                />
-              )}
+              {/* 双槽位原生 HTML5 视频播放器（当前播放槽 + 下一条静默预解码槽，按 aweme_id 稳定复用 DOM） */}
+              {(() => {
+                const slots: Array<{ item: ResolvedMedia; active: boolean }> = [];
+                if (
+                  media?.media_type === "video" &&
+                  media.stream_url &&
+                  media.aweme_id === currentVideo.aweme_id
+                ) {
+                  slots.push({ item: media, active: true });
+                }
+                if (
+                  onAndroid &&
+                  nextPreloadMedia?.media_type === "video" &&
+                  nextPreloadMedia.stream_url &&
+                  nextPreloadMedia.aweme_id !== currentVideo.aweme_id &&
+                  !slots.some((s) => s.item.aweme_id === nextPreloadMedia.aweme_id)
+                ) {
+                  slots.push({ item: nextPreloadMedia, active: false });
+                }
+                return slots.map(({ item, active }) => (
+                  <video
+                    key={item.aweme_id}
+                    data-aweme-id={item.aweme_id}
+                    ref={(el) => {
+                      if (active) {
+                        videoRef.current = el;
+                      } else if (videoRef.current === el) {
+                        videoRef.current = null;
+                      }
+                    }}
+                    src={item.stream_url || undefined}
+                    autoPlay={active}
+                    preload="auto"
+                    playsInline
+                    loop={active ? loopSingle : false}
+                    muted={active ? muted : true}
+                    onLoadedMetadata={(e) => {
+                      if (!active) return;
+                      const v = e.currentTarget;
+                      setDuration(v.duration || 0);
+                      v.volume = volume;
+                      v.playbackRate = effectiveRate;
+                      if (v.videoWidth > 0 && v.videoHeight > 0) {
+                        fitWindowToMediaDims(v.videoWidth, v.videoHeight);
+                      }
+                    }}
+                    onLoadedData={(e) => {
+                      if (!active) {
+                        e.currentTarget.pause();
+                        return;
+                      }
+                      setVideoReady(true);
+                    }}
+                    onCanPlay={(e) => {
+                      const v = e.currentTarget;
+                      if (!active) {
+                        if (!v.paused) v.pause();
+                        return;
+                      }
+                      setVideoReady(true);
+                      if (!isObstructed && v.paused) {
+                        v.play().catch(() => {
+                          if (!v.muted) {
+                            setMuted(true);
+                            v.muted = true;
+                            v.play().catch(() => {});
+                          }
+                        });
+                      }
+                    }}
+                    onPlay={(e) => {
+                      if (!active) {
+                        e.currentTarget.muted = true;
+                        e.currentTarget.pause();
+                        return;
+                      }
+                      setIsPlaying(true);
+                      e.currentTarget.playbackRate = effectiveRate;
+                    }}
+                    onPause={() => {
+                      if (active) setIsPlaying(false);
+                    }}
+                    onTimeUpdate={(e) => {
+                      if (!active) return;
+                      const v = e.currentTarget;
+                      if (!isScrubbing) {
+                        setCurrentTime(v.currentTime);
+                      }
+                      if (v.buffered.length > 0 && v.duration > 0) {
+                        const end = v.buffered.end(v.buffered.length - 1);
+                        setBufferedRatio(Math.min(1, end / v.duration));
+                      }
+                    }}
+                    onEnded={() => {
+                      if (active && !loopSingle && videos.length > 1) {
+                        goNext();
+                      }
+                    }}
+                    onError={() => {
+                      if (active) {
+                        handleVideoError();
+                      } else {
+                        setNextPreloadMedia((prev) =>
+                          prev?.aweme_id === item.aweme_id ? null : prev
+                        );
+                      }
+                    }}
+                    className={`absolute inset-0 h-full w-full bg-black ${
+                      fillMode === "cover" ? "object-cover" : "object-contain"
+                    } ${
+                      active
+                        ? `z-[1] transition-opacity duration-100 ${
+                            videoReady ? "opacity-100" : "opacity-0"
+                          }`
+                        : "pointer-events-none z-0 opacity-0"
+                    }`}
+                  />
+                ));
+              })()}
 
               {/* 图文作品画布 */}
               {media?.media_type === "images" && media.image_urls.length > 0 && (
@@ -1423,7 +1641,7 @@ export const FeedView: React.FC<FeedViewProps> = ({
                       fitWindowToMediaDims(img.naturalWidth, img.naturalHeight);
                     }
                   }}
-                  className={`h-full w-full transition-all duration-300 ${
+                  className={`relative z-[3] h-full w-full transition-all duration-150 ${
                     fillMode === "cover" ? "object-cover" : "object-contain"
                   }`}
                 />
@@ -1499,8 +1717,8 @@ export const FeedView: React.FC<FeedViewProps> = ({
               </>
             )}
 
-            {/* 解析中优雅浮标 */}
-            {(isResolving || (media?.media_type === "video" && !videoReady && !mediaError)) && (
+            {/* 解析中优雅浮标（延迟 180ms 展现，预热命中秒开时不闪烁） */}
+            {showLoadingSpinner && (
               <div className="pointer-events-none absolute inset-0 z-10 flex items-center justify-center bg-black/25">
                 <div className="inline-flex items-center gap-2 rounded-full border border-white/15 bg-black/60 px-3.5 py-2 text-xs text-white/90 backdrop-blur-md">
                   <Loader2 className="h-3.5 w-3.5 animate-spin text-dy-accent" />
