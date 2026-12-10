@@ -1493,22 +1493,23 @@ export const FeedView: React.FC<FeedViewProps> = ({
           >
             {/* 可旋转媒体承载层（仅旋转画面本身，保证所有操作控件始终正向） */}
             <div style={rotatedMediaStyle} className="relative bg-black">
-              {/* 底层封面占位图：解析与首帧解码前秒出画面，杜绝黑屏 */}
-              {coverSrc && (
-                <img
-                  key={`cover-${currentVideo.aweme_id}`}
-                  src={coverSrc}
-                  alt={currentVideo.title}
-                  referrerPolicy="no-referrer"
-                  className={`pointer-events-none absolute inset-0 z-[2] h-full w-full transition-opacity duration-100 ${
-                    fillMode === "cover" ? "object-cover" : "object-contain"
-                  } ${
-                    videoReady && media?.media_type === "video"
-                      ? "opacity-0"
-                      : "opacity-100"
-                  } ${slideAnimClass}`}
-                />
-              )}
+              {/* 底层封面占位图：仅在视频首帧就绪前渲染，就绪后立即卸载，杜绝动画 fill-mode 锁定导致封面常驻遮挡画面 */}
+              {coverSrc &&
+                !(
+                  videoReady &&
+                  media?.media_type === "video" &&
+                  media.aweme_id === currentVideo.aweme_id
+                ) && (
+                  <img
+                    key={`cover-${currentVideo.aweme_id}`}
+                    src={coverSrc}
+                    alt={currentVideo.title}
+                    referrerPolicy="no-referrer"
+                    className={`pointer-events-none absolute inset-0 z-[2] h-full w-full ${
+                      fillMode === "cover" ? "object-cover" : "object-contain"
+                    } ${slideAnimClass}`}
+                  />
+                )}
 
               {/* 双槽位原生 HTML5 视频播放器（当前播放槽 + 下一条静默预解码槽，按 aweme_id 稳定复用 DOM） */}
               {(() => {
@@ -1587,7 +1588,19 @@ export const FeedView: React.FC<FeedViewProps> = ({
                         return;
                       }
                       setIsPlaying(true);
+                      if (e.currentTarget.readyState >= 2) {
+                        setVideoReady(true);
+                      }
                       e.currentTarget.playbackRate = effectiveRate;
+                    }}
+                    onPlaying={(e) => {
+                      if (!active) {
+                        e.currentTarget.muted = true;
+                        e.currentTarget.pause();
+                        return;
+                      }
+                      setIsPlaying(true);
+                      setVideoReady(true);
                     }}
                     onPause={() => {
                       if (active) setIsPlaying(false);
@@ -1595,6 +1608,9 @@ export const FeedView: React.FC<FeedViewProps> = ({
                     onTimeUpdate={(e) => {
                       if (!active) return;
                       const v = e.currentTarget;
+                      if (v.currentTime > 0 || v.readyState >= 2) {
+                        setVideoReady((prev) => (prev ? prev : true));
+                      }
                       if (!isScrubbing) {
                         setCurrentTime(v.currentTime);
                       }
@@ -1621,9 +1637,7 @@ export const FeedView: React.FC<FeedViewProps> = ({
                       fillMode === "cover" ? "object-cover" : "object-contain"
                     } ${
                       active
-                        ? `z-[1] transition-opacity duration-100 ${
-                            videoReady ? "opacity-100" : "opacity-0"
-                          }`
+                        ? `z-[1] ${videoReady ? "opacity-100" : "opacity-0"}`
                         : "pointer-events-none z-0 opacity-0"
                     }`}
                   />

@@ -177,11 +177,11 @@
   }
 
   .dpf-slide-from-bottom {
-    animation: dpf-slide-from-bottom 260ms cubic-bezier(0.22, 1, 0.36, 1) both;
+    animation: dpf-slide-from-bottom 220ms cubic-bezier(0.22, 1, 0.36, 1) backwards;
   }
 
   .dpf-slide-from-top {
-    animation: dpf-slide-from-top 260ms cubic-bezier(0.22, 1, 0.36, 1) both;
+    animation: dpf-slide-from-top 220ms cubic-bezier(0.22, 1, 0.36, 1) backwards;
   }
 
   .dpf-heart-burst {
