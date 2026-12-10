@@ -1779,6 +1779,31 @@ export const FeedView: React.FC<FeedViewProps> = ({
               </div>
             )}
 
+            {/* 长按加速左上角纯文字倍速提示（无背景色，松手即消失，自动避让顶部返回栏与挖孔区） */}
+            {activeHoldRate !== null && (
+              <div
+                style={{
+                  top: isMobileLandscape
+                    ? hudVisible && !landscapeLocked
+                      ? "54px"
+                      : "16px"
+                    : isTheater
+                    ? hudVisible && !cleanMode
+                      ? "54px"
+                      : "16px"
+                    : cleanMode
+                    ? "calc(14px + var(--dpf-sat, 0px))"
+                    : "calc(54px + var(--dpf-sat, 0px))",
+                  left: isMobileLandscape
+                    ? "calc(18px + var(--dpf-sal, 0px))"
+                    : "16px",
+                }}
+                className="pointer-events-none absolute z-[35] bg-transparent font-mono text-sm font-semibold tracking-tight tabular-nums text-white/95 drop-shadow-[0_1px_6px_rgba(0,0,0,0.9)]"
+              >
+                {activeHoldRate.toFixed(1)}x
+              </div>
+            )}
+
             {/* 横向拖拽画面实时快进 / 后退预览卡片 */}
             {gestureSeek && (
               <div className="pointer-events-none absolute inset-0 z-30 flex items-center justify-center">
@@ -2132,41 +2157,20 @@ export const FeedView: React.FC<FeedViewProps> = ({
             </div>
           )}
 
-          {/* 手机端经典右侧悬浮操作栏（仅竖屏上下刷模式展示） */}
+          {/* 手机端精简右侧悬浮操作栏（仅竖屏上下刷模式展示，固定保留分类/标签/更多 3 个图标） */}
           {!isCinemaLayout && !cleanMode && (
             <div
               onPointerDown={(e) => e.stopPropagation()}
-              style={{ bottom: "calc(68px + var(--dpf-sab, 0px))" }}
-              className="absolute right-2.5 z-20 flex flex-col items-center gap-2.5"
+              style={{ bottom: "calc(72px + var(--dpf-sab, 0px))" }}
+              className="absolute right-3 z-20 flex flex-col items-center gap-3.5"
             >
-              {/* 收藏 */}
-              <button
-                type="button"
-                onClick={() => onToggleFavorite(currentVideo.aweme_id)}
-                className="group flex flex-col items-center gap-0.5 transition active:scale-90"
-                title={currentVideo.is_favorite ? "取消收藏" : "收藏"}
-              >
-                <div className="flex h-10 w-10 items-center justify-center rounded-full bg-black/35 backdrop-blur-md transition group-hover:bg-black/55">
-                  <Heart
-                    className={`h-6 w-6 drop-shadow transition ${
-                      currentVideo.is_favorite
-                        ? "scale-105 fill-[#FE2C55] text-[#FE2C55]"
-                        : "text-white"
-                    }`}
-                  />
-                </div>
-                <span className="text-[10px] font-medium text-white drop-shadow">
-                  {currentVideo.view_count}
-                </span>
-              </button>
-
               {/* 分类分组 */}
               <button
                 type="button"
                 onClick={() =>
                   setActiveSheet((s) => (s === "categories" ? null : "categories"))
                 }
-                className="group flex flex-col items-center gap-0.5 transition active:scale-90"
+                className="group flex flex-col items-center gap-1 transition active:scale-90"
                 title="编辑所属分类分组"
               >
                 <div
@@ -2194,7 +2198,7 @@ export const FeedView: React.FC<FeedViewProps> = ({
                 onClick={() =>
                   setActiveSheet((s) => (s === "tags" ? null : "tags"))
                 }
-                className="group flex flex-col items-center gap-0.5 transition active:scale-90"
+                className="group flex flex-col items-center gap-1 transition active:scale-90"
                 title="快捷打标签与写备注"
               >
                 <div
@@ -2216,79 +2220,21 @@ export const FeedView: React.FC<FeedViewProps> = ({
                 </span>
               </button>
 
-              {/* 单条循环 / 自动连播 */}
-              <button
-                type="button"
-                onClick={() => setLoopSingle((v) => !v)}
-                className="group flex flex-col items-center gap-0.5 transition active:scale-90"
-                title={loopSingle ? "当前：单条循环" : "当前：播完自动切下一条"}
-              >
-                <div
-                  className={`flex h-10 w-10 items-center justify-center rounded-full backdrop-blur-md transition ${
-                    loopSingle
-                      ? "bg-white/25 text-white ring-1 ring-white/40"
-                      : "bg-black/35 text-white/80 group-hover:bg-black/55"
-                  }`}
-                >
-                  <Repeat className="h-[18px] w-[18px] drop-shadow" />
-                </div>
-                <span className="text-[10px] font-medium text-white drop-shadow">
-                  {loopSingle ? "循环" : "连播"}
-                </span>
-              </button>
-
-              {/* 随机 / 顺序 */}
-              <button
-                type="button"
-                onClick={() => setRandomNext((v) => !v)}
-                className="group flex flex-col items-center gap-0.5 transition active:scale-90"
-                title={randomNext ? "当前：随机下一条" : "当前：顺序下一条"}
-              >
-                <div
-                  className={`flex h-10 w-10 items-center justify-center rounded-full backdrop-blur-md transition ${
-                    randomNext
-                      ? "bg-white/25 text-white ring-1 ring-white/40"
-                      : "bg-black/35 text-white/80 group-hover:bg-black/55"
-                  }`}
-                >
-                  <Shuffle className="h-[18px] w-[18px] drop-shadow" />
-                </div>
-                <span className="text-[10px] font-medium text-white drop-shadow">
-                  {randomNext ? "随机" : "顺序"}
-                </span>
-              </button>
-
-              {/* 铺满 / 适应画面 */}
-              <button
-                type="button"
-                onClick={() =>
-                  setFillMode((m) => (m === "contain" ? "cover" : "contain"))
-                }
-                className="group flex flex-col items-center gap-0.5 transition active:scale-90"
-                title={fillMode === "cover" ? "切换为完整适应画面" : "切换为全屏铺满"}
-              >
-                <div className="flex h-9 w-9 items-center justify-center rounded-full bg-black/35 text-white/90 backdrop-blur-md transition group-hover:bg-black/55">
-                  {fillMode === "cover" ? (
-                    <Minimize2 className="h-4 w-4" />
-                  ) : (
-                    <Maximize2 className="h-4 w-4" />
-                  )}
-                </div>
-                <span className="text-[10px] text-white/90 drop-shadow">
-                  {fillMode === "cover" ? "适应" : "铺满"}
-                </span>
-              </button>
-
-              {/* 更多操作 */}
+              {/* 更多操作（收纳循环/连播、顺序/随机、铺满/适应等快捷开关） */}
               <button
                 type="button"
                 onClick={() =>
                   setActiveSheet((s) => (s === "more" ? null : "more"))
                 }
-                className="flex h-9 w-9 items-center justify-center rounded-full bg-black/35 text-white/90 backdrop-blur-md transition hover:bg-black/55 active:scale-90"
+                className="group flex flex-col items-center gap-1 transition active:scale-90"
                 title="更多操作"
               >
-                <MoreHorizontal className="h-4 w-4" />
+                <div className="flex h-10 w-10 items-center justify-center rounded-full bg-black/35 text-white backdrop-blur-md transition group-hover:bg-black/55">
+                  <MoreHorizontal className="h-5 w-5 drop-shadow" />
+                </div>
+                <span className="text-[10px] font-medium text-white drop-shadow">
+                  更多
+                </span>
               </button>
             </div>
           )}
@@ -2920,6 +2866,50 @@ export const FeedView: React.FC<FeedViewProps> = ({
                         className="rounded-lg p-1 text-dy-muted hover:text-white"
                       >
                         <X className="h-4 w-4" />
+                      </button>
+                    </div>
+                    <div className="mb-2 grid grid-cols-3 gap-1.5">
+                      <button
+                        type="button"
+                        onClick={() => setLoopSingle((v) => !v)}
+                        className={`flex items-center justify-center gap-1.5 rounded-xl px-2 py-2.5 text-[11px] font-medium whitespace-nowrap transition active:scale-95 ${
+                          loopSingle
+                            ? "bg-white/15 text-white ring-1 ring-white/25"
+                            : "bg-dy-card/80 text-white/80 hover:bg-dy-card"
+                        }`}
+                      >
+                        <Repeat className="h-3.5 w-3.5 shrink-0 text-dy-accent" />
+                        <span>{loopSingle ? "单条循环" : "自动连播"}</span>
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => setRandomNext((v) => !v)}
+                        className={`flex items-center justify-center gap-1.5 rounded-xl px-2 py-2.5 text-[11px] font-medium whitespace-nowrap transition active:scale-95 ${
+                          randomNext
+                            ? "bg-white/15 text-white ring-1 ring-white/25"
+                            : "bg-dy-card/80 text-white/80 hover:bg-dy-card"
+                        }`}
+                      >
+                        <Shuffle className="h-3.5 w-3.5 shrink-0 text-dy-accent" />
+                        <span>{randomNext ? "随机播放" : "顺序播放"}</span>
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() =>
+                          setFillMode((m) => (m === "contain" ? "cover" : "contain"))
+                        }
+                        className={`flex items-center justify-center gap-1.5 rounded-xl px-2 py-2.5 text-[11px] font-medium whitespace-nowrap transition active:scale-95 ${
+                          fillMode === "cover"
+                            ? "bg-white/15 text-white ring-1 ring-white/25"
+                            : "bg-dy-card/80 text-white/80 hover:bg-dy-card"
+                        }`}
+                      >
+                        {fillMode === "cover" ? (
+                          <Minimize2 className="h-3.5 w-3.5 shrink-0 text-dy-accent" />
+                        ) : (
+                          <Maximize2 className="h-3.5 w-3.5 shrink-0 text-dy-accent" />
+                        )}
+                        <span>{fillMode === "cover" ? "适应画面" : "铺满画面"}</span>
                       </button>
                     </div>
                     <button
