@@ -7,6 +7,7 @@ import {
   CircleDashed,
   CornerDownRight,
   Download,
+  FileText,
   Film,
   Folder,
   FolderMinus,
@@ -565,11 +566,11 @@ export const GalleryView: React.FC<GalleryViewProps> = ({
             </button>
 
             <div className="hidden items-center gap-2 sm:flex">
-              <div className="flex h-7 w-7 shrink-0 items-center justify-center rounded-lg bg-dy-accent text-white">
-                <Film className="h-3.5 w-3.5" />
+              <div className="flex h-7 w-7 shrink-0 items-center justify-center rounded-lg bg-[#4A78D6] text-white">
+                <FileText className="h-3.5 w-3.5" />
               </div>
               <h1 className="text-sm font-semibold tracking-wide text-white">
-                私密作品库
+                简记
               </h1>
             </div>
 

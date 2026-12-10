@@ -1,6 +1,6 @@
 {
   "$schema": "https://schema.tauri.app/config/2",
-  "productName": "Douyin Private Feed",
+  "productName": "简记",
   "version": "0.1.0",
   "identifier": "com.xyuurbuu.douyin-private-feed",
   "build": {
@@ -13,7 +13,7 @@
     "windows": [
       {
         "label": "main",
-        "title": "私密作品库 - Douyin Private Feed",
+        "title": "简记",
         "width": 1280,
         "height": 820,
         "minWidth": 900,

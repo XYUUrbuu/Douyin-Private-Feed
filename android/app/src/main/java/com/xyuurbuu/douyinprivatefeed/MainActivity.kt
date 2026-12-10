@@ -269,7 +269,7 @@ class MainActivity : AppCompatActivity() {
                         lastBackPressMs = now
                         Toast.makeText(
                             this@MainActivity,
-                            "再按一次退出私密作品库",
+                            "再按一次退出简记",
                             Toast.LENGTH_SHORT
                         ).show()
                     }
