@@ -4,12 +4,14 @@ import { GalleryView } from "./components/GalleryView";
 import { FeedView } from "./components/FeedView";
 import { ImportModal } from "./components/ImportModal";
 import { CategoryModal } from "./components/CategoryModal";
+import { DesktopPasscodeGate } from "./components/DesktopPasscodeGate";
 import { MOCK_VIDEOS } from "./data/mockVideos";
 import {
   downloadCoversBatch,
   exportBackupJson,
   getDataPaths,
   isAndroidApp,
+  isTauriDesktop,
   listenAndroidBrowserClosed,
   listenAndroidExtractResult,
   listenAndroidWarmupProgress,
@@ -44,6 +46,9 @@ import {
 } from "./types/video";
 
 export default function App() {
+  const [isDesktopUnlocked, setIsDesktopUnlocked] = useState<boolean>(
+    () => !isTauriDesktop()
+  );
   const [videos, setVideos] = useState<VideoItem[]>([]);
   const [categories, setCategories] = useState<CategoryItem[]>([]);
   const [isDemoMode, setIsDemoMode] = useState(true);
@@ -105,8 +110,9 @@ export default function App() {
     return () => window.clearTimeout(timer);
   }, [toast]);
 
-  // 启动时读取数据路径、本地 JSON 作品库与分类分组
+  // 启动时读取数据路径、本地 JSON 作品库与分类分组（Windows 桌面端需先通过密码校验才读取数据）
   useEffect(() => {
+    if (!isDesktopUnlocked) return;
     getDataPaths()
       .then((paths) => setDataPaths(paths))
       .catch(() => {});
@@ -129,7 +135,7 @@ export default function App() {
     loadCategories()
       .then((loaded) => setCategories(loaded))
       .catch(() => setCategories([]));
-  }, []);
+  }, [isDesktopUnlocked]);
 
   // 监听封面批量缓存进度
   useEffect(() => {
@@ -213,12 +219,13 @@ export default function App() {
 
   // 自动在画廊模式、紧凑 9:16 竖屏上下刷模式、大屏横屏影院模式之间切换窗口尺寸（打开弹窗时临时恢复画廊宽屏）
   useEffect(() => {
+    if (!isDesktopUnlocked) return;
     if (viewMode === "gallery" || isCategoryModalOpen || isImportOpen) {
       setWindowMode("gallery").catch(() => {});
       return;
     }
     setWindowMode(playerMode === "feed" ? "feed" : "theater").catch(() => {});
-  }, [viewMode, playerMode, isCategoryModalOpen, isImportOpen]);
+  }, [isDesktopUnlocked, viewMode, playerMode, isCategoryModalOpen, isImportOpen]);
 
   const persistVideos = (next: VideoItem[], demo = false) => {
     setVideos(next);
@@ -958,6 +965,17 @@ export default function App() {
       showToast(`打开播放窗口失败: ${String(err)}`, "error");
     });
   };
+
+  if (!isDesktopUnlocked) {
+    return (
+      <DesktopPasscodeGate
+        onUnlocked={async () => {
+          await setWindowMode("gallery").catch(() => {});
+          setIsDesktopUnlocked(true);
+        }}
+      />
+    );
+  }
 
   return (
     <div className="h-screen w-screen overflow-hidden bg-dy-bg text-dy-text">

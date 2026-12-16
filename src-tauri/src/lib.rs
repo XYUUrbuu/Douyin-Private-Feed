@@ -194,10 +194,99 @@ struct WindowLayoutInner {
 
 struct WindowLayoutState(Mutex<WindowLayoutInner>);
 
+const DESKTOP_PASSCODE: &str = "8899";
+/// 允许输错 2 次（第 1、2 次输错仍可重试，第 3 次仍错则锁定无法进入并退出）
+const MAX_WRONG_ATTEMPTS: u8 = 2;
+
+#[derive(Debug, Clone, Serialize)]
+pub struct PasswordCheckResult {
+    pub ok: bool,
+    pub unlocked: bool,
+    pub locked: bool,
+    pub wrong_count: u8,
+    pub max_wrong_allowed: u8,
+    pub remaining_tries: u8,
+}
+
+#[derive(Debug, Default)]
+struct DesktopLockInner {
+    unlocked: bool,
+    locked: bool,
+    wrong_count: u8,
+}
+
+impl DesktopLockInner {
+    fn verify(&mut self, passcode: &str) -> PasswordCheckResult {
+        if self.unlocked {
+            return PasswordCheckResult {
+                ok: true,
+                unlocked: true,
+                locked: false,
+                wrong_count: self.wrong_count,
+                max_wrong_allowed: MAX_WRONG_ATTEMPTS,
+                remaining_tries: (MAX_WRONG_ATTEMPTS + 1).saturating_sub(self.wrong_count),
+            };
+        }
+        if self.locked {
+            return PasswordCheckResult {
+                ok: false,
+                unlocked: false,
+                locked: true,
+                wrong_count: self.wrong_count,
+                max_wrong_allowed: MAX_WRONG_ATTEMPTS,
+                remaining_tries: 0,
+            };
+        }
+
+        if passcode.trim() == DESKTOP_PASSCODE {
+            self.unlocked = true;
+            return PasswordCheckResult {
+                ok: true,
+                unlocked: true,
+                locked: false,
+                wrong_count: self.wrong_count,
+                max_wrong_allowed: MAX_WRONG_ATTEMPTS,
+                remaining_tries: (MAX_WRONG_ATTEMPTS + 1).saturating_sub(self.wrong_count),
+            };
+        }
+
+        self.wrong_count = self.wrong_count.saturating_add(1);
+        let max_total_tries = MAX_WRONG_ATTEMPTS + 1;
+        if self.wrong_count > MAX_WRONG_ATTEMPTS {
+            self.locked = true;
+            return PasswordCheckResult {
+                ok: false,
+                unlocked: false,
+                locked: true,
+                wrong_count: self.wrong_count,
+                max_wrong_allowed: MAX_WRONG_ATTEMPTS,
+                remaining_tries: 0,
+            };
+        }
+
+        PasswordCheckResult {
+            ok: false,
+            unlocked: false,
+            locked: false,
+            wrong_count: self.wrong_count,
+            max_wrong_allowed: MAX_WRONG_ATTEMPTS,
+            remaining_tries: max_total_tries.saturating_sub(self.wrong_count),
+        }
+    }
+}
+
+struct DesktopLockState(Mutex<DesktopLockInner>);
+
+impl Default for DesktopLockState {
+    fn default() -> Self {
+        Self(Mutex::new(DesktopLockInner::default()))
+    }
+}
+
 impl Default for WindowLayoutState {
     fn default() -> Self {
         Self(Mutex::new(WindowLayoutInner {
-            mode: "gallery".to_string(),
+            mode: "lock".to_string(),
             gallery_bounds: None,
             feed_size: None,
         }))
@@ -299,8 +388,24 @@ fn get_data_paths(app: AppHandle) -> Result<DataPaths, String> {
     })
 }
 
+fn ensure_desktop_unlocked(lock_state: &State<'_, DesktopLockState>) -> Result<(), String> {
+    let unlocked = lock_state
+        .0
+        .lock()
+        .map(|g| g.unlocked)
+        .unwrap_or(false);
+    if !unlocked {
+        return Err("应用尚未解锁".to_string());
+    }
+    Ok(())
+}
+
 #[tauri::command]
-fn load_videos(app: AppHandle) -> Result<Vec<VideoItem>, String> {
+fn load_videos(
+    app: AppHandle,
+    lock_state: State<'_, DesktopLockState>,
+) -> Result<Vec<VideoItem>, String> {
+    ensure_desktop_unlocked(&lock_state)?;
     let (_, videos_file, covers_dir, _) = ensure_app_dirs(&app)?;
     if !videos_file.exists() {
         return Ok(Vec::new());
@@ -346,7 +451,11 @@ fn save_videos(app: AppHandle, videos: Vec<VideoItem>) -> Result<(), String> {
 }
 
 #[tauri::command]
-fn load_categories(app: AppHandle) -> Result<Vec<CategoryItem>, String> {
+fn load_categories(
+    app: AppHandle,
+    lock_state: State<'_, DesktopLockState>,
+) -> Result<Vec<CategoryItem>, String> {
+    ensure_desktop_unlocked(&lock_state)?;
     let (data_dir, _, _, _) = ensure_app_dirs(&app)?;
     let categories_file = data_dir.join("categories.json");
     if !categories_file.exists() {
@@ -1102,21 +1211,52 @@ async fn prefetch_video_media(
     Ok(())
 }
 
+/// 校验 Windows 桌面端启动密码（8899，允许输错 2 次，第 3 次仍错则永久锁定本次会话）
+#[tauri::command]
+fn verify_desktop_password(
+    lock_state: State<'_, DesktopLockState>,
+    passcode: String,
+) -> Result<PasswordCheckResult, String> {
+    let mut guard = lock_state
+        .0
+        .lock()
+        .map_err(|_| "解锁状态锁异常".to_string())?;
+    Ok(guard.verify(&passcode))
+}
+
+/// 主动退出 Windows 桌面端应用（用于密码输错锁定或点击退出按钮）
+#[tauri::command]
+fn exit_desktop_app(app: AppHandle) {
+    app.exit(0);
+}
+
 /// 在画廊宽屏模式（"gallery"）、紧凑手机竖屏上下刷模式（"feed"）
 /// 与大屏横屏视频自适应影院模式（"theater"）之间自动切换窗口尺寸并记忆位置
 #[tauri::command]
 async fn set_window_mode(
     app: AppHandle,
     layout: State<'_, WindowLayoutState>,
+    lock_state: State<'_, DesktopLockState>,
     mode: String,
     video_width: Option<u32>,
     video_height: Option<u32>,
 ) -> Result<(), String> {
     let target_mode = match mode.as_str() {
+        "lock" => "lock",
         "feed" => "feed",
         "theater" => "theater",
         _ => "gallery",
     };
+    if target_mode != "lock" {
+        let is_unlocked = lock_state
+            .0
+            .lock()
+            .map(|g| g.unlocked)
+            .unwrap_or(false);
+        if !is_unlocked {
+            return Ok(());
+        }
+    }
     let win = app
         .get_webview_window("main")
         .ok_or_else(|| "无法获取主窗口".to_string())?;
@@ -1167,7 +1307,17 @@ async fn set_window_mode(
         })
         .unwrap_or((1600.0, 960.0));
 
-    if target_mode == "feed" {
+    if target_mode == "lock" {
+        if win.is_maximized().unwrap_or(false) {
+            let _ = win.unmaximize();
+        }
+        let _ = win.set_min_size(Some(LogicalSize::new(380.0, 280.0)));
+        let _ = win.set_size(LogicalSize::new(420.0, 310.0));
+        let _ = win.set_resizable(false);
+        let _ = win.center();
+        guard.mode = "lock".to_string();
+    } else if target_mode == "feed" {
+        let _ = win.set_resizable(true);
         if win.is_maximized().unwrap_or(false) {
             let _ = win.unmaximize();
         }
@@ -1185,6 +1335,7 @@ async fn set_window_mode(
         let _ = win.center();
         guard.mode = "feed".to_string();
     } else if target_mode == "theater" {
+        let _ = win.set_resizable(true);
         if win.is_maximized().unwrap_or(false) {
             let _ = win.unmaximize();
         }
@@ -1234,6 +1385,7 @@ async fn set_window_mode(
         }
         guard.mode = "theater".to_string();
     } else {
+        let _ = win.set_resizable(true);
         let _ = win.set_min_size(Some(LogicalSize::new(900.0, 640.0)));
 
         if let Some(saved) = guard.gallery_bounds.clone() {
@@ -1260,6 +1412,17 @@ pub fn run() {
         .manage(ResolverState::default())
         .manage(MediaProxyState::new())
         .manage(WindowLayoutState::default())
+        .manage(DesktopLockState::default())
+        .setup(|app| {
+            // 在高分屏（如 1.25x / 1.5x / 2x）下显式按逻辑像素尺寸初始化紧凑密码框并居中
+            if let Some(win) = app.get_webview_window("main") {
+                let _ = win.set_min_size(Some(LogicalSize::new(380.0, 280.0)));
+                let _ = win.set_size(LogicalSize::new(420.0, 310.0));
+                let _ = win.set_resizable(false);
+                let _ = win.center();
+            }
+            Ok(())
+        })
         .on_window_event(|window, event| {
             // 关闭主窗口时确保连同隐藏的后台解析器一并退出，避免残留后台进程
             if window.label() == "main"
@@ -1292,8 +1455,67 @@ pub fn run() {
             reload_feed_player,
             resolve_video_media,
             prefetch_video_media,
-            set_window_mode
+            set_window_mode,
+            verify_desktop_password,
+            exit_desktop_app
         ])
         .run(tauri::generate_context!())
         .expect("error while running tauri application");
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn passcode_unlocks_immediately_on_correct_input() {
+        let mut lock = DesktopLockInner::default();
+        let res = lock.verify("8899");
+        assert!(res.ok);
+        assert!(res.unlocked);
+        assert!(!res.locked);
+        assert_eq!(res.wrong_count, 0);
+    }
+
+    #[test]
+    fn passcode_allows_two_wrong_attempts_then_succeeds_on_third() {
+        let mut lock = DesktopLockInner::default();
+
+        let r1 = lock.verify("1234");
+        assert!(!r1.ok);
+        assert!(!r1.locked);
+        assert_eq!(r1.wrong_count, 1);
+        assert_eq!(r1.remaining_tries, 2);
+
+        let r2 = lock.verify("0000");
+        assert!(!r2.ok);
+        assert!(!r2.locked);
+        assert_eq!(r2.wrong_count, 2);
+        assert_eq!(r2.remaining_tries, 1);
+
+        let r3 = lock.verify("8899");
+        assert!(r3.ok);
+        assert!(r3.unlocked);
+        assert!(!r3.locked);
+    }
+
+    #[test]
+    fn passcode_locks_permanently_after_exceeding_two_wrong_attempts() {
+        let mut lock = DesktopLockInner::default();
+
+        assert!(!lock.verify("1111").locked);
+        assert!(!lock.verify("2222").locked);
+
+        let r3 = lock.verify("3333");
+        assert!(!r3.ok);
+        assert!(r3.locked);
+        assert_eq!(r3.wrong_count, 3);
+        assert_eq!(r3.remaining_tries, 0);
+
+        // 锁定后即使再输入正确密码也无法进入
+        let r4 = lock.verify("8899");
+        assert!(!r4.ok);
+        assert!(!r4.unlocked);
+        assert!(r4.locked);
+    }
 }

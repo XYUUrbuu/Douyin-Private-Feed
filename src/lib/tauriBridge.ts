@@ -610,7 +610,7 @@ export function listenAndroidBrowserClosed(handler: () => void): () => void {
   });
 }
 
-export type WindowMode = "gallery" | "feed" | "theater";
+export type WindowMode = "lock" | "gallery" | "feed" | "theater";
 
 export async function setWindowMode(
   mode: WindowMode,
@@ -622,6 +622,40 @@ export async function setWindowMode(
     videoWidth: videoSize?.width ?? null,
     videoHeight: videoSize?.height ?? null,
   });
+}
+
+export interface PasswordCheckResult {
+  ok: boolean;
+  unlocked: boolean;
+  locked: boolean;
+  wrong_count: number;
+  max_wrong_allowed: number;
+  remaining_tries: number;
+}
+
+/** 校验 Windows 桌面端访问密码（由 Rust 后端状态机校验并记录失败次数） */
+export async function verifyDesktopPassword(
+  passcode: string
+): Promise<PasswordCheckResult> {
+  if (!isTauriDesktop()) {
+    return {
+      ok: true,
+      unlocked: true,
+      locked: false,
+      wrong_count: 0,
+      max_wrong_allowed: 2,
+      remaining_tries: 3,
+    };
+  }
+  return await invoke<PasswordCheckResult>("verify_desktop_password", {
+    passcode,
+  });
+}
+
+/** 退出 Windows 桌面端进程 */
+export async function exitDesktopApp(): Promise<void> {
+  if (!isTauriDesktop()) return;
+  await invoke("exit_desktop_app").catch(() => {});
 }
 
 /** 保持 Android 播放视频时屏幕常亮（桌面端静默忽略） */
