@@ -173,7 +173,7 @@ struct ResolverState {
     waiters: Arc<Mutex<HashMap<String, tokio::sync::oneshot::Sender<()>>>>,
     nav_lock: Arc<tokio::sync::Mutex<()>>,
     foreground_waiting: Arc<AtomicUsize>,
-    bg_cancel: Arc<Mutex<Option<tokio::sync::oneshot::Sender<()>>>>,
+    bg_active_id: Arc<Mutex<Option<String>>>,
 }
 
 impl Default for ResolverState {
@@ -183,7 +183,7 @@ impl Default for ResolverState {
             waiters: Arc::new(Mutex::new(HashMap::new())),
             nav_lock: Arc::new(tokio::sync::Mutex::new(())),
             foreground_waiting: Arc::new(AtomicUsize::new(0)),
-            bg_cancel: Arc::new(Mutex::new(None)),
+            bg_active_id: Arc::new(Mutex::new(None)),
         }
     }
 }
@@ -1206,9 +1206,17 @@ async fn resolve_raw_media(
 
     let _fg_guard = if !is_background {
         let g = ForegroundGuard::acquire(&resolver.foreground_waiting);
-        if let Ok(mut cancel_guard) = resolver.bg_cancel.lock() {
-            if let Some(cancel_tx) = cancel_guard.take() {
-                let _ = cancel_tx.send(());
+        // 立刻唤醒正在等待的后台预解析，释放 nav_lock 给前景点播
+        let bg_id = resolver
+            .bg_active_id
+            .lock()
+            .ok()
+            .and_then(|mut guard| guard.take());
+        if let Some(id) = bg_id {
+            if let Ok(mut w) = resolver.waiters.lock() {
+                if let Some(bg_tx) = w.remove(&id) {
+                    let _ = bg_tx.send(());
+                }
             }
         }
         Some(g)
@@ -1233,16 +1241,6 @@ async fn resolve_raw_media(
         }
     }
 
-    let mut bg_cancel_rx = if is_background {
-        let (ctx, crx) = tokio::sync::oneshot::channel::<()>();
-        if let Ok(mut cancel_guard) = resolver.bg_cancel.lock() {
-            *cancel_guard = Some(ctx);
-        }
-        Some(crx)
-    } else {
-        None
-    };
-
     let (_, _, _, profile_dir) = ensure_app_dirs(app)?;
     let url = Url::parse(&format!("https://www.douyin.com/video/{}", clean_id))
         .map_err(|e| e.to_string())?;
@@ -1250,6 +1248,11 @@ async fn resolve_raw_media(
     let (tx, mut rx) = tokio::sync::oneshot::channel::<()>();
     if let Ok(mut w) = resolver.waiters.lock() {
         w.insert(clean_id.to_string(), tx);
+    }
+    if is_background {
+        if let Ok(mut active) = resolver.bg_active_id.lock() {
+            *active = Some(clean_id.to_string());
+        }
     }
 
     if let Some(existing) = app.get_webview_window("douyin-resolver") {
@@ -1304,24 +1307,13 @@ async fn resolve_raw_media(
         let remaining = deadline.saturating_duration_since(Instant::now());
         let step = remaining.min(Duration::from_millis(450));
 
-        let (signaled, rx_completed, preempted) = if let Some(ref mut crx) = bg_cancel_rx {
-            tokio::select! {
-                _ = crx => (false, false, true),
-                res = tokio::time::timeout(step, &mut rx) => match res {
-                    Ok(Ok(())) => (true, true, false),
-                    Ok(Err(_)) => (false, true, false),
-                    Err(_) => (false, false, false),
-                }
-            }
-        } else {
-            match tokio::time::timeout(step, &mut rx).await {
-                Ok(Ok(())) => (true, true, false),
-                Ok(Err(_)) => (false, true, false),
-                Err(_) => (false, false, false),
-            }
+        let (signaled, rx_completed) = match tokio::time::timeout(step, &mut rx).await {
+            Ok(Ok(())) => (true, true),
+            Ok(Err(_)) => (false, true),
+            Err(_) => (false, false),
         };
 
-        if preempted {
+        if is_background && resolver.foreground_waiting.load(Ordering::SeqCst) > 0 {
             break;
         }
 
@@ -1348,8 +1340,10 @@ async fn resolve_raw_media(
         w.remove(clean_id);
     }
     if is_background {
-        if let Ok(mut cancel_guard) = resolver.bg_cancel.lock() {
-            cancel_guard.take();
+        if let Ok(mut active) = resolver.bg_active_id.lock() {
+            if active.as_deref() == Some(clean_id) {
+                active.take();
+            }
         }
     }
 
