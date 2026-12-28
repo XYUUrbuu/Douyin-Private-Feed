@@ -315,6 +315,13 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
+    override fun onResume() {
+        super.onResume()
+        if (::browserOverlay.isInitialized && browserOverlay.isVisible) {
+            browserOverlay.resumeMedia()
+        }
+    }
+
     override fun onPause() {
         super.onPause()
         if (::mainWebView.isInitialized) {
@@ -322,6 +329,9 @@ class MainActivity : AppCompatActivity() {
                 "try{window.__DPF_PAUSE_MEDIA__&&window.__DPF_PAUSE_MEDIA__();}catch(_){}",
                 null
             )
+        }
+        if (::browserOverlay.isInitialized) {
+            browserOverlay.pauseMedia()
         }
         runCatching { CookieManager.getInstance().flush() }
     }
@@ -438,6 +448,14 @@ class MainActivity : AppCompatActivity() {
                 "null"
             }
 
+            "load_app_state" -> storage.loadAppStateJson()
+
+            "save_app_state" -> {
+                val stateObj = args.optJSONObject("state") ?: JSONObject()
+                storage.saveAppStateJson(stateObj)
+                "null"
+            }
+
             "open_douyin_login_window" -> {
                 runOnUiThread { browserOverlay.openLogin() }
                 "null"
@@ -487,6 +505,25 @@ class MainActivity : AppCompatActivity() {
                     emitToJs("cover-download-progress", evt.toString())
                 }
                 batchRes.toString()
+            }
+
+            "delete_video_cover" -> {
+                val awemeId = args.optString("awemeId", "")
+                storage.deleteVideoCover(awemeId)
+                resolverManager.evictVideos(listOf(awemeId))
+                "null"
+            }
+
+            "delete_videos_assets" -> {
+                val arr = args.optJSONArray("awemeIds") ?: JSONArray()
+                val ids = ArrayList<String>(arr.length())
+                for (i in 0 until arr.length()) {
+                    val id = arr.optString(i, "").trim()
+                    if (id.isNotEmpty()) ids.add(id)
+                }
+                val removed = storage.deleteVideoCovers(ids)
+                resolverManager.evictVideos(ids)
+                removed.toString()
             }
 
             "resolve_video_media" -> {

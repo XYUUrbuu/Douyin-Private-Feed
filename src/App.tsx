@@ -5,8 +5,11 @@ import { FeedView } from "./components/FeedView";
 import { ImportModal } from "./components/ImportModal";
 import { CategoryModal } from "./components/CategoryModal";
 import { DesktopPasscodeGate } from "./components/DesktopPasscodeGate";
+import { ConfirmDialog } from "./components/ConfirmDialog";
 import { MOCK_VIDEOS } from "./data/mockVideos";
 import {
+  AppStateData,
+  deleteVideosAssets,
   downloadCoversBatch,
   exportBackupJson,
   getDataPaths,
@@ -16,12 +19,14 @@ import {
   listenAndroidExtractResult,
   listenAndroidWarmupProgress,
   listenCoverProgress,
+  loadAppState,
   loadCategories,
   loadVideos,
   MediaWarmupStatus,
   openDouyinLoginWindow,
   openVideoWindow,
   prefetchVideoBatch,
+  saveAppState,
   saveCategories,
   saveVideos,
   setWindowMode,
@@ -93,12 +98,28 @@ export default function App() {
     message: string;
     type: "info" | "error";
   } | null>(null);
+  const [isGalleryBatchMode, setIsGalleryBatchMode] = useState(false);
+  const [confirmDialog, setConfirmDialog] = useState<{
+    title: string;
+    description: string;
+    detail?: string | null;
+    confirmLabel?: string;
+    onConfirm: () => void;
+  } | null>(null);
 
   const videosRef = useRef<VideoItem[]>(videos);
   videosRef.current = videos;
 
+  const isDemoModeRef = useRef<boolean>(isDemoMode);
+  isDemoModeRef.current = isDemoMode;
+
   const categoriesRef = useRef<CategoryItem[]>(categories);
   categoriesRef.current = categories;
+
+  const appStateRef = useRef<AppStateData>({ initialized: false, deleted_ids: [] });
+
+  const playbackQueueIdsRef = useRef<string[] | null>(playbackQueueIds);
+  playbackQueueIdsRef.current = playbackQueueIds;
 
   const showToast = (message: string, type: "info" | "error" = "info") => {
     setToast({ message, type });
@@ -110,31 +131,62 @@ export default function App() {
     return () => window.clearTimeout(timer);
   }, [toast]);
 
-  // 启动时读取数据路径、本地 JSON 作品库与分类分组（Windows 桌面端需先通过密码校验才读取数据）
+  // 启动时读取数据路径、本地 JSON 作品库、应用状态与分类分组（Windows 桌面端需先通过密码校验才读取数据）
   useEffect(() => {
     if (!isDesktopUnlocked) return;
+    let cancelled = false;
+
     getDataPaths()
-      .then((paths) => setDataPaths(paths))
+      .then((paths) => {
+        if (!cancelled) setDataPaths(paths);
+      })
       .catch(() => {});
 
-    loadVideos()
-      .then((loaded) => {
-        if (loaded.length > 0) {
-          setVideos(loaded);
-          setIsDemoMode(false);
-        } else {
-          setVideos(MOCK_VIDEOS);
-          setIsDemoMode(true);
+    Promise.all([
+      loadVideos().catch(() => [] as VideoItem[]),
+      loadAppState().catch(() => ({ initialized: false, deleted_ids: [] }) as AppStateData),
+    ]).then(([loadedVideos, loadedState]) => {
+      if (cancelled) return;
+      appStateRef.current = loadedState;
+      if (loadedVideos.length > 0) {
+        videosRef.current = loadedVideos;
+        isDemoModeRef.current = false;
+        setVideos(loadedVideos);
+        setIsDemoMode(false);
+        if (!loadedState.initialized) {
+          const nextState: AppStateData = { ...loadedState, initialized: true };
+          appStateRef.current = nextState;
+          saveAppState(nextState).catch(() => {});
         }
-      })
-      .catch(() => {
+      } else if (loadedState.initialized) {
+        // 已导入过真实库但被用户主动清空，保持空库不回填示例视频
+        videosRef.current = [];
+        isDemoModeRef.current = false;
+        setVideos([]);
+        setIsDemoMode(false);
+      } else {
+        videosRef.current = MOCK_VIDEOS;
+        isDemoModeRef.current = true;
         setVideos(MOCK_VIDEOS);
         setIsDemoMode(true);
-      });
+      }
+    });
 
     loadCategories()
-      .then((loaded) => setCategories(loaded))
-      .catch(() => setCategories([]));
+      .then((loaded) => {
+        if (cancelled) return;
+        categoriesRef.current = loaded;
+        setCategories(loaded);
+      })
+      .catch(() => {
+        if (cancelled) return;
+        categoriesRef.current = [];
+        setCategories([]);
+      });
+
+    return () => {
+      cancelled = true;
+    };
   }, [isDesktopUnlocked]);
 
   // 监听封面批量缓存进度
@@ -189,6 +241,10 @@ export default function App() {
   // 统一处理 Android 物理返回键 / 全面屏侧滑返回手势
   useEffect(() => {
     window.__DPF_HANDLE_BACK__ = () => {
+      if (confirmDialog) {
+        setConfirmDialog(null);
+        return "handled";
+      }
       if (showStartupWarmup) {
         setShowStartupWarmup(false);
         return "handled";
@@ -208,6 +264,7 @@ export default function App() {
       if (viewMode === "feed") {
         setViewMode("gallery");
         setPlaybackQueueIds(null);
+        playbackQueueIdsRef.current = null;
         return "handled";
       }
       return "exit";
@@ -215,7 +272,7 @@ export default function App() {
     return () => {
       delete window.__DPF_HANDLE_BACK__;
     };
-  }, [showStartupWarmup, isImportOpen, isCategoryModalOpen, viewMode]);
+  }, [confirmDialog, showStartupWarmup, isImportOpen, isCategoryModalOpen, viewMode]);
 
   // 自动在画廊模式、紧凑 9:16 竖屏上下刷模式、大屏横屏影院模式之间切换窗口尺寸（打开弹窗时临时恢复画廊宽屏）
   useEffect(() => {
@@ -228,9 +285,17 @@ export default function App() {
   }, [isDesktopUnlocked, viewMode, playerMode, isCategoryModalOpen, isImportOpen]);
 
   const persistVideos = (next: VideoItem[], demo = false) => {
+    // 立刻同步更新 ref，避免同帧或短时间连续写入（如 recordView + toggleFavorite）互相覆盖
+    videosRef.current = next;
+    isDemoModeRef.current = demo;
     setVideos(next);
     setIsDemoMode(demo);
     if (!demo) {
+      if (!appStateRef.current.initialized) {
+        const nextState: AppStateData = { ...appStateRef.current, initialized: true };
+        appStateRef.current = nextState;
+        saveAppState(nextState).catch(() => {});
+      }
       saveVideos(next).catch((err) => {
         console.error("Failed to persist videos:", err);
         showToast(`保存作品库失败: ${String(err)}`, "error");
@@ -239,6 +304,8 @@ export default function App() {
   };
 
   const persistCategories = (next: CategoryItem[]) => {
+    // 立刻同步更新 ref，保证同帧级联分类修改不丢失
+    categoriesRef.current = next;
     setCategories(next);
     saveCategories(next).catch((err) => {
       console.error("Failed to persist categories:", err);
@@ -314,8 +381,16 @@ export default function App() {
     } else if (sortMode === "views") {
       sorted.sort((a, b) => b.view_count - a.view_count);
     } else if (sortMode === "shuffle") {
+      // 标准种子 Fisher-Yates 洗牌（Mulberry32），保证随机分布均匀且同种子结果稳定
+      let state = (Math.imul(shuffleSeed + 1, 0x9e3779b1) ^ 0x85ebca6b) >>> 0;
+      const nextRand = () => {
+        state = (state + 0x6d2b79f5) >>> 0;
+        let t = Math.imul(state ^ (state >>> 15), 1 | state);
+        t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
+        return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+      };
       for (let i = sorted.length - 1; i > 0; i--) {
-        const j = Math.abs((i * 31 + shuffleSeed * 17) % (i + 1));
+        const j = Math.floor(nextRand() * (i + 1));
         [sorted[i], sorted[j]] = [sorted[j], sorted[i]];
       }
     }
@@ -526,6 +601,40 @@ export default function App() {
     }
   };
 
+  // D7：删除分类统一弹暗色二次确认弹窗，明确说明受影响的子分类数量且不删除原视频
+  const requestDeleteCategory = (categoryId: string) => {
+    const target = categoriesRef.current.find((c) => c.id === categoryId);
+    if (!target) return;
+    if (!target.parent_id) {
+      const childCount = categoriesRef.current.filter(
+        (c) => c.parent_id === target.id
+      ).length;
+      setConfirmDialog({
+        title: `删除分类「${target.name}」？`,
+        description:
+          childCount > 0
+            ? `将同时删除其下的 ${childCount} 个二级分类，此操作不可撤销。分类内的原视频不会被删除，仍保留在「全部作品」中。`
+            : "删除后不可撤销。分类内的原视频不会被删除，仍保留在「全部作品」中。",
+        confirmLabel: "确认删除分类",
+        onConfirm: () => {
+          setConfirmDialog(null);
+          handleDeleteCategory(categoryId);
+        },
+      });
+    } else {
+      setConfirmDialog({
+        title: `删除二级分类「${target.name}」？`,
+        description:
+          "删除后不可撤销。该二级分类中的原视频不会被删除，仍保留在上级分类与「全部作品」中。",
+        confirmLabel: "确认删除分类",
+        onConfirm: () => {
+          setConfirmDialog(null);
+          handleDeleteCategory(categoryId);
+        },
+      });
+    }
+  };
+
   const handleSetCategoryVideos = (categoryId: string, videoIds: string[]) => {
     const target = categoriesRef.current.find((c) => c.id === categoryId);
     if (!target) return;
@@ -717,10 +826,10 @@ export default function App() {
 
   const handleToggleFavorite = (awemeId: string, e?: React.MouseEvent) => {
     e?.stopPropagation();
-    const next = videos.map((v) =>
+    const next = videosRef.current.map((v) =>
       v.aweme_id === awemeId ? { ...v, is_favorite: !v.is_favorite } : v
     );
-    persistVideos(next, isDemoMode);
+    persistVideos(next, isDemoModeRef.current);
   };
 
   const handleUpdateVideo = (
@@ -730,18 +839,116 @@ export default function App() {
     const next = videosRef.current.map((v) =>
       v.aweme_id === awemeId ? { ...v, ...patch } : v
     );
-    persistVideos(next, isDemoMode);
+    persistVideos(next, isDemoModeRef.current);
   };
 
   const handleRecordView = (awemeId: string) => {
     const next = videosRef.current.map((v) =>
       v.aweme_id === awemeId ? { ...v, view_count: v.view_count + 1 } : v
     );
-    persistVideos(next, isDemoMode);
+    persistVideos(next, isDemoModeRef.current);
+  };
+
+  // 删除本地库视频并同步完成级联清理：videos.json、所有一/二级分类 video_ids、物理封面文件、前端与双端媒体代理/解析缓存
+  const executeDeleteVideos = (videoIds: string[]) => {
+    const uniqueIds = Array.from(new Set(videoIds.filter(Boolean)));
+    if (uniqueIds.length === 0) return;
+    const deleteSet = new Set(uniqueIds);
+    const currentlyDemo = isDemoModeRef.current;
+
+    const nextVideos = videosRef.current.filter(
+      (v) => !deleteSet.has(v.aweme_id)
+    );
+    persistVideos(nextVideos, currentlyDemo);
+
+    let categoriesChanged = false;
+    const nextCategories = categoriesRef.current.map((c) => {
+      const filtered = c.video_ids.filter((id) => !deleteSet.has(id));
+      if (filtered.length !== c.video_ids.length) {
+        categoriesChanged = true;
+        return { ...c, video_ids: filtered };
+      }
+      return c;
+    });
+    if (categoriesChanged) {
+      persistCategories(nextCategories);
+    }
+
+    // 同步维护播放队列：删除当前播放项后平滑切到下一条，删空当前队列则自动返回画廊
+    const prevQueue = playbackQueueIdsRef.current;
+    if (prevQueue) {
+      const nextQueue = prevQueue.filter((id) => !deleteSet.has(id));
+      if (viewMode === "feed") {
+        if (nextQueue.length === 0) {
+          playbackQueueIdsRef.current = null;
+          setPlaybackQueueIds(null);
+          setViewMode("gallery");
+          setCurrentIndex(0);
+        } else {
+          playbackQueueIdsRef.current = nextQueue;
+          setPlaybackQueueIds(nextQueue);
+          setCurrentIndex((prev) => Math.min(prev, nextQueue.length - 1));
+        }
+      } else {
+        playbackQueueIdsRef.current = nextQueue;
+        setPlaybackQueueIds(nextQueue);
+      }
+    } else if (viewMode === "feed") {
+      if (nextVideos.length === 0) {
+        setViewMode("gallery");
+        setCurrentIndex(0);
+      } else {
+        setCurrentIndex((prev) => Math.min(prev, nextVideos.length - 1));
+      }
+    }
+
+    // 物理删除本地 covers/{aweme_id}.jpg 并清理前端 resolvedMediaCache 与原生内存代理/解析器缓存
+    deleteVideosAssets(uniqueIds).catch((err) => {
+      console.warn("Failed to clean up deleted video assets:", err);
+    });
+
+    showToast(
+      uniqueIds.length === 1
+        ? "已从本地库删除该视频及封面缓存"
+        : `已从本地库删除 ${uniqueIds.length} 条视频及封面缓存`
+    );
+  };
+
+  const requestDeleteVideos = (videoIds: string[]) => {
+    const uniqueIds = Array.from(new Set(videoIds.filter(Boolean)));
+    if (uniqueIds.length === 0) return;
+
+    if (uniqueIds.length === 1) {
+      const target = videosRef.current.find(
+        (v) => v.aweme_id === uniqueIds[0]
+      );
+      setConfirmDialog({
+        title: "从本地库删除该视频？",
+        description:
+          "将同步从本地作品库、所有所属分类以及本地封面缓存中移除，此操作不可撤销（不会删除你抖音账号里的原作品）。",
+        detail: target ? target.title : `ID: ${uniqueIds[0]}`,
+        confirmLabel: "确认删除",
+        onConfirm: () => {
+          setConfirmDialog(null);
+          executeDeleteVideos(uniqueIds);
+        },
+      });
+    } else {
+      setConfirmDialog({
+        title: `删除所选的 ${uniqueIds.length} 条视频？`,
+        description:
+          "将同步从本地作品库、所有所属分类以及本地封面缓存中移除，此操作不可撤销（不会删除你抖音账号里的原作品）。",
+        confirmLabel: `删除这 ${uniqueIds.length} 条`,
+        onConfirm: () => {
+          setConfirmDialog(null);
+          executeDeleteVideos(uniqueIds);
+        },
+      });
+    }
   };
 
   const handleImportVideos = (newItems: VideoItem[], autoCacheCovers = false) => {
-    const base = isDemoMode ? [] : videos;
+    const base = isDemoModeRef.current ? [] : videosRef.current;
     const byId = new Map(base.map((v) => [v.aweme_id, v]));
     const added: VideoItem[] = [];
     let updatedCount = 0;
@@ -787,7 +994,7 @@ export default function App() {
 
   // 导出跨设备（电脑 ↔ 安卓）完整 JSON 备份（视频索引 + 两级分类 + 标签 + 备注 + 旋转角度）
   const handleExportBackup = async () => {
-    const cleanVideos = (isDemoMode ? [] : videosRef.current).map((v) => {
+    const cleanVideos = (isDemoModeRef.current ? [] : videosRef.current).map((v) => {
       const { cover_local: _ignored, ...rest } = v;
       return rest;
     });
@@ -830,7 +1037,7 @@ export default function App() {
     let mergedVideosForCache: VideoItem[] | null = null;
 
     if (incomingVideos && incomingVideos.length > 0) {
-      const base = isDemoMode ? [] : videosRef.current;
+      const base = isDemoModeRef.current ? [] : videosRef.current;
       const byId = new Map(base.map((v) => [v.aweme_id, v]));
       const added: VideoItem[] = [];
 
@@ -913,6 +1120,21 @@ export default function App() {
           : c
       );
       persistCategories(sanitized);
+
+      // D12：覆盖分类后若当前选中的分类已不存在，自动重置回“全部作品”
+      if (
+        replaceCategories &&
+        selectedCategoryId &&
+        selectedCategoryId !== UNCATEGORIZED_ID
+      ) {
+        const subParentId = parseSubUncategorizedParentId(selectedCategoryId);
+        const stillExists = subParentId
+          ? sanitized.some((c) => c.id === subParentId && !c.parent_id)
+          : sanitized.some((c) => c.id === selectedCategoryId);
+        if (!stillExists) {
+          setSelectedCategoryId(null);
+        }
+      }
     }
 
     const parts: string[] = [];
@@ -926,14 +1148,18 @@ export default function App() {
   };
 
   const handleSelectVideo = (index: number) => {
-    setPlaybackQueueIds(filteredVideos.map((v) => v.aweme_id));
+    const queue = filteredVideos.map((v) => v.aweme_id);
+    playbackQueueIdsRef.current = queue;
+    setPlaybackQueueIds(queue);
     setPlayerMode(isAndroidApp() ? "feed" : "theater");
     setCurrentIndex(index);
     setViewMode("feed");
   };
 
   const handleStartFeed = () => {
-    setPlaybackQueueIds(filteredVideos.map((v) => v.aweme_id));
+    const queue = filteredVideos.map((v) => v.aweme_id);
+    playbackQueueIdsRef.current = queue;
+    setPlaybackQueueIds(queue);
     setPlayerMode("feed");
     setCurrentIndex(0);
     setViewMode("feed");
@@ -941,6 +1167,7 @@ export default function App() {
 
   const handleBackToGallery = () => {
     setViewMode("gallery");
+    playbackQueueIdsRef.current = null;
     setPlaybackQueueIds(null);
   };
 
@@ -954,12 +1181,12 @@ export default function App() {
   };
 
   const handleOpenPlayerWindow = (video: VideoItem) => {
-    const next = videos.map((v) =>
+    const next = videosRef.current.map((v) =>
       v.aweme_id === video.aweme_id
         ? { ...v, view_count: v.view_count + 1 }
         : v
     );
-    persistVideos(next, isDemoMode);
+    persistVideos(next, isDemoModeRef.current);
     openVideoWindow(video.aweme_id, video.title).catch((err) => {
       console.error("Failed to open video window:", err);
       showToast(`打开播放窗口失败: ${String(err)}`, "error");
@@ -1004,14 +1231,16 @@ export default function App() {
           onToggleVideoInCategory={handleToggleVideoInCategory}
           onCreateCategory={handleCreateCategory}
           onRenameCategory={handleRenameCategory}
-          onDeleteCategory={handleDeleteCategory}
+          onDeleteCategory={requestDeleteCategory}
           onAddVideosToCategory={handleAddVideosToCategory}
           onRemoveVideosFromCategory={handleRemoveVideosFromCategory}
+          onRequestDeleteVideos={requestDeleteVideos}
+          onBatchModeChange={setIsGalleryBatchMode}
           onOpenCategoryManager={handleOpenCategoryManager}
           onOpenImport={() => setIsImportOpen(true)}
           onOpenLogin={handleOpenLoginWindow}
           onStartFeed={handleStartFeed}
-          onCacheMissingCovers={() => void runCoverCache(videos)}
+          onCacheMissingCovers={() => void runCoverCache(videosRef.current)}
           backHandlerRef={childBackHandlerRef}
         />
       ) : (
@@ -1030,7 +1259,9 @@ export default function App() {
             currentIndex,
             Math.max(0, playbackVideos.length - 1)
           )}
-          isObstructed={isImportOpen || isCategoryModalOpen}
+          isObstructed={
+            isImportOpen || isCategoryModalOpen || Boolean(confirmDialog)
+          }
           onChangeIndex={setCurrentIndex}
           onChangePlayerMode={setPlayerMode}
           onBackToGallery={handleBackToGallery}
@@ -1041,6 +1272,7 @@ export default function App() {
           onUpdateVideo={handleUpdateVideo}
           onRecordView={handleRecordView}
           onOpenPlayerWindow={handleOpenPlayerWindow}
+          onRequestDeleteVideo={(id) => requestDeleteVideos([id])}
           onNotify={showToast}
           backHandlerRef={childBackHandlerRef}
         />
@@ -1072,7 +1304,7 @@ export default function App() {
         }}
         onCreateCategory={handleCreateCategory}
         onRenameCategory={handleRenameCategory}
-        onDeleteCategory={handleDeleteCategory}
+        onDeleteCategory={requestDeleteCategory}
         onSetCategoryVideos={handleSetCategoryVideos}
       />
 
@@ -1161,6 +1393,7 @@ export default function App() {
         !showStartupWarmup &&
         !isImportOpen &&
         !isCategoryModalOpen &&
+        !isGalleryBatchMode &&
         warmupStatus &&
         warmupStatus.phase !== "skipped" &&
         warmupStatus.phase !== "idle" &&
@@ -1188,7 +1421,7 @@ export default function App() {
               <>
                 <Loader2 className="h-3 w-3 animate-spin text-dy-accent" />
                 <span className="font-mono tabular-nums">
-                  预热中 {warmupStatus.bufferedCount}/{Math.max(warmupStatus.target || 1, warmupStatus.bufferedCount)}
+                  预热中（已就绪 {warmupStatus.bufferedCount} 条）
                 </span>
               </>
             ) : (
@@ -1203,8 +1436,26 @@ export default function App() {
           </button>
         )}
 
+      <ConfirmDialog
+        isOpen={Boolean(confirmDialog)}
+        title={confirmDialog?.title || ""}
+        description={confirmDialog?.description || ""}
+        detail={confirmDialog?.detail}
+        confirmLabel={confirmDialog?.confirmLabel}
+        onCancel={() => setConfirmDialog(null)}
+        onConfirm={() => confirmDialog?.onConfirm()}
+      />
+
       {toast && (
-        <div className="pointer-events-none fixed bottom-5 left-1/2 z-50 -translate-x-1/2">
+        <div
+          style={{
+            bottom:
+              viewMode === "gallery" && isGalleryBatchMode
+                ? "calc(88px + var(--dpf-sab, 0px))"
+                : "calc(20px + var(--dpf-sab, 0px))",
+          }}
+          className="pointer-events-none fixed left-1/2 z-50 -translate-x-1/2 transition-all duration-200"
+        >
           <div
             className={`rounded-full px-4 py-2 text-xs font-medium shadow-xl backdrop-blur-md ${
               toast.type === "error"

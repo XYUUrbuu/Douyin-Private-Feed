@@ -770,7 +770,7 @@ export const CategoryModal: React.FC<CategoryModalProps> = ({
                               className={`flex h-6 w-6 items-center justify-center rounded-lg text-white/50 transition hover:bg-white/[0.12] hover:text-white ${
                                 actionMenu?.catId === root.id || isActive
                                   ? "opacity-100"
-                                  : "opacity-0 group-hover/card:opacity-100 focus-visible:opacity-100"
+                                  : "opacity-75 md:opacity-0 md:group-hover/card:opacity-100 focus-visible:opacity-100"
                               }`}
                               title={`管理「${root.name}」`}
                             >
@@ -901,7 +901,7 @@ export const CategoryModal: React.FC<CategoryModalProps> = ({
                                           actionMenu?.catId === sub.id ||
                                           isSubActive
                                             ? "opacity-100"
-                                            : "opacity-0 group-hover/sub:opacity-100 focus-visible:opacity-100"
+                                            : "opacity-75 md:opacity-0 md:group-hover/sub:opacity-100 focus-visible:opacity-100"
                                         }`}
                                         title={`管理「${sub.name}」`}
                                       >

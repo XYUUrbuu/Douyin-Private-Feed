@@ -86,6 +86,8 @@ interface GalleryViewProps {
   onDeleteCategory: (categoryId: string) => void;
   onAddVideosToCategory: (videoIds: string[], categoryId: string) => void;
   onRemoveVideosFromCategory: (videoIds: string[], categoryId: string) => void;
+  onRequestDeleteVideos: (videoIds: string[]) => void;
+  onBatchModeChange?: (active: boolean) => void;
   onOpenCategoryManager: (
     categoryId?: string | null,
     createSubUnderParentId?: string | null
@@ -178,6 +180,8 @@ export const GalleryView: React.FC<GalleryViewProps> = ({
   onDeleteCategory,
   onAddVideosToCategory,
   onRemoveVideosFromCategory,
+  onRequestDeleteVideos,
+  onBatchModeChange,
   onOpenCategoryManager,
   onOpenImport,
   onOpenLogin,
@@ -224,6 +228,35 @@ export const GalleryView: React.FC<GalleryViewProps> = ({
     () => new Set()
   );
   const [batchTargetMenuOpen, setBatchTargetMenuOpen] = useState(false);
+
+  // 同步批量模式给外层（用于自动抬高 Toast 避免遮挡底部批量操作条）
+  useEffect(() => {
+    onBatchModeChange?.(batchMode);
+  }, [batchMode, onBatchModeChange]);
+
+  useEffect(() => {
+    return () => {
+      onBatchModeChange?.(false);
+    };
+  }, [onBatchModeChange]);
+
+  // D3：切换分类/标签/搜索或删除视频后，自动裁剪不在当前视野中的已选 ID，保证“所见即所选”
+  useEffect(() => {
+    setBatchSelectedIds((prev) => {
+      if (prev.size === 0) return prev;
+      const visibleIds = new Set(videos.map((v) => v.aweme_id));
+      let changed = false;
+      const next = new Set<string>();
+      prev.forEach((id) => {
+        if (visibleIds.has(id)) {
+          next.add(id);
+        } else {
+          changed = true;
+        }
+      });
+      return changed ? next : prev;
+    });
+  }, [videos]);
 
   // 侧栏分类项「···」操作菜单（自动判断向上/向下弹出，防止底部裁切）
   const [sidebarActionMenu, setSidebarActionMenu] = useState<{
@@ -736,8 +769,8 @@ export const GalleryView: React.FC<GalleryViewProps> = ({
           <aside className="dpf-safe-top dpf-safe-bottom fixed inset-y-0 left-0 z-40 flex w-[284px] max-w-[84vw] shrink-0 flex-col border-r border-white/[0.07] bg-gradient-to-b from-[#141724] via-[#10121D] to-[#0D0F18] shadow-2xl md:static md:inset-auto md:z-auto md:w-[276px] md:max-w-none md:pt-0 md:pb-0 md:shadow-none">
             <div className="flex items-center justify-between border-b border-white/[0.06] px-4 py-2.5 md:hidden">
               <div className="flex items-center gap-2">
-                <div className="flex h-6 w-6 items-center justify-center rounded-lg bg-dy-accent text-white">
-                  <Film className="h-3.5 w-3.5" />
+                <div className="flex h-6 w-6 items-center justify-center rounded-lg bg-[#4A78D6] text-white shadow-sm shadow-[#4A78D6]/30">
+                  <FileText className="h-3.5 w-3.5" />
                 </div>
                 <span className="text-xs font-semibold text-white">分类目录</span>
               </div>
@@ -1090,7 +1123,7 @@ export const GalleryView: React.FC<GalleryViewProps> = ({
                                   sidebarActionMenu?.catId === root.id ||
                                   isRootDirectlySelected
                                     ? "opacity-100"
-                                    : "opacity-0 group-hover/card:opacity-100 focus-visible:opacity-100"
+                                    : "opacity-75 md:opacity-0 md:group-hover/card:opacity-100 focus-visible:opacity-100"
                                 }`}
                                 title={`管理「${root.name}」`}
                               >
@@ -1250,7 +1283,7 @@ export const GalleryView: React.FC<GalleryViewProps> = ({
                                             sidebarActionMenu?.catId ===
                                               sub.id || isSubSelected
                                               ? "opacity-100"
-                                              : "opacity-0 group-hover/sub:opacity-100 focus-visible:opacity-100"
+                                              : "opacity-75 md:opacity-0 md:group-hover/sub:opacity-100 focus-visible:opacity-100"
                                           }`}
                                           title={`管理「${sub.name}」`}
                                         >
@@ -1764,9 +1797,9 @@ export const GalleryView: React.FC<GalleryViewProps> = ({
                             className={`absolute right-2 top-2 z-10 flex h-7 w-7 items-center justify-center rounded-full border border-white/15 bg-black/60 text-white backdrop-blur-md transition hover:border-dy-accent hover:bg-dy-accent ${
                               isMenuOpen
                                 ? "opacity-100 ring-2 ring-dy-accent/60"
-                                : "opacity-0 group-hover:opacity-100 focus-visible:opacity-100"
+                                : "opacity-75 md:opacity-0 md:group-hover:opacity-100 focus-visible:opacity-100"
                             }`}
-                            title="快捷归入 / 移出分类"
+                            title="归入分类 / 更多操作"
                           >
                             <FolderPlus className="h-3.5 w-3.5" />
                           </button>
@@ -1916,7 +1949,7 @@ export const GalleryView: React.FC<GalleryViewProps> = ({
                               })}
                             </div>
                           )}
-                          <div className="mt-1.5 border-t border-white/[0.07] pt-1.5">
+                          <div className="mt-1.5 space-y-0.5 border-t border-white/[0.07] pt-1.5">
                             <button
                               type="button"
                               onClick={() => {
@@ -1927,6 +1960,17 @@ export const GalleryView: React.FC<GalleryViewProps> = ({
                             >
                               <Folder className="h-3 w-3 text-dy-accent" />
                               打开分类管理...
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() => {
+                                setQuickAssignMenu(null);
+                                onRequestDeleteVideos([video.aweme_id]);
+                              }}
+                              className="flex w-full items-center gap-1.5 rounded-lg px-2 py-1 text-[11px] text-rose-300 transition hover:bg-rose-500/20 hover:text-rose-200"
+                            >
+                              <Trash2 className="h-3 w-3" />
+                              从本地库删除
                             </button>
                           </div>
                         </div>
@@ -2099,6 +2143,19 @@ export const GalleryView: React.FC<GalleryViewProps> = ({
                     移出「{activeEditTarget.name}」
                   </button>
                 )}
+
+                <button
+                  type="button"
+                  disabled={batchSelectedIds.size === 0}
+                  onClick={() => {
+                    setBatchTargetMenuOpen(false);
+                    onRequestDeleteVideos(Array.from(batchSelectedIds));
+                  }}
+                  className="inline-flex items-center gap-1 rounded-lg border border-rose-500/35 bg-rose-600/90 px-2.5 py-1.5 text-[11px] font-medium text-white transition hover:bg-rose-500 disabled:opacity-40"
+                >
+                  <Trash2 className="h-3.5 w-3.5" />
+                  删除所选 ({batchSelectedIds.size})
+                </button>
 
                 <button
                   type="button"

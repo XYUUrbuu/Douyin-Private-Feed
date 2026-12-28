@@ -201,6 +201,27 @@ class LocalMediaProxy(
         }
     }
 
+    fun evictAwemeIds(awemeIds: Collection<String>) {
+        if (awemeIds.isEmpty()) return
+        val keysToEvict = HashSet<String>()
+        for (rawId in awemeIds) {
+            val id = rawId.trim()
+            if (id.isEmpty()) continue
+            keysToEvict.add("v_$id")
+            keysToEvict.add("a_$id")
+            val imgPrefix = "i_${id}_"
+            for (k in entries.keys) {
+                if (k.startsWith(imgPrefix)) {
+                    keysToEvict.add(k)
+                }
+            }
+        }
+        for (k in keysToEvict) {
+            entries.remove(k)
+            evictKey(k)
+        }
+    }
+
     fun clearMemoryCache() {
         synchronized(cacheLock) {
             memoryCache.clear()
@@ -536,9 +557,10 @@ class LocalMediaProxy(
             return true
         }
 
-        if (inTailOnly && tail != null) {
+        if (inTailOnly) {
+            val tailBytes = tail!!
             val offset = (start - buf.tailStart).toInt()
-            out.write(tail, offset, respLength.toInt())
+            out.write(tailBytes, offset, respLength.toInt())
             out.flush()
             return true
         }
@@ -555,12 +577,25 @@ class LocalMediaProxy(
             "bytes=$remainingStart-$end"
         }
 
-        val opened = openUpstream(entry, tailRange, preferredOverride = buf.preferredUrl) ?: return true
+        val opened = openUpstream(entry, tailRange, preferredOverride = buf.preferredUrl)
+        if (opened == null) {
+            // 上游直链可能已过期，立刻驱逐首段内存缓存与失效首选节点，避免播放器重试陷入循环卡顿
+            evictKey(key)
+            entry.preferredUrl = null
+            return true
+        }
         opened.second.use { upstream ->
-            val stream = upstream.body?.byteStream() ?: return true
+            val stream = upstream.body?.byteStream()
+            if (stream == null) {
+                evictKey(key)
+                entry.preferredUrl = null
+                return true
+            }
             val crStart = parseContentRangeStart(upstream.header("Content-Range"))
             if (upstream.code != 206 || crStart != remainingStart) {
-                // 上游拒绝断点续传或偏移不匹配时中止连接，交给播放器重新发起干净请求
+                // 上游拒绝断点续传或偏移不匹配时驱逐失效缓存并中止连接，交给播放器重新发起干净请求
+                evictKey(key)
+                entry.preferredUrl = null
                 return true
             }
             var remaining = end - remainingStart + 1
@@ -571,6 +606,10 @@ class LocalMediaProxy(
                 if (n <= 0) break
                 out.write(chunk, 0, n)
                 remaining -= n.toLong()
+            }
+            if (remaining > 0L) {
+                evictKey(key)
+                entry.preferredUrl = null
             }
             out.flush()
         }

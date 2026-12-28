@@ -769,6 +769,38 @@ class DouyinResolverManager(
         return list
     }
 
+    fun evictVideos(awemeIds: Collection<String>) {
+        val cleaned = awemeIds.asSequence()
+            .map { it.trim() }
+            .filter { it.isNotEmpty() }
+            .distinct()
+            .toList()
+        if (cleaned.isEmpty()) return
+        val idSet = cleaned.toSet()
+
+        for (id in cleaned) {
+            cache.remove(id)
+            failedBgAt.remove(id)
+            waiters.remove(id)?.cancel()
+        }
+        synchronized(queueLock) {
+            rollingPrefetchIds.removeAll(idSet)
+            warmupTargetIds = warmupTargetIds.filterNot { it in idSet }
+            warmupBgIds = warmupBgIds.filterNot { it in idSet }
+            warmupTargetSet = warmupTargetIds.toSet()
+            warmupBgSet = warmupBgIds.toSet()
+        }
+        proxy.evictAwemeIds(cleaned)
+
+        val idsJson = JSONArray(cleaned).toString()
+        scope.launch(Dispatchers.Main) {
+            resolverWebView?.evaluateJavascript(
+                "try{if(window.__DPF_RESOLVED_MAP__){for(const id of $idsJson){delete window.__DPF_RESOLVED_MAP__[id];}}}catch(_){}",
+                null
+            )
+        }
+    }
+
     fun destroy() {
         bgWorkerJob?.cancel()
         bgWorkerJob = null

@@ -5,7 +5,9 @@ use media_proxy::MediaProxyState;
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::fs;
+use std::io::Write;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use tauri::{
@@ -46,6 +48,14 @@ pub struct CategoryItem {
     pub created_at: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub parent_id: Option<String>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct AppStateData {
+    #[serde(default)]
+    pub initialized: bool,
+    #[serde(default)]
+    pub deleted_ids: Vec<String>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -162,6 +172,8 @@ struct ResolverState {
     cache: Arc<Mutex<HashMap<String, (ResolvedMediaRaw, Instant)>>>,
     waiters: Arc<Mutex<HashMap<String, tokio::sync::oneshot::Sender<()>>>>,
     nav_lock: Arc<tokio::sync::Mutex<()>>,
+    foreground_waiting: Arc<AtomicUsize>,
+    bg_cancel: Arc<Mutex<Option<tokio::sync::oneshot::Sender<()>>>>,
 }
 
 impl Default for ResolverState {
@@ -170,7 +182,37 @@ impl Default for ResolverState {
             cache: Arc::new(Mutex::new(HashMap::new())),
             waiters: Arc::new(Mutex::new(HashMap::new())),
             nav_lock: Arc::new(tokio::sync::Mutex::new(())),
+            foreground_waiting: Arc::new(AtomicUsize::new(0)),
+            bg_cancel: Arc::new(Mutex::new(None)),
         }
+    }
+}
+
+impl ResolverState {
+    fn evict_cache(&self, ids: &[String]) {
+        if ids.is_empty() {
+            return;
+        }
+        if let Ok(mut guard) = self.cache.lock() {
+            for id in ids {
+                guard.remove(id);
+            }
+        }
+    }
+}
+
+struct ForegroundGuard(Arc<AtomicUsize>);
+
+impl ForegroundGuard {
+    fn acquire(counter: &Arc<AtomicUsize>) -> Self {
+        counter.fetch_add(1, Ordering::SeqCst);
+        Self(Arc::clone(counter))
+    }
+}
+
+impl Drop for ForegroundGuard {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::SeqCst);
     }
 }
 
@@ -325,6 +367,29 @@ fn build_cover_http_client() -> Result<reqwest::Client, String> {
         .map_err(|e| format!("初始化 HTTP 客户端失败: {e}"))
 }
 
+fn atomic_write_bytes(dest: &Path, bytes: &[u8], label: &str) -> Result<(), String> {
+    if let Some(parent) = dest.parent() {
+        fs::create_dir_all(parent).map_err(|e| format!("创建目录失败({label}): {e}"))?;
+    }
+    let file_name = dest
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("data");
+    let tmp_path = dest.with_file_name(format!("{file_name}.tmp"));
+    {
+        let mut f = fs::File::create(&tmp_path)
+            .map_err(|e| format!("写入临时文件失败({label}): {e}"))?;
+        f.write_all(bytes)
+            .map_err(|e| format!("写入临时内容失败({label}): {e}"))?;
+        let _ = f.sync_all();
+    }
+    fs::rename(&tmp_path, dest).map_err(|e| {
+        let _ = fs::remove_file(&tmp_path);
+        format!("保存 {label} 失败: {e}")
+    })?;
+    Ok(())
+}
+
 async fn download_single_cover(
     client: &reqwest::Client,
     covers_dir: &Path,
@@ -367,18 +432,17 @@ async fn download_single_cover(
         return Err("封面文件内容异常偏小".to_string());
     }
 
-    let tmp_path = covers_dir.join(format!("{clean_id}.jpg.tmp"));
-    fs::write(&tmp_path, &bytes).map_err(|e| format!("写入临时封面文件失败: {e}"))?;
-    fs::rename(&tmp_path, &dest).map_err(|e| {
-        let _ = fs::remove_file(&tmp_path);
-        format!("保存封面文件失败: {e}")
-    })?;
+    atomic_write_bytes(&dest, &bytes, "封面文件")?;
 
     Ok((rel_path, false))
 }
 
 #[tauri::command]
-fn get_data_paths(app: AppHandle) -> Result<DataPaths, String> {
+fn get_data_paths(
+    app: AppHandle,
+    lock_state: State<'_, DesktopLockState>,
+) -> Result<DataPaths, String> {
+    ensure_desktop_unlocked(&lock_state)?;
     let (data_dir, videos_file, covers_dir, webview_profile_dir) = ensure_app_dirs(&app)?;
     Ok(DataPaths {
         data_dir: data_dir.to_string_lossy().to_string(),
@@ -437,16 +501,16 @@ fn load_videos(
 }
 
 #[tauri::command]
-fn save_videos(app: AppHandle, videos: Vec<VideoItem>) -> Result<(), String> {
-    let (data_dir, videos_file, _, _) = ensure_app_dirs(&app)?;
+fn save_videos(
+    app: AppHandle,
+    lock_state: State<'_, DesktopLockState>,
+    videos: Vec<VideoItem>,
+) -> Result<(), String> {
+    ensure_desktop_unlocked(&lock_state)?;
+    let (_, videos_file, _, _) = ensure_app_dirs(&app)?;
     let content =
         serde_json::to_string_pretty(&videos).map_err(|e| format!("序列化视频列表失败: {e}"))?;
-    let tmp_file = data_dir.join("videos.json.tmp");
-    fs::write(&tmp_file, content).map_err(|e| format!("写入临时索引失败: {e}"))?;
-    fs::rename(&tmp_file, &videos_file).map_err(|e| {
-        let _ = fs::remove_file(&tmp_file);
-        format!("保存 videos.json 失败: {e}")
-    })?;
+    atomic_write_bytes(&videos_file, content.as_bytes(), "videos.json")?;
     Ok(())
 }
 
@@ -469,7 +533,12 @@ fn load_categories(
 }
 
 #[tauri::command]
-fn save_categories(app: AppHandle, mut categories: Vec<CategoryItem>) -> Result<(), String> {
+fn save_categories(
+    app: AppHandle,
+    lock_state: State<'_, DesktopLockState>,
+    mut categories: Vec<CategoryItem>,
+) -> Result<(), String> {
+    ensure_desktop_unlocked(&lock_state)?;
     // 严格保证最多两级分类：清理空字符串 parent_id，并拒绝任何挂在二级分类或不存在父级下的三级节点
     for cat in &mut categories {
         if let Some(pid) = &cat.parent_id {
@@ -495,12 +564,57 @@ fn save_categories(app: AppHandle, mut categories: Vec<CategoryItem>) -> Result<
     let categories_file = data_dir.join("categories.json");
     let content = serde_json::to_string_pretty(&categories)
         .map_err(|e| format!("序列化分类列表失败: {e}"))?;
-    let tmp_file = data_dir.join("categories.json.tmp");
-    fs::write(&tmp_file, content).map_err(|e| format!("写入临时分类文件失败: {e}"))?;
-    fs::rename(&tmp_file, &categories_file).map_err(|e| {
-        let _ = fs::remove_file(&tmp_file);
-        format!("保存 categories.json 失败: {e}")
-    })?;
+    atomic_write_bytes(&categories_file, content.as_bytes(), "categories.json")?;
+    Ok(())
+}
+
+#[tauri::command]
+fn load_app_state(
+    app: AppHandle,
+    lock_state: State<'_, DesktopLockState>,
+) -> Result<AppStateData, String> {
+    ensure_desktop_unlocked(&lock_state)?;
+    let (data_dir, videos_file, _, _) = ensure_app_dirs(&app)?;
+    let state_file = data_dir.join("app_state.json");
+    if !state_file.exists() {
+        return Ok(AppStateData {
+            initialized: videos_file.exists(),
+            deleted_ids: Vec::new(),
+        });
+    }
+    let content = fs::read_to_string(&state_file)
+        .map_err(|e| format!("读取 app_state.json 失败: {e}"))?;
+    let mut state: AppStateData = serde_json::from_str(&content).unwrap_or_default();
+    if videos_file.exists() {
+        state.initialized = true;
+    }
+    state.deleted_ids = state
+        .deleted_ids
+        .into_iter()
+        .filter_map(|id| sanitize_aweme_id(&id).ok())
+        .collect();
+    Ok(state)
+}
+
+#[tauri::command]
+fn save_app_state(
+    app: AppHandle,
+    lock_state: State<'_, DesktopLockState>,
+    mut state: AppStateData,
+) -> Result<(), String> {
+    ensure_desktop_unlocked(&lock_state)?;
+    let mut seen = std::collections::HashSet::new();
+    state.deleted_ids = state
+        .deleted_ids
+        .into_iter()
+        .filter_map(|id| sanitize_aweme_id(&id).ok())
+        .filter(|id| seen.insert(id.clone()))
+        .collect();
+    let (data_dir, _, _, _) = ensure_app_dirs(&app)?;
+    let state_file = data_dir.join("app_state.json");
+    let content = serde_json::to_string_pretty(&state)
+        .map_err(|e| format!("序列化应用状态失败: {e}"))?;
+    atomic_write_bytes(&state_file, content.as_bytes(), "app_state.json")?;
     Ok(())
 }
 
@@ -533,13 +647,21 @@ async fn ensure_douyin_login_window(app: &AppHandle, target_url: &str, force_nav
 /// 打开带有持久化 Edge WebView2 用户数据目录的抖音登录窗口
 /// 注意：Windows 下在 Tauri 命令中创建 WebviewWindow 必须使用 async fn，否则会与 WebView2 COM/STA 主线程死锁导致白屏。
 #[tauri::command]
-async fn open_douyin_login_window(app: AppHandle) -> Result<(), String> {
+async fn open_douyin_login_window(
+    app: AppHandle,
+    lock_state: State<'_, DesktopLockState>,
+) -> Result<(), String> {
+    ensure_desktop_unlocked(&lock_state)?;
     ensure_douyin_login_window(&app, "https://www.douyin.com/", false).await
 }
 
 /// 打开（或直接导航到）抖音「我的 -> 作品 -> 私密作品」页面，并自动尝试切到「私密作品」子标签
 #[tauri::command]
-async fn open_douyin_private_page(app: AppHandle) -> Result<(), String> {
+async fn open_douyin_private_page(
+    app: AppHandle,
+    lock_state: State<'_, DesktopLockState>,
+) -> Result<(), String> {
+    ensure_desktop_unlocked(&lock_state)?;
     if let Some(existing) = app.get_webview_window("douyin-login") {
         let _ = existing.unminimize();
         let _ = existing.set_focus();
@@ -559,7 +681,11 @@ async fn open_douyin_private_page(app: AppHandle) -> Result<(), String> {
 
 /// 从已打开的抖音内置窗口提取当前页面已加载的作品列表（DOM + React Fiber + 被动滚动缓存）
 #[tauri::command]
-async fn extract_videos_from_login_window(app: AppHandle) -> Result<ExtractResult, String> {
+async fn extract_videos_from_login_window(
+    app: AppHandle,
+    lock_state: State<'_, DesktopLockState>,
+) -> Result<ExtractResult, String> {
+    ensure_desktop_unlocked(&lock_state)?;
     let login_webview = app
         .get_webview("douyin-login")
         .ok_or_else(|| "请先点击「打开抖音私密页」并在窗口中打开你的私密作品列表".to_string())?;
@@ -606,9 +732,11 @@ async fn extract_videos_from_login_window(app: AppHandle) -> Result<ExtractResul
 #[tauri::command]
 async fn download_cover(
     app: AppHandle,
+    lock_state: State<'_, DesktopLockState>,
     aweme_id: String,
     cover_url: String,
 ) -> Result<String, String> {
+    ensure_desktop_unlocked(&lock_state)?;
     let (_, _, covers_dir, _) = ensure_app_dirs(&app)?;
     let client = build_cover_http_client()?;
     let (rel_path, _) = download_single_cover(&client, &covers_dir, &aweme_id, &cover_url).await?;
@@ -619,8 +747,10 @@ async fn download_cover(
 #[tauri::command]
 async fn download_covers_batch(
     app: AppHandle,
+    lock_state: State<'_, DesktopLockState>,
     items: Vec<CoverTask>,
 ) -> Result<CoverBatchResult, String> {
+    ensure_desktop_unlocked(&lock_state)?;
     let (_, _, covers_dir, _) = ensure_app_dirs(&app)?;
     let total = items.len();
     if total == 0 {
@@ -692,25 +822,80 @@ async fn download_covers_batch(
     })
 }
 
-/// 删除单条作品的本地封面缓存（供后续作品清理使用）
+fn evict_resolver_js_cache(app: &AppHandle, ids: &[String]) {
+    if ids.is_empty() {
+        return;
+    }
+    if let Some(existing) = app.get_webview_window("douyin-resolver") {
+        if let Ok(ids_json) = serde_json::to_string(ids) {
+            let js = format!(
+                "try{{if(window.__DPF_RESOLVED_MAP__){{for(const id of {ids_json}){{delete window.__DPF_RESOLVED_MAP__[id];}}}}}}catch(_){{}}"
+            );
+            let _ = existing.eval(&js);
+        }
+    }
+}
+
+/// 删除单条作品的本地封面缓存（并清理后台解析器与本地流代理缓存）
 #[tauri::command]
-fn delete_video_cover(app: AppHandle, aweme_id: String) -> Result<(), String> {
+fn delete_video_cover(
+    app: AppHandle,
+    lock_state: State<'_, DesktopLockState>,
+    resolver: State<'_, ResolverState>,
+    proxy: State<'_, MediaProxyState>,
+    aweme_id: String,
+) -> Result<(), String> {
+    ensure_desktop_unlocked(&lock_state)?;
     let (_, _, covers_dir, _) = ensure_app_dirs(&app)?;
     let clean_id = sanitize_aweme_id(&aweme_id)?;
     let dest = covers_dir.join(format!("{clean_id}.jpg"));
     if dest.exists() {
         fs::remove_file(&dest).map_err(|e| format!("删除本地封面失败: {e}"))?;
     }
+    let ids = vec![clean_id];
+    resolver.evict_cache(&ids);
+    proxy.evict_aweme_ids(&ids);
+    evict_resolver_js_cache(&app, &ids);
     Ok(())
+}
+
+/// 批量删除作品的本地封面缓存与内存解析器/代理缓存
+#[tauri::command]
+fn delete_videos_assets(
+    app: AppHandle,
+    lock_state: State<'_, DesktopLockState>,
+    resolver: State<'_, ResolverState>,
+    proxy: State<'_, MediaProxyState>,
+    aweme_ids: Vec<String>,
+) -> Result<usize, String> {
+    ensure_desktop_unlocked(&lock_state)?;
+    let (_, _, covers_dir, _) = ensure_app_dirs(&app)?;
+    let mut cleaned = Vec::with_capacity(aweme_ids.len());
+    let mut removed_covers = 0usize;
+    for raw_id in aweme_ids {
+        if let Ok(clean_id) = sanitize_aweme_id(&raw_id) {
+            let dest = covers_dir.join(format!("{clean_id}.jpg"));
+            if dest.exists() && fs::remove_file(&dest).is_ok() {
+                removed_covers += 1;
+            }
+            cleaned.push(clean_id);
+        }
+    }
+    resolver.evict_cache(&cleaned);
+    proxy.evict_aweme_ids(&cleaned);
+    evict_resolver_js_cache(&app, &cleaned);
+    Ok(removed_covers)
 }
 
 /// 使用同一份持久化登录态打开指定私密视频进行独立窗口播放（向后兼容 M1 入口）
 #[tauri::command]
 async fn open_video_window(
     app: AppHandle,
+    lock_state: State<'_, DesktopLockState>,
     aweme_id: String,
     title: String,
 ) -> Result<(), String> {
+    ensure_desktop_unlocked(&lock_state)?;
     let (_, _, _, profile_dir) = ensure_app_dirs(&app)?;
     let clean_id = sanitize_aweme_id(&aweme_id)?;
     let video_url_str = format!("https://www.douyin.com/video/{}", clean_id);
@@ -747,6 +932,7 @@ async fn open_video_window(
 #[tauri::command]
 async fn mount_feed_player(
     app: AppHandle,
+    lock_state: State<'_, DesktopLockState>,
     state: State<'_, EmbedPlayerState>,
     aweme_id: String,
     x: f64,
@@ -756,6 +942,7 @@ async fn mount_feed_player(
     loop_single: bool,
     muted: bool,
 ) -> Result<(), String> {
+    ensure_desktop_unlocked(&lock_state)?;
     let clean_id = sanitize_aweme_id(&aweme_id)?;
     let (_, _, _, profile_dir) = ensure_app_dirs(&app)?;
     let video_url_str = format!("https://www.douyin.com/video/{}", clean_id);
@@ -854,11 +1041,13 @@ async fn mount_feed_player(
 #[tauri::command]
 async fn update_feed_player_bounds(
     app: AppHandle,
+    lock_state: State<'_, DesktopLockState>,
     x: f64,
     y: f64,
     width: f64,
     height: f64,
 ) -> Result<(), String> {
+    ensure_desktop_unlocked(&lock_state)?;
     if let Some(webview) = app.get_webview("douyin-embed") {
         let _ = webview.set_position(LogicalPosition::new(x.max(0.0), y.max(0.0)));
         let _ = webview.set_size(LogicalSize::new(width.max(120.0), height.max(180.0)));
@@ -870,8 +1059,10 @@ async fn update_feed_player_bounds(
 #[tauri::command]
 async fn hide_feed_player(
     app: AppHandle,
+    lock_state: State<'_, DesktopLockState>,
     state: State<'_, EmbedPlayerState>,
 ) -> Result<(), String> {
+    ensure_desktop_unlocked(&lock_state)?;
     if let Ok(mut guard) = state.0.lock() {
         guard.visible = false;
     }
@@ -886,10 +1077,12 @@ async fn hide_feed_player(
 #[tauri::command]
 async fn set_feed_player_options(
     app: AppHandle,
+    lock_state: State<'_, DesktopLockState>,
     state: State<'_, EmbedPlayerState>,
     loop_single: bool,
     muted: bool,
 ) -> Result<(), String> {
+    ensure_desktop_unlocked(&lock_state)?;
     if let Ok(mut guard) = state.0.lock() {
         guard.loop_single = loop_single;
         guard.muted = muted;
@@ -906,7 +1099,11 @@ async fn set_feed_player_options(
 
 /// 切换内嵌播放器暂停 / 播放
 #[tauri::command]
-async fn toggle_feed_player_play(app: AppHandle) -> Result<(), String> {
+async fn toggle_feed_player_play(
+    app: AppHandle,
+    lock_state: State<'_, DesktopLockState>,
+) -> Result<(), String> {
+    ensure_desktop_unlocked(&lock_state)?;
     if let Some(webview) = app.get_webview("douyin-embed") {
         let _ = webview.eval("window.__DPF_TOGGLE_PLAY__ && window.__DPF_TOGGLE_PLAY__();");
     }
@@ -917,8 +1114,10 @@ async fn toggle_feed_player_play(app: AppHandle) -> Result<(), String> {
 #[tauri::command]
 async fn reload_feed_player(
     app: AppHandle,
+    lock_state: State<'_, DesktopLockState>,
     state: State<'_, EmbedPlayerState>,
 ) -> Result<(), String> {
+    ensure_desktop_unlocked(&lock_state)?;
     let aweme_id = {
         let guard = state.0.lock().map_err(|_| "播放器状态锁异常".to_string())?;
         guard.current_aweme_id.clone()
@@ -987,18 +1186,41 @@ async fn resolve_raw_media(
     resolver: &ResolverState,
     clean_id: &str,
     force_refresh: bool,
+    is_background: bool,
 ) -> Result<ResolvedMediaRaw, String> {
-    if !force_refresh {
-        if let Ok(guard) = resolver.cache.lock() {
-            if let Some((cached, ts)) = guard.get(clean_id) {
-                if ts.elapsed() < RESOLVER_CACHE_TTL {
-                    return Ok(cached.clone());
-                }
+    if force_refresh {
+        if let Ok(mut guard) = resolver.cache.lock() {
+            guard.remove(clean_id);
+        }
+    } else if let Ok(guard) = resolver.cache.lock() {
+        if let Some((cached, ts)) = guard.get(clean_id) {
+            if ts.elapsed() < RESOLVER_CACHE_TTL {
+                return Ok(cached.clone());
             }
         }
     }
 
+    if is_background && resolver.foreground_waiting.load(Ordering::SeqCst) > 0 {
+        return Err("后台预取已让位于前景播放".to_string());
+    }
+
+    let _fg_guard = if !is_background {
+        let g = ForegroundGuard::acquire(&resolver.foreground_waiting);
+        if let Ok(mut cancel_guard) = resolver.bg_cancel.lock() {
+            if let Some(cancel_tx) = cancel_guard.take() {
+                let _ = cancel_tx.send(());
+            }
+        }
+        Some(g)
+    } else {
+        None
+    };
+
     let _nav_guard = resolver.nav_lock.lock().await;
+
+    if is_background && resolver.foreground_waiting.load(Ordering::SeqCst) > 0 {
+        return Err("后台预取已让位于前景播放".to_string());
+    }
 
     // 拿到串行锁后再复查一次缓存，避免重复解析
     if !force_refresh {
@@ -1010,6 +1232,16 @@ async fn resolve_raw_media(
             }
         }
     }
+
+    let mut bg_cancel_rx = if is_background {
+        let (ctx, crx) = tokio::sync::oneshot::channel::<()>();
+        if let Ok(mut cancel_guard) = resolver.bg_cancel.lock() {
+            *cancel_guard = Some(ctx);
+        }
+        Some(crx)
+    } else {
+        None
+    };
 
     let (_, _, _, profile_dir) = ensure_app_dirs(app)?;
     let url = Url::parse(&format!("https://www.douyin.com/video/{}", clean_id))
@@ -1057,18 +1289,41 @@ async fn resolve_raw_media(
             .map_err(|e| format!("创建后台解析器失败: {e}"))?;
     }
 
-    let deadline = Instant::now() + Duration::from_secs(12);
+    let total_wait = if is_background {
+        Duration::from_secs(8)
+    } else {
+        Duration::from_secs(12)
+    };
+    let deadline = Instant::now() + total_wait;
     let mut found: Option<ResolvedMediaRaw> = None;
 
     while Instant::now() < deadline {
+        if is_background && resolver.foreground_waiting.load(Ordering::SeqCst) > 0 {
+            break;
+        }
         let remaining = deadline.saturating_duration_since(Instant::now());
         let step = remaining.min(Duration::from_millis(450));
 
-        let (signaled, rx_completed) = match tokio::time::timeout(step, &mut rx).await {
-            Ok(Ok(())) => (true, true),
-            Ok(Err(_)) => (false, true),
-            Err(_) => (false, false),
+        let (signaled, rx_completed, preempted) = if let Some(ref mut crx) = bg_cancel_rx {
+            tokio::select! {
+                _ = crx => (false, false, true),
+                res = tokio::time::timeout(step, &mut rx) => match res {
+                    Ok(Ok(())) => (true, true, false),
+                    Ok(Err(_)) => (false, true, false),
+                    Err(_) => (false, false, false),
+                }
+            }
+        } else {
+            match tokio::time::timeout(step, &mut rx).await {
+                Ok(Ok(())) => (true, true, false),
+                Ok(Err(_)) => (false, true, false),
+                Err(_) => (false, false, false),
+            }
         };
+
+        if preempted {
+            break;
+        }
 
         if rx_completed {
             let (_tx2, rx2) = tokio::sync::oneshot::channel();
@@ -1092,6 +1347,11 @@ async fn resolve_raw_media(
     if let Ok(mut w) = resolver.waiters.lock() {
         w.remove(clean_id);
     }
+    if is_background {
+        if let Ok(mut cancel_guard) = resolver.bg_cancel.lock() {
+            cancel_guard.take();
+        }
+    }
 
     let resolved = found.ok_or_else(|| {
         "未能解析到该私密作品的视频流（可能抖音登录态已过期，请点击右上角「登录抖音」重新扫码，或点击「独立窗口」查看）".to_string()
@@ -1112,7 +1372,10 @@ fn collect_douyin_cookie_header(app: &AppHandle) -> Option<String> {
     let mut pairs: HashMap<String, String> = HashMap::new();
     for raw_url in [
         "https://www.douyin.com/",
+        "https://douyin.com/",
         "https://video-web-cn.douyin.com/",
+        "https://www.iesdouyin.com/",
+        "https://iesdouyin.com/",
     ] {
         if let Ok(u) = Url::parse(raw_url) {
             if let Ok(cookies) = webview.cookies_for_url(u) {
@@ -1141,11 +1404,12 @@ async fn wrap_with_proxy(
     raw: ResolvedMediaRaw,
 ) -> Result<ResolvedMediaResponse, String> {
     let cookie_header = collect_douyin_cookie_header(app);
+    let aweme_tag = Some(raw.aweme_id.clone());
 
     let stream_url = if !raw.video_urls.is_empty() {
         Some(
             proxy
-                .register(raw.video_urls, "video/mp4", cookie_header.clone())
+                .register(aweme_tag.clone(), raw.video_urls, "video/mp4", cookie_header.clone())
                 .await?,
         )
     } else {
@@ -1156,7 +1420,7 @@ async fn wrap_with_proxy(
     for img_url in raw.image_urls {
         proxied_images.push(
             proxy
-                .register(vec![img_url], "image/jpeg", cookie_header.clone())
+                .register(aweme_tag.clone(), vec![img_url], "image/jpeg", cookie_header.clone())
                 .await?,
         );
     }
@@ -1164,7 +1428,7 @@ async fn wrap_with_proxy(
     let audio_url = if !raw.audio_urls.is_empty() {
         Some(
             proxy
-                .register(raw.audio_urls, "audio/mpeg", cookie_header)
+                .register(aweme_tag, raw.audio_urls, "audio/mpeg", cookie_header)
                 .await?,
         )
     } else {
@@ -1189,25 +1453,36 @@ async fn wrap_with_proxy(
 #[tauri::command]
 async fn resolve_video_media(
     app: AppHandle,
+    lock_state: State<'_, DesktopLockState>,
     resolver: State<'_, ResolverState>,
     proxy: State<'_, MediaProxyState>,
     aweme_id: String,
     force_refresh: Option<bool>,
 ) -> Result<ResolvedMediaResponse, String> {
+    ensure_desktop_unlocked(&lock_state)?;
     let clean_id = sanitize_aweme_id(&aweme_id)?;
-    let raw = resolve_raw_media(&app, &resolver, &clean_id, force_refresh.unwrap_or(false)).await?;
+    let raw = resolve_raw_media(
+        &app,
+        &resolver,
+        &clean_id,
+        force_refresh.unwrap_or(false),
+        false,
+    )
+    .await?;
     wrap_with_proxy(&app, &proxy, raw).await
 }
 
-/// 在后台静默预解析下一条视频，让用户上下切换时秒开无等待
+/// 在后台静默预解析下一条视频，让用户上下切换时秒开无等待（前景点播时自动抢占让位）
 #[tauri::command]
 async fn prefetch_video_media(
     app: AppHandle,
+    lock_state: State<'_, DesktopLockState>,
     resolver: State<'_, ResolverState>,
     aweme_id: String,
 ) -> Result<(), String> {
+    ensure_desktop_unlocked(&lock_state)?;
     let clean_id = sanitize_aweme_id(&aweme_id)?;
-    let _ = resolve_raw_media(&app, &resolver, &clean_id, false).await;
+    let _ = resolve_raw_media(&app, &resolver, &clean_id, false, true).await;
     Ok(())
 }
 
@@ -1248,14 +1523,7 @@ async fn set_window_mode(
         _ => "gallery",
     };
     if target_mode != "lock" {
-        let is_unlocked = lock_state
-            .0
-            .lock()
-            .map(|g| g.unlocked)
-            .unwrap_or(false);
-        if !is_unlocked {
-            return Ok(());
-        }
+        ensure_desktop_unlocked(&lock_state)?;
     }
     let win = app
         .get_webview_window("main")
@@ -1440,12 +1708,15 @@ pub fn run() {
             save_videos,
             load_categories,
             save_categories,
+            load_app_state,
+            save_app_state,
             open_douyin_login_window,
             open_douyin_private_page,
             extract_videos_from_login_window,
             download_cover,
             download_covers_batch,
             delete_video_cover,
+            delete_videos_assets,
             open_video_window,
             mount_feed_player,
             update_feed_player_bounds,

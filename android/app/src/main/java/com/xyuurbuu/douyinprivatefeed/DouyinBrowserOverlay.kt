@@ -278,6 +278,7 @@ class DouyinBrowserOverlay(
         bottomBar.visibility = View.VISIBLE
         titleView.text = "登录抖音（登录态持久保存）"
         val wv = ensureWebView()
+        wv.onResume()
         rootView.visibility = View.VISIBLE
         if (wv.url.isNullOrBlank() || wv.url == "about:blank") {
             wv.loadUrl("https://www.douyin.com/")
@@ -289,6 +290,7 @@ class DouyinBrowserOverlay(
         bottomBar.visibility = View.VISIBLE
         titleView.text = "抖音私密作品页"
         val wv = ensureWebView()
+        wv.onResume()
         rootView.visibility = View.VISIBLE
         val current = wv.url.orEmpty()
         if (current.contains("douyin.com/user/self")) {
@@ -306,6 +308,7 @@ class DouyinBrowserOverlay(
         bottomBar.visibility = View.GONE
         titleView.text = title.ifBlank { "抖音原页 $awemeId" }
         val wv = ensureWebView()
+        wv.onResume()
         rootView.visibility = View.VISIBLE
         wv.loadUrl("https://www.douyin.com/video/$awemeId")
     }
@@ -321,13 +324,23 @@ class DouyinBrowserOverlay(
         return true
     }
 
+    fun pauseMedia() {
+        val wv = webView ?: return
+        wv.evaluateJavascript(
+            "try{document.querySelectorAll('video,audio').forEach(function(m){m.pause();});}catch(_){}",
+            null
+        )
+        wv.onPause()
+    }
+
+    fun resumeMedia() {
+        webView?.onResume()
+    }
+
     fun hide() {
         if (rootView.visibility != View.GONE) {
             rootView.visibility = View.GONE
-            webView?.evaluateJavascript(
-                "try{document.querySelectorAll('video,audio').forEach(function(m){m.pause();});}catch(_){}",
-                null
-            )
+            pauseMedia()
             CookieManager.getInstance().flush()
             onClosed()
         }

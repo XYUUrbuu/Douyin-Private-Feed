@@ -33,6 +33,7 @@ import {
   SkipForward,
   Smartphone,
   Tag,
+  Trash2,
   Unlock,
   Volume2,
   VolumeX,
@@ -90,6 +91,7 @@ interface FeedViewProps {
   ) => void;
   onRecordView: (awemeId: string) => void;
   onOpenPlayerWindow: (video: VideoItem) => void;
+  onRequestDeleteVideo: (awemeId: string) => void;
   onNotify: (message: string, type?: "info" | "error") => void;
   backHandlerRef?: React.MutableRefObject<(() => boolean) | null>;
 }
@@ -130,6 +132,7 @@ export const FeedView: React.FC<FeedViewProps> = ({
   onUpdateVideo,
   onRecordView,
   onOpenPlayerWindow,
+  onRequestDeleteVideo,
   onNotify,
   backHandlerRef,
 }) => {
@@ -139,6 +142,8 @@ export const FeedView: React.FC<FeedViewProps> = ({
   const [landscapeLocked, setLandscapeLocked] = useState(false);
   const [lockBtnVisible, setLockBtnVisible] = useState(false);
   const lockTimerRef = useRef<number | null>(null);
+  // D5：记录用户主动暂停意图，避免暂停后拖动进度条或快进快退触发 onCanPlay 强行恢复播放
+  const userPausedRef = useRef(false);
 
   const isMobileLandscape = onAndroid && mobileLandscape;
   const isTheater = playerMode === "theater" && !onAndroid;
@@ -371,6 +376,13 @@ export const FeedView: React.FC<FeedViewProps> = ({
     },
     [onAndroid, mobileLandscape]
   );
+
+  // D11：从安卓横屏跳转二级弹窗或内置抖音浏览器前，自动先恢复竖屏
+  const exitLandscapeIfNeeded = useCallback(() => {
+    if (onAndroid && mobileLandscape) {
+      toggleMobileLandscape(false);
+    }
+  }, [onAndroid, mobileLandscape, toggleMobileLandscape]);
 
   const toggleLandscapeLock = useCallback(() => {
     const next = !landscapeLocked;
@@ -657,6 +669,7 @@ export const FeedView: React.FC<FeedViewProps> = ({
     const targetId = currentVideo.aweme_id;
     const syncHit = getSyncCachedVideoMedia(targetId);
     retryCountRef.current = 0;
+    userPausedRef.current = false;
     rawMediaDimsRef.current = null;
     const savedRot = ((currentVideo.rotation ?? 0) % 360 + 360) % 360;
     rotationRef.current = savedRot;
@@ -709,6 +722,7 @@ export const FeedView: React.FC<FeedViewProps> = ({
   // Android 生命周期钩子：切后台自动暂停媒体，播放中保持屏幕常亮，退出播放自动恢复竖屏
   useEffect(() => {
     window.__DPF_PAUSE_MEDIA__ = () => {
+      userPausedRef.current = true;
       videoRef.current?.pause();
       audioRef.current?.pause();
     };
@@ -791,7 +805,7 @@ export const FeedView: React.FC<FeedViewProps> = ({
     if (v.readyState >= 2) {
       setVideoReady(true);
     }
-    if (!isObstructed && v.paused) {
+    if (!isObstructed && !userPausedRef.current && v.paused) {
       v.play().catch(() => {
         if (!v.muted) {
           setMuted(true);
@@ -853,8 +867,10 @@ export const FeedView: React.FC<FeedViewProps> = ({
     const v = videoRef.current;
     if (!v) return;
     if (v.paused) {
+      userPausedRef.current = false;
       v.play().catch(() => {});
     } else {
+      userPausedRef.current = true;
       v.pause();
     }
   }, [media?.media_type]);
@@ -1076,9 +1092,12 @@ export const FeedView: React.FC<FeedViewProps> = ({
     if (holdTimerRef.current) window.clearTimeout(holdTimerRef.current);
     holdTimerRef.current = window.setTimeout(() => {
       holdTimerRef.current = null;
+      const v = videoRef.current;
       if (
         gestureModeRef.current === "idle" &&
-        media?.media_type === "video"
+        media?.media_type === "video" &&
+        v &&
+        !v.paused
       ) {
         gestureModeRef.current = "hold_speed";
         holdAnchorYRef.current = lastPointerYRef.current;
@@ -1571,7 +1590,7 @@ export const FeedView: React.FC<FeedViewProps> = ({
                         return;
                       }
                       setVideoReady(true);
-                      if (!isObstructed && v.paused) {
+                      if (!isObstructed && !userPausedRef.current && v.paused) {
                         v.play().catch(() => {
                           if (!v.muted) {
                             setMuted(true);
@@ -1587,6 +1606,7 @@ export const FeedView: React.FC<FeedViewProps> = ({
                         e.currentTarget.pause();
                         return;
                       }
+                      userPausedRef.current = false;
                       setIsPlaying(true);
                       if (e.currentTarget.readyState >= 2) {
                         setVideoReady(true);
@@ -1764,7 +1784,10 @@ export const FeedView: React.FC<FeedViewProps> = ({
                       </button>
                       <button
                         type="button"
-                        onClick={onOpenLogin}
+                        onClick={() => {
+                          exitLandscapeIfNeeded();
+                          onOpenLogin();
+                        }}
                         className="inline-flex items-center gap-1.5 rounded-full bg-white/15 px-3.5 py-2 text-xs text-white transition hover:bg-white/25"
                       >
                         <LogIn className="h-3.5 w-3.5" />
@@ -1774,7 +1797,10 @@ export const FeedView: React.FC<FeedViewProps> = ({
                   )}
                   <button
                     type="button"
-                    onClick={() => onOpenPlayerWindow(currentVideo)}
+                    onClick={() => {
+                      exitLandscapeIfNeeded();
+                      onOpenPlayerWindow(currentVideo);
+                    }}
                     className="inline-flex items-center gap-1.5 rounded-full bg-white/15 px-3.5 py-2 text-xs text-white transition hover:bg-white/25"
                   >
                     <ExternalLink className="h-3.5 w-3.5" />
@@ -2668,6 +2694,7 @@ export const FeedView: React.FC<FeedViewProps> = ({
                         type="button"
                         onClick={() => {
                           setActiveSheet(null);
+                          exitLandscapeIfNeeded();
                           onOpenCategoryManager(null);
                         }}
                         className="text-[11px] font-medium text-dy-accent hover:underline"
@@ -2683,6 +2710,7 @@ export const FeedView: React.FC<FeedViewProps> = ({
                           type="button"
                           onClick={() => {
                             setActiveSheet(null);
+                            exitLandscapeIfNeeded();
                             onOpenCategoryManager(null);
                           }}
                           className="mt-3 inline-flex items-center gap-1 rounded-full bg-dy-accent px-4 py-1.5 text-xs font-medium text-white"
@@ -3008,12 +3036,26 @@ export const FeedView: React.FC<FeedViewProps> = ({
                       type="button"
                       onClick={() => {
                         setActiveSheet(null);
+                        exitLandscapeIfNeeded();
                         onOpenPlayerWindow(currentVideo);
                       }}
                       className="flex w-full items-center gap-2.5 rounded-xl bg-dy-card/80 px-3.5 py-2.5 text-xs text-white hover:bg-dy-card"
                     >
                       <ExternalLink className="h-4 w-4 text-dy-muted" />
                       {onAndroid ? "在内置浏览器打开原页" : "在独立抖音窗口打开原页"}
+                    </button>
+                    <div className="my-1 border-t border-white/[0.08]" />
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setActiveSheet(null);
+                        exitLandscapeIfNeeded();
+                        onRequestDeleteVideo(currentVideo.aweme_id);
+                      }}
+                      className="flex w-full items-center gap-2.5 rounded-xl bg-rose-500/12 px-3.5 py-2.5 text-xs font-medium text-rose-300 transition hover:bg-rose-500/20 hover:text-rose-200"
+                    >
+                      <Trash2 className="h-4 w-4" />
+                      从本地库删除
                     </button>
                   </div>
                 )}

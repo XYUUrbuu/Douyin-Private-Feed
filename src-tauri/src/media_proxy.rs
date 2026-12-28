@@ -8,6 +8,7 @@ use tokio::net::{TcpListener, TcpStream};
 const PROXY_USER_AGENT: &str = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36 Edg/131.0.0.0";
 
 struct ProxyEntry {
+    aweme_id: Option<String>,
     urls: Vec<String>,
     default_mime: String,
     cookie_header: Option<String>,
@@ -99,6 +100,7 @@ impl MediaProxyState {
 
     pub async fn register(
         &self,
+        aweme_id: Option<String>,
         urls: Vec<String>,
         default_mime: &str,
         cookie_header: Option<String>,
@@ -121,6 +123,7 @@ impl MediaProxyState {
             map.insert(
                 key.clone(),
                 ProxyEntry {
+                    aweme_id,
                     urls,
                     default_mime: default_mime.to_string(),
                     cookie_header,
@@ -132,6 +135,18 @@ impl MediaProxyState {
             "http://127.0.0.1:{port}/media/{}/{key}",
             self.inner.token
         ))
+    }
+
+    pub fn evict_aweme_ids(&self, ids: &[String]) {
+        if ids.is_empty() {
+            return;
+        }
+        if let Ok(mut map) = self.inner.entries.write() {
+            map.retain(|_, entry| match &entry.aweme_id {
+                Some(id) => !ids.iter().any(|target| target == id),
+                None => true,
+            });
+        }
     }
 }
 
@@ -213,7 +228,8 @@ async fn handle_connection(mut socket: TcpStream, inner: Arc<ProxyInner>) -> Res
 
     let mut upstream_resp: Option<reqwest::Response> = None;
     for url in &urls {
-        let host = url.split('/').nth(2).unwrap_or("unknown");
+        let host_raw = url.split('/').nth(2).unwrap_or("unknown");
+        let host = host_raw.split(':').next().unwrap_or(host_raw).to_ascii_lowercase();
         let mut req = inner
             .client
             .get(url)
@@ -221,7 +237,11 @@ async fn handle_connection(mut socket: TcpStream, inner: Arc<ProxyInner>) -> Res
             .header("Accept", "*/*");
 
         if let Some(ref cookie) = cookie_header {
-            if !cookie.is_empty() && host.ends_with("douyin.com") {
+            let is_douyin_host = host == "douyin.com"
+                || host.ends_with(".douyin.com")
+                || host == "iesdouyin.com"
+                || host.ends_with(".iesdouyin.com");
+            if !cookie.is_empty() && is_douyin_host {
                 req = req.header("Cookie", cookie);
             }
         }

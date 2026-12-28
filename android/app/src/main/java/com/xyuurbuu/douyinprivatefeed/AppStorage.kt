@@ -17,6 +17,7 @@ import okhttp3.Request
 import org.json.JSONArray
 import org.json.JSONObject
 import java.io.File
+import java.io.FileOutputStream
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicInteger
 
@@ -24,6 +25,7 @@ class AppStorage(private val context: Context) {
     val dataDir: File = context.filesDir
     val videosFile: File = File(dataDir, "videos.json")
     val categoriesFile: File = File(dataDir, "categories.json")
+    val appStateFile: File = File(dataDir, "app_state.json")
     val coversDir: File = File(dataDir, "covers").apply { mkdirs() }
 
     private val fileLock = Any()
@@ -118,6 +120,72 @@ class AppStorage(private val context: Context) {
         atomicWrite(categoriesFile, cleaned.toString(2))
     }
 
+    fun loadAppStateJson(): String = synchronized(fileLock) {
+        val state = if (!appStateFile.exists()) {
+            JSONObject().apply {
+                put("initialized", videosFile.exists())
+                put("deleted_ids", JSONArray())
+            }
+        } else {
+            val parsed = try {
+                JSONObject(appStateFile.readText(Charsets.UTF_8))
+            } catch (_: Exception) {
+                JSONObject()
+            }
+            val initialized = parsed.optBoolean("initialized", false) || videosFile.exists()
+            val rawDeleted = parsed.optJSONArray("deleted_ids") ?: JSONArray()
+            val cleanedDeleted = JSONArray()
+            val seen = HashSet<String>()
+            for (i in 0 until rawDeleted.length()) {
+                val id = rawDeleted.optString(i, "").trim()
+                if (id.isNotEmpty() && id.all { it in '0'..'9' } && seen.add(id)) {
+                    cleanedDeleted.put(id)
+                }
+            }
+            JSONObject().apply {
+                put("initialized", initialized)
+                put("deleted_ids", cleanedDeleted)
+            }
+        }
+        state.toString()
+    }
+
+    fun saveAppStateJson(stateObj: JSONObject) = synchronized(fileLock) {
+        val initialized = stateObj.optBoolean("initialized", false) || videosFile.exists()
+        val rawDeleted = stateObj.optJSONArray("deleted_ids") ?: JSONArray()
+        val cleanedDeleted = JSONArray()
+        val seen = HashSet<String>()
+        for (i in 0 until rawDeleted.length()) {
+            val id = rawDeleted.optString(i, "").trim()
+            if (id.isNotEmpty() && id.all { it in '0'..'9' } && seen.add(id)) {
+                cleanedDeleted.put(id)
+            }
+        }
+        val normalized = JSONObject().apply {
+            put("initialized", initialized)
+            put("deleted_ids", cleanedDeleted)
+        }
+        atomicWrite(appStateFile, normalized.toString(2))
+    }
+
+    fun deleteVideoCover(awemeId: String): Boolean = synchronized(fileLock) {
+        val cleanId = sanitizeAwemeId(awemeId)
+        val dest = File(coversDir, "$cleanId.jpg")
+        if (dest.exists()) dest.delete() else false
+    }
+
+    fun deleteVideoCovers(awemeIds: List<String>): Int = synchronized(fileLock) {
+        var removed = 0
+        for (rawId in awemeIds) {
+            val cleanId = runCatching { sanitizeAwemeId(rawId) }.getOrNull() ?: continue
+            val dest = File(coversDir, "$cleanId.jpg")
+            if (dest.exists() && dest.delete()) {
+                removed += 1
+            }
+        }
+        removed
+    }
+
     suspend fun downloadSingleCover(awemeId: String, coverUrl: String): Pair<String, Boolean> =
         withContext(Dispatchers.IO) {
             val cleanId = sanitizeAwemeId(awemeId)
@@ -147,13 +215,7 @@ class AppStorage(private val context: Context) {
                 if (bytes.size < 256) {
                     throw IllegalStateException("封面文件内容异常偏小")
                 }
-                val tmp = File(coversDir, "$cleanId.jpg.tmp")
-                tmp.writeBytes(bytes)
-                if (dest.exists()) dest.delete()
-                if (!tmp.renameTo(dest)) {
-                    dest.writeBytes(bytes)
-                    tmp.delete()
-                }
+                atomicWriteBytes(dest, bytes)
             }
             relPath to false
         }
@@ -251,14 +313,24 @@ class AppStorage(private val context: Context) {
         }
 
     private fun atomicWrite(target: File, content: String) {
+        atomicWriteBytes(target, content.toByteArray(Charsets.UTF_8))
+    }
+
+    private fun atomicWriteBytes(target: File, bytes: ByteArray) {
         target.parentFile?.mkdirs()
         val tmp = File(target.parentFile, "${target.name}.tmp")
-        tmp.writeText(content, Charsets.UTF_8)
-        if (target.exists()) {
-            target.delete()
+        FileOutputStream(tmp).use { fos ->
+            fos.write(bytes)
+            fos.flush()
+            runCatching { fos.fd.sync() }
         }
+        // POSIX 文件系统上 renameTo 可原子覆盖已有目标文件，绝不提前 delete() 制造丢库窗口
         if (!tmp.renameTo(target)) {
-            target.writeText(content, Charsets.UTF_8)
+            FileOutputStream(target).use { fos ->
+                fos.write(bytes)
+                fos.flush()
+                runCatching { fos.fd.sync() }
+            }
             tmp.delete()
         }
     }

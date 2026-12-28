@@ -12,6 +12,12 @@ import {
 
 const LOCAL_STORAGE_KEY = "douyin_private_feed_videos_v1";
 const LOCAL_CATEGORIES_KEY = "douyin_private_feed_categories_v1";
+const LOCAL_APP_STATE_KEY = "douyin_private_feed_app_state_v1";
+
+export interface AppStateData {
+  initialized: boolean;
+  deleted_ids: string[];
+}
 
 interface AndroidBridgeApi {
   invoke: (requestId: string, command: string, argsJson: string) => void;
@@ -240,6 +246,41 @@ export async function saveCategories(
     return;
   }
   localStorage.setItem(LOCAL_CATEGORIES_KEY, JSON.stringify(categories));
+}
+
+export async function loadAppState(): Promise<AppStateData> {
+  if (isTauriDesktop()) {
+    return await invoke<AppStateData>("load_app_state");
+  }
+  if (isAndroidApp()) {
+    return await invokeAndroid<AppStateData>("load_app_state");
+  }
+  const raw = localStorage.getItem(LOCAL_APP_STATE_KEY);
+  const hasVideos = localStorage.getItem(LOCAL_STORAGE_KEY) !== null;
+  if (!raw) {
+    return { initialized: hasVideos, deleted_ids: [] };
+  }
+  try {
+    const parsed = JSON.parse(raw) as Partial<AppStateData>;
+    return {
+      initialized: Boolean(parsed.initialized) || hasVideos,
+      deleted_ids: Array.isArray(parsed.deleted_ids) ? parsed.deleted_ids : [],
+    };
+  } catch {
+    return { initialized: hasVideos, deleted_ids: [] };
+  }
+}
+
+export async function saveAppState(state: AppStateData): Promise<void> {
+  if (isTauriDesktop()) {
+    await invoke("save_app_state", { state });
+    return;
+  }
+  if (isAndroidApp()) {
+    await invokeAndroid<void>("save_app_state", { state });
+    return;
+  }
+  localStorage.setItem(LOCAL_APP_STATE_KEY, JSON.stringify(state));
 }
 
 export async function getDataPaths(): Promise<DataPaths | null> {
@@ -482,6 +523,43 @@ function putSyncCachedVideoMedia(awemeId: string, data: ResolvedMedia) {
     const oldestKey = resolvedMediaCache.keys().next().value;
     if (oldestKey) resolvedMediaCache.delete(oldestKey);
   }
+}
+
+/** 清理前端内存中的已解析直链缓存 */
+export function evictResolvedMediaCache(awemeIds: string[]): void {
+  for (const id of awemeIds) {
+    if (id) resolvedMediaCache.delete(id);
+  }
+}
+
+/** 删除单条视频的本地封面缓存，并同步清理前端及原生解析器/流代理缓存 */
+export async function deleteVideoCover(awemeId: string): Promise<void> {
+  evictResolvedMediaCache([awemeId]);
+  if (isTauriDesktop()) {
+    await invoke("delete_video_cover", { awemeId });
+    return;
+  }
+  if (isAndroidApp()) {
+    await invokeAndroid<void>("delete_video_cover", { awemeId }, 10000);
+  }
+}
+
+/** 批量删除视频的本地封面缓存，并同步清理前端及原生解析器/流代理缓存 */
+export async function deleteVideosAssets(awemeIds: string[]): Promise<number> {
+  const unique = Array.from(new Set(awemeIds.filter(Boolean)));
+  if (unique.length === 0) return 0;
+  evictResolvedMediaCache(unique);
+  if (isTauriDesktop()) {
+    return await invoke<number>("delete_videos_assets", { awemeIds: unique });
+  }
+  if (isAndroidApp()) {
+    return await invokeAndroid<number>(
+      "delete_videos_assets",
+      { awemeIds: unique },
+      20000
+    );
+  }
+  return 0;
 }
 
 export async function resolveVideoMedia(
