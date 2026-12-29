@@ -1544,8 +1544,23 @@ pub const HEYBOX_SYNC_INIT_SCRIPT: &str = r#"
     if (!urlStr) return false;
     const s = String(urlStr).toLowerCase();
     if (!s.includes("xiaoheihe.cn")) return false;
-    // 排除社区公共推荐流/评论流/热榜，专注个人主页与创作者稿件接口
+    // 严格排除所有登录、扫码轮询、认证、验证码、风控上报以及社区公共推荐/评论/商城接口，绝不干扰登录流程
     const excluded = [
+      "/account/",
+      "/login",
+      "/logout",
+      "/auth",
+      "/oauth",
+      "/passport",
+      "/qr",
+      "/qrcode",
+      "/captcha",
+      "/verify",
+      "/sms",
+      "/send_code",
+      "/token",
+      "/data_report",
+      "/deviceprofile",
       "/comment/",
       "/hot/",
       "/recommend",
@@ -1557,7 +1572,6 @@ pub const HEYBOX_SYNC_INIT_SCRIPT: &str = r#"
     if (excluded.some((p) => s.includes(p))) return false;
     return (
       s.includes("/bbs/") ||
-      s.includes("/user/") ||
       s.includes("/creator/") ||
       s.includes("/link/") ||
       s.includes("/article/") ||
@@ -1572,7 +1586,8 @@ pub const HEYBOX_SYNC_INIT_SCRIPT: &str = r#"
       const resp = await origFetch.apply(this, args);
       try {
         const reqUrl = typeof args[0] === "string" ? args[0] : args[0]?.url || "";
-        if (shouldObserveUrl(reqUrl)) {
+        const ct = (resp && resp.headers && resp.headers.get("content-type")) || "";
+        if (shouldObserveUrl(reqUrl) && ct.toLowerCase().includes("json")) {
           resp
             .clone()
             .json()
@@ -1595,6 +1610,8 @@ pub const HEYBOX_SYNC_INIT_SCRIPT: &str = r#"
       if (shouldObserveUrl(this.__dpf_hb_url)) {
         this.addEventListener("load", function () {
           try {
+            const ct = (this.getResponseHeader && this.getResponseHeader("content-type")) || "";
+            if (!ct.toLowerCase().includes("json") && this.responseType !== "json") return;
             if (this.responseType === "" || this.responseType === "text") {
               walkPayload(JSON.parse(this.responseText), this.__dpf_hb_url, 0);
             } else if (this.responseType === "json" && this.response) {

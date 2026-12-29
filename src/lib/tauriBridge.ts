@@ -351,6 +351,15 @@ export async function getAccountStatus(): Promise<AccountStatus> {
   return { douyin_logged_in: false, heybox_logged_in: false };
 }
 
+export async function listenAccountStatusChanged(
+  handler: () => void
+): Promise<UnlistenFn> {
+  if (isTauriDesktop()) {
+    return await listen("account-status-changed", () => handler());
+  }
+  return () => {};
+}
+
 export async function openHeyboxLoginWindow(): Promise<void> {
   if (isTauriDesktop()) {
     await invoke("open_heybox_login_window");

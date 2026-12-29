@@ -572,7 +572,7 @@ export const ImportModal: React.FC<ImportModalProps> = ({
               {syncPlatform === "heybox" ? (
                 <ol className="mt-3 space-y-1 text-[11px] leading-relaxed text-dy-muted">
                   <li>
-                    • 点「打开小黑盒创作者中心」（或「个人主页」），使用小黑盒 App 扫码或验证码登录你的账号。
+                    • 点「打开小黑盒创作者中心」（或「个人主页」），使用手机号验证码 / 密码或小黑盒 App 扫码登录你的账号（官网首页中间的二维码为 App 下载码，请点右上角「登录」）。
                   </li>
                   <li>
                     • 切换到你的<span className="text-dy-text">「内容管理 / 我的视频」</span>并向下滚动加载出带有「仅自己可见」标记的视频（后台仅被动记录页面数据）。

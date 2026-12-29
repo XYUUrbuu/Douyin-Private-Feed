@@ -17,6 +17,7 @@ import {
   getDataPaths,
   isAndroidApp,
   isTauriDesktop,
+  listenAccountStatusChanged,
   listenAndroidBrowserClosed,
   listenAndroidExtractResult,
   listenAndroidWarmupProgress,
@@ -155,15 +156,28 @@ export default function App() {
       })
       .catch(() => {});
 
+    let focusTimer: number | null = null;
     const refreshAccounts = () => {
-      getAccountStatus()
-        .then((st) => {
-          if (!cancelled) setAccountStatus(st);
-        })
-        .catch(() => {});
+      if (focusTimer) window.clearTimeout(focusTimer);
+      focusTimer = window.setTimeout(() => {
+        focusTimer = null;
+        getAccountStatus()
+          .then((st) => {
+            if (!cancelled) setAccountStatus(st);
+          })
+          .catch(() => {});
+      }, 250);
     };
     refreshAccounts();
     window.addEventListener("focus", refreshAccounts);
+
+    let unlistenAccount: (() => void) | null = null;
+    listenAccountStatusChanged(() => {
+      if (!cancelled) refreshAccounts();
+    }).then((fn) => {
+      if (cancelled) fn();
+      else unlistenAccount = fn;
+    });
 
     Promise.all([
       loadVideos().catch(() => [] as VideoItem[]),
@@ -209,7 +223,9 @@ export default function App() {
 
     return () => {
       cancelled = true;
+      if (focusTimer) window.clearTimeout(focusTimer);
       window.removeEventListener("focus", refreshAccounts);
+      unlistenAccount?.();
     };
   }, [isDesktopUnlocked]);
 
@@ -1259,12 +1275,11 @@ export default function App() {
     const label = platform === "heybox" ? "小黑盒" : "抖音";
     task
       .then(() => {
-        showToast(`已打开内置${label}登录窗口，登录态将持久化保存`);
-        window.setTimeout(() => {
-          getAccountStatus()
-            .then((st) => setAccountStatus(st))
-            .catch(() => {});
-        }, 1200);
+        showToast(
+          platform === "heybox"
+            ? "已打开小黑盒登录窗口（支持验证码/密码或扫码登录，登录完直接关闭窗口即可）"
+            : "已打开内置抖音登录窗口，登录态将持久化保存"
+        );
       })
       .catch((err) => {
         console.error("Failed to open login window:", err);

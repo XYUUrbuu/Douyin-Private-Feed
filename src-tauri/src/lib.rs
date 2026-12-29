@@ -697,6 +697,7 @@ async fn ensure_douyin_login_window(app: &AppHandle, target_url: &str, force_nav
     WebviewWindowBuilder::new(app, "douyin-login", WebviewUrl::External(url))
         .title("登录抖音 / 私密作品页（登录态将持久保留）")
         .inner_size(1160.0, 780.0)
+        .user_agent(DOUYIN_USER_AGENT)
         .data_directory(profile_dir)
         .additional_browser_args(DOUYIN_WEBVIEW_ARGS)
         .initialization_script(scripts::DOUYIN_SYNC_INIT_SCRIPT)
@@ -809,8 +810,9 @@ async fn ensure_heybox_login_window(
     let profile_dir = ensure_heybox_profile_dir(app)?;
 
     WebviewWindowBuilder::new(app, "heybox-login", WebviewUrl::External(url))
-        .title("登录小黑盒 / 仅自己可见视频同步（登录态将持久保留）")
+        .title("登录小黑盒（登录成功后可直接关闭此窗口）")
         .inner_size(1180.0, 800.0)
+        .user_agent(DOUYIN_USER_AGENT)
         .data_directory(profile_dir)
         .additional_browser_args(DOUYIN_WEBVIEW_ARGS)
         .initialization_script(scripts::HEYBOX_SYNC_INIT_SCRIPT)
@@ -820,14 +822,14 @@ async fn ensure_heybox_login_window(
     Ok(())
 }
 
-/// 打开带有独立持久化 WebView2 目录的小黑盒登录窗口
+/// 打开带有独立持久化 WebView2 目录的小黑盒登录窗口（直达网页社区页，避免官网首页下载二维码误导）
 #[tauri::command]
 async fn open_heybox_login_window(
     app: AppHandle,
     lock_state: State<'_, DesktopLockState>,
 ) -> Result<(), String> {
     ensure_desktop_unlocked(&lock_state)?;
-    ensure_heybox_login_window(&app, "https://www.xiaoheihe.cn/", false).await
+    ensure_heybox_login_window(&app, "https://www.xiaoheihe.cn/app/bbs/home", false).await
 }
 
 /// 打开小黑盒个人主页或创作者中心页面，便于查看并同步「仅自己可见」视频
@@ -903,9 +905,11 @@ fn has_profile_cookies(profile_dir: &Path) -> bool {
     })
 }
 
-/// 返回抖音 / 小黑盒当前持久化登录状态（优先检查活动 WebView Cookie，其次检测本地 profile Cookie 库）
+/// 返回抖音 / 小黑盒当前持久化登录状态。
+/// 重要：必须使用 `async fn` 并在后台线程带超时查询 WebView2 Cookie，
+/// 否则 Windows 下在同步命令（UI STA 主线程）中调用 `cookies_for_url` 会导致全窗口消息循环死锁（无法登录、窗口关不掉）。
 #[tauri::command]
-fn get_account_status(
+async fn get_account_status(
     app: AppHandle,
     lock_state: State<'_, DesktopLockState>,
 ) -> Result<AccountStatus, String> {
@@ -913,7 +917,22 @@ fn get_account_status(
     let (data_dir, _, _, douyin_profile) = ensure_app_dirs(&app)?;
     let heybox_profile = data_dir.join("heybox_webview_profile");
 
-    let douyin_cookie = collect_douyin_cookie_header(&app);
+    let app_clone = app.clone();
+    let cookie_probe = tokio::time::timeout(
+        Duration::from_millis(1500),
+        tokio::task::spawn_blocking(move || {
+            (
+                collect_douyin_cookie_header(&app_clone),
+                collect_heybox_cookie_header(&app_clone),
+            )
+        }),
+    )
+    .await
+    .ok()
+    .and_then(|res| res.ok());
+
+    let (douyin_cookie, heybox_cookie) = cookie_probe.unwrap_or((None, None));
+
     let douyin_logged_in = match douyin_cookie {
         Some(ref raw) => {
             raw.contains("sessionid=")
@@ -925,7 +944,6 @@ fn get_account_status(
         None => has_profile_cookies(&douyin_profile),
     };
 
-    let heybox_cookie = collect_heybox_cookie_header(&app);
     let heybox_logged_in = match heybox_cookie {
         Some(ref raw) => {
             raw.contains("x_xhh_tokenid=")
@@ -933,7 +951,6 @@ fn get_account_status(
                 || raw.contains("pkey=")
                 || raw.contains("heybox_id=")
                 || raw.contains("session")
-                || raw.len() > 60
         }
         None => has_profile_cookies(&heybox_profile),
     };
@@ -1056,7 +1073,7 @@ fn evict_resolver_js_cache(app: &AppHandle, ids: &[String]) {
 
 /// 删除单条作品的本地封面缓存（并清理后台解析器与本地流代理缓存）
 #[tauri::command]
-fn delete_video_cover(
+async fn delete_video_cover(
     app: AppHandle,
     lock_state: State<'_, DesktopLockState>,
     resolver: State<'_, ResolverState>,
@@ -1081,7 +1098,7 @@ fn delete_video_cover(
 
 /// 批量删除作品的本地封面缓存与内存解析器/代理缓存
 #[tauri::command]
-fn delete_videos_assets(
+async fn delete_videos_assets(
     app: AppHandle,
     lock_state: State<'_, DesktopLockState>,
     resolver: State<'_, ResolverState>,
@@ -1165,6 +1182,7 @@ async fn open_video_window(
     WebviewWindowBuilder::new(&app, win_label, WebviewUrl::External(url))
         .title(window_title)
         .inner_size(win_w, win_h)
+        .user_agent(DOUYIN_USER_AGENT)
         .data_directory(profile_dir)
         .additional_browser_args(DOUYIN_WEBVIEW_ARGS)
         .build()
@@ -1541,6 +1559,7 @@ async fn resolve_raw_media(
             .inner_size(960.0, 720.0)
             .visible(false)
             .skip_taskbar(true)
+            .user_agent(DOUYIN_USER_AGENT)
             .data_directory(profile_dir)
             .additional_browser_args(DOUYIN_WEBVIEW_ARGS)
             .initialization_script(init_script)
@@ -2064,6 +2083,10 @@ pub fn run() {
                 )
             {
                 window.app_handle().exit(0);
+            } else if matches!(window.label(), "douyin-login" | "heybox-login")
+                && matches!(event, tauri::WindowEvent::Destroyed)
+            {
+                let _ = window.app_handle().emit("account-status-changed", ());
             }
         })
         .invoke_handler(tauri::generate_handler![
