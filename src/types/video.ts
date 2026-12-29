@@ -1,6 +1,14 @@
+export type VideoPlatform = "douyin" | "heybox";
+
+export type PlatformFilter = "all" | VideoPlatform;
+
 export interface VideoItem {
-  /** 抖音视频唯一 ID，用于拼出 https://www.douyin.com/video/{aweme_id} */
+  /** 作品唯一主键：抖音为 15-22 位数字 aweme_id；小黑盒为 heybox_{link_id} */
   aweme_id: string;
+  /** 来源平台（缺省按 douyin 处理，完全兼容历史数据） */
+  platform?: VideoPlatform;
+  /** 原帖链接（可选，小黑盒等来源优先用于打开原页） */
+  source_url?: string;
   /** 视频标题/文案 */
   title: string;
   /** 远程封面图 URL（可能随时间过期，仅作首次抓取来源） */
@@ -363,10 +371,14 @@ export interface DataPaths {
 
 export interface ExtractedVideo {
   aweme_id: string;
+  platform?: VideoPlatform;
   title: string;
   cover_url?: string | null;
   created_at?: string | null;
   source?: string | null;
+  is_private?: boolean | null;
+  has_video?: boolean | null;
+  source_url?: string | null;
 }
 
 export interface ExtractResult {
@@ -403,6 +415,27 @@ export interface CoverProgressEvent {
   ok: boolean;
 }
 
+export function getVideoPlatform(
+  video: Pick<VideoItem, "aweme_id" | "platform">
+): VideoPlatform {
+  if (video.platform === "heybox" || video.aweme_id.startsWith("heybox_")) {
+    return "heybox";
+  }
+  return "douyin";
+}
+
+export function getRawSourceId(awemeId: string): string {
+  return awemeId.startsWith("heybox_") ? awemeId.slice("heybox_".length) : awemeId;
+}
+
+export function getPlatformLabel(platform: VideoPlatform): string {
+  return platform === "heybox" ? "小黑盒" : "抖音";
+}
+
+export function isValidVideoId(id: string): boolean {
+  return /^\d{15,22}$/.test(id) || /^heybox_[0-9a-zA-Z]{4,32}$/.test(id);
+}
+
 /** 从抖音分享文案或链接中提取 15-22 位数字视频 ID */
 export function extractAwemeId(input: string): string | null {
   const trimmed = input.trim();
@@ -417,6 +450,76 @@ export function extractAwemeId(input: string): string | null {
   return match ? match[1] : null;
 }
 
+export interface ParsedVideoReference {
+  platform: VideoPlatform;
+  aweme_id: string;
+  raw_id: string;
+  source_url?: string;
+}
+
+/** 智能识别单行文本中的抖音或小黑盒作品链接/ID */
+export function extractVideoReference(input: string): ParsedVideoReference | null {
+  const trimmed = input.trim();
+  if (!trimmed) return null;
+
+  // 1. 直接粘贴的 heybox_{id}
+  const directHeybox = trimmed.match(/^heybox_([0-9a-zA-Z]{4,32})$/);
+  if (directHeybox) {
+    const rawId = directHeybox[1];
+    return {
+      platform: "heybox",
+      aweme_id: `heybox_${rawId}`,
+      raw_id: rawId,
+      source_url: `https://www.xiaoheihe.cn/app/bbs/link/${rawId}`,
+    };
+  }
+
+  // 2. 小黑盒网页/App 分享链接（含 link_id= 或 /link/{id}）
+  const looksHeybox =
+    /xiaoheihe\.cn|heybox|小黑盒/i.test(trimmed) || /[?&]link_id=\d{5,18}/.test(trimmed);
+  if (looksHeybox) {
+    const m =
+      trimmed.match(/\/bbs\/(?:web\/)?link\/(\d{5,18})/) ||
+      trimmed.match(/\/app\/bbs\/link\/(\d{5,18})/) ||
+      trimmed.match(/[?&]link_id=(\d{5,18})/) ||
+      trimmed.match(/\/link\/(\d{5,18})/);
+    if (m) {
+      const rawId = m[1];
+      const urlMatch = trimmed.match(/https?:\/\/[^\s]+/);
+      return {
+        platform: "heybox",
+        aweme_id: `heybox_${rawId}`,
+        raw_id: rawId,
+        source_url: urlMatch ? urlMatch[0] : `https://www.xiaoheihe.cn/app/bbs/link/${rawId}`,
+      };
+    }
+  }
+
+  // 3. 抖音链接或 15-22 位纯数字 ID
+  const dyId = extractAwemeId(trimmed);
+  if (dyId) {
+    return {
+      platform: "douyin",
+      aweme_id: dyId,
+      raw_id: dyId,
+    };
+  }
+
+  return null;
+}
+
 export function getDouyinVideoUrl(awemeId: string): string {
   return `https://www.douyin.com/video/${awemeId}`;
+}
+
+export function getVideoSourceUrl(
+  video: Pick<VideoItem, "aweme_id" | "platform" | "source_url">
+): string {
+  if (getVideoPlatform(video) === "heybox") {
+    return (
+      video.source_url ||
+      `https://www.xiaoheihe.cn/app/bbs/link/${getRawSourceId(video.aweme_id)}`
+    );
+  }
+  return getDouyinVideoUrl(video.aweme_id);
 }

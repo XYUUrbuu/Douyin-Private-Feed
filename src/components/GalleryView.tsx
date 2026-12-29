@@ -32,7 +32,7 @@ import {
   Trash2,
   X,
 } from "lucide-react";
-import { resolveCoverSrc } from "../lib/tauriBridge";
+import { AccountStatus, isTauriDesktop, resolveCoverSrc } from "../lib/tauriBridge";
 import {
   CATEGORY_COLOR_PRESETS,
   CategoryColorKey,
@@ -42,13 +42,17 @@ import {
   getChildCategories,
   getDirectOnlyCategoryVideoSet,
   getEffectiveCategoryVideoSet,
+  getRawSourceId,
   getRootCategories,
   getVideoCategoryBadges,
+  getVideoPlatform,
   makeSubUncategorizedId,
   parseSubUncategorizedParentId,
+  PlatformFilter,
   SortMode,
   UNCATEGORIZED_ID,
   VideoItem,
+  VideoPlatform,
 } from "../types/video";
 
 interface GalleryViewProps {
@@ -62,6 +66,10 @@ interface GalleryViewProps {
   dataDir?: string | null;
   searchQuery: string;
   selectedTag: string | null;
+  platformFilter: PlatformFilter;
+  platformCounts: { all: number; douyin: number; heybox: number };
+  hasHeyboxVideos: boolean;
+  accountStatus?: AccountStatus;
   sortMode: SortMode;
   isDemoMode: boolean;
   missingCoverCount: number;
@@ -69,6 +77,7 @@ interface GalleryViewProps {
   onSearchChange: (q: string) => void;
   onSelectCategory: (categoryId: string | null) => void;
   onSelectTag: (tag: string | null) => void;
+  onPlatformFilterChange: (filter: PlatformFilter) => void;
   onSortChange: (mode: SortMode) => void;
   onSelectVideo: (index: number) => void;
   onToggleFavorite: (awemeId: string, e: React.MouseEvent) => void;
@@ -93,7 +102,7 @@ interface GalleryViewProps {
     createSubUnderParentId?: string | null
   ) => void;
   onOpenImport: () => void;
-  onOpenLogin: () => void;
+  onOpenLogin: (platform?: VideoPlatform) => void;
   onStartFeed: () => void;
   onCacheMissingCovers: () => void;
   backHandlerRef?: React.MutableRefObject<(() => boolean) | null>;
@@ -129,7 +138,7 @@ const CoverImage: React.FC<{
       >
         <Film className="mb-2 h-8 w-8 text-white/25 transition group-hover:scale-110 group-hover:text-white/50" />
         <span className="font-mono text-[10px] text-white/35">
-          ID: {video.aweme_id.slice(-6)}
+          ID: {getRawSourceId(video.aweme_id).slice(-6)}
         </span>
       </div>
     );
@@ -164,6 +173,10 @@ export const GalleryView: React.FC<GalleryViewProps> = ({
   dataDir,
   searchQuery,
   selectedTag,
+  platformFilter,
+  platformCounts,
+  hasHeyboxVideos,
+  accountStatus,
   sortMode,
   isDemoMode,
   missingCoverCount,
@@ -171,6 +184,7 @@ export const GalleryView: React.FC<GalleryViewProps> = ({
   onSearchChange,
   onSelectCategory,
   onSelectTag,
+  onPlatformFilterChange,
   onSortChange,
   onSelectVideo,
   onToggleFavorite,
@@ -271,6 +285,9 @@ export const GalleryView: React.FC<GalleryViewProps> = ({
     openUp: boolean;
   } | null>(null);
 
+  // 顶部「账号」下拉菜单（切换登录抖音 / 小黑盒）
+  const [accountMenuOpen, setAccountMenuOpen] = useState(false);
+
   const subCreateRef = useRef<HTMLFormElement | null>(null);
 
   useEffect(() => {
@@ -284,11 +301,12 @@ export const GalleryView: React.FC<GalleryViewProps> = ({
   }, [creatingSubParentId]);
 
   useEffect(() => {
-    if (!quickAssignMenu && !batchTargetMenuOpen && !sidebarActionMenu) return;
+    if (!quickAssignMenu && !batchTargetMenuOpen && !sidebarActionMenu && !accountMenuOpen) return;
     const close = () => {
       setQuickAssignMenu(null);
       setBatchTargetMenuOpen(false);
       setSidebarActionMenu(null);
+      setAccountMenuOpen(false);
     };
     const onKeyDown = (e: KeyboardEvent) => {
       if (e.key === "Escape") close();
@@ -299,16 +317,17 @@ export const GalleryView: React.FC<GalleryViewProps> = ({
       window.removeEventListener("click", close);
       window.removeEventListener("keydown", onKeyDown);
     };
-  }, [quickAssignMenu, batchTargetMenuOpen, sidebarActionMenu]);
+  }, [quickAssignMenu, batchTargetMenuOpen, sidebarActionMenu, accountMenuOpen]);
 
   // Android 返回键在画廊内的逐层收起逻辑（菜单 -> 手机抽屉 -> 批量模式）
   useEffect(() => {
     if (!backHandlerRef) return;
     backHandlerRef.current = () => {
-      if (quickAssignMenu || batchTargetMenuOpen || sidebarActionMenu) {
+      if (quickAssignMenu || batchTargetMenuOpen || sidebarActionMenu || accountMenuOpen) {
         setQuickAssignMenu(null);
         setBatchTargetMenuOpen(false);
         setSidebarActionMenu(null);
+        setAccountMenuOpen(false);
         return true;
       }
       if (
@@ -335,6 +354,7 @@ export const GalleryView: React.FC<GalleryViewProps> = ({
     quickAssignMenu,
     batchTargetMenuOpen,
     sidebarActionMenu,
+    accountMenuOpen,
     sidebarOpen,
     batchMode,
   ]);
@@ -660,8 +680,8 @@ export const GalleryView: React.FC<GalleryViewProps> = ({
 
             <button
               type="button"
-              onClick={onOpenLogin}
-              aria-label="登录抖音"
+              onClick={() => onOpenLogin("douyin")}
+              aria-label="账号登录"
               className="inline-flex h-8 items-center gap-1 rounded-lg border border-white/[0.08] bg-white/[0.04] px-2.5 text-[11px] text-dy-text"
             >
               <LogIn className="h-3.5 w-3.5 text-dy-accent" />
@@ -736,15 +756,92 @@ export const GalleryView: React.FC<GalleryViewProps> = ({
             {batchMode ? "退出批量" : "批量归类"}
           </button>
 
-          <button
-            type="button"
-            onClick={onOpenLogin}
-            className="hidden shrink-0 items-center gap-1.5 rounded-lg border border-white/[0.08] bg-white/[0.04] px-3 py-1.5 text-xs text-dy-text transition hover:bg-white/[0.08] md:inline-flex"
-            title="登录抖音以获取私密作品播放权限"
-          >
-            <LogIn className="h-3.5 w-3.5 text-dy-accent" />
-            登录抖音
-          </button>
+          {isTauriDesktop() ? (
+            <div className="relative hidden shrink-0 md:block">
+              <button
+                type="button"
+                onClick={(e) => {
+                  e.stopPropagation();
+                  setAccountMenuOpen((v) => !v);
+                }}
+                className={`inline-flex items-center gap-1.5 rounded-lg border px-3 py-1.5 text-xs text-dy-text transition ${
+                  accountMenuOpen
+                    ? "border-white/20 bg-white/[0.1] text-white"
+                    : "border-white/[0.08] bg-white/[0.04] hover:bg-white/[0.08]"
+                }`}
+                title="登录抖音或小黑盒账号以同步与播放仅自己可见视频"
+              >
+                <LogIn className="h-3.5 w-3.5 text-dy-accent" />
+                <span>账号</span>
+                <ChevronDown className="h-3 w-3 opacity-60" />
+              </button>
+
+              {accountMenuOpen && (
+                <div
+                  onClick={(e) => e.stopPropagation()}
+                  className="dpf-pop-in absolute right-0 top-10 z-50 w-48 rounded-xl border border-white/[0.12] bg-[#181B2A]/95 p-1.5 text-xs shadow-2xl backdrop-blur-xl"
+                >
+                  <div className="px-2.5 py-1 text-[10px] font-medium text-dy-muted">
+                    内置浏览器登录态（互不干扰）
+                  </div>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setAccountMenuOpen(false);
+                      onOpenLogin("douyin");
+                    }}
+                    className="flex w-full items-center justify-between rounded-lg px-2.5 py-2 text-left text-white/90 transition hover:bg-white/[0.08]"
+                  >
+                    <span className="flex items-center gap-2">
+                      <span
+                        className={`h-2 w-2 rounded-full ${
+                          accountStatus?.douyin_logged_in
+                            ? "bg-emerald-400 shadow-[0_0_6px_rgba(52,211,153,0.8)]"
+                            : "bg-white/25"
+                        }`}
+                      />
+                      <span>抖音账号</span>
+                    </span>
+                    <span className="text-[10px] text-dy-muted">
+                      {accountStatus?.douyin_logged_in ? "已登录" : "去登录"}
+                    </span>
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setAccountMenuOpen(false);
+                      onOpenLogin("heybox");
+                    }}
+                    className="flex w-full items-center justify-between rounded-lg px-2.5 py-2 text-left text-white/90 transition hover:bg-white/[0.08]"
+                  >
+                    <span className="flex items-center gap-2">
+                      <span
+                        className={`h-2 w-2 rounded-full ${
+                          accountStatus?.heybox_logged_in
+                            ? "bg-emerald-400 shadow-[0_0_6px_rgba(52,211,153,0.8)]"
+                            : "bg-white/25"
+                        }`}
+                      />
+                      <span>小黑盒账号</span>
+                    </span>
+                    <span className="text-[10px] text-dy-muted">
+                      {accountStatus?.heybox_logged_in ? "已登录" : "去登录"}
+                    </span>
+                  </button>
+                </div>
+              )}
+            </div>
+          ) : (
+            <button
+              type="button"
+              onClick={() => onOpenLogin("douyin")}
+              className="hidden shrink-0 items-center gap-1.5 rounded-lg border border-white/[0.08] bg-white/[0.04] px-3 py-1.5 text-xs text-dy-text transition hover:bg-white/[0.08] md:inline-flex"
+              title="登录抖音以获取私密作品播放权限"
+            >
+              <LogIn className="h-3.5 w-3.5 text-dy-accent" />
+              登录抖音
+            </button>
+          )}
 
           <button
             type="button"
@@ -1592,41 +1689,73 @@ export const GalleryView: React.FC<GalleryViewProps> = ({
               )}
             </div>
 
-            {/* 排序选项 */}
-            <div className="flex shrink-0 items-center gap-0.5 rounded-lg bg-white/[0.04] p-0.5 text-[11px] text-dy-muted">
-              {(
-                [
-                  { id: "newest", label: "最新" },
-                  { id: "oldest", label: "最早" },
-                  { id: "views", label: "常看" },
-                ] as const
-              ).map((opt) => (
+            {/* 来源筛选胶囊（含小黑盒作品时自动展现） + 排序选项 */}
+            <div className="flex flex-wrap items-center gap-2">
+              {(hasHeyboxVideos || platformFilter !== "all") && (
+                <div className="flex shrink-0 items-center gap-0.5 rounded-lg bg-white/[0.04] p-0.5 text-[11px] text-dy-muted">
+                  {(
+                    [
+                      { id: "all", label: "全部", count: platformCounts.all },
+                      { id: "douyin", label: "抖音", count: platformCounts.douyin },
+                      { id: "heybox", label: "小黑盒", count: platformCounts.heybox },
+                    ] as const
+                  ).map((opt) => (
+                    <button
+                      key={opt.id}
+                      type="button"
+                      onClick={() => onPlatformFilterChange(opt.id)}
+                      className={`inline-flex items-center gap-1 rounded-md px-2.5 py-1 transition ${
+                        platformFilter === opt.id
+                          ? opt.id === "heybox"
+                            ? "bg-[#4A78D6]/30 font-medium text-[#D6E4FF] ring-1 ring-[#6E9BF2]/40"
+                            : "bg-white/[0.13] font-medium text-white"
+                          : "hover:text-white"
+                      }`}
+                    >
+                      <span>{opt.label}</span>
+                      <span className="font-mono text-[10px] opacity-70">
+                        {opt.count}
+                      </span>
+                    </button>
+                  ))}
+                </div>
+              )}
+
+              <div className="flex shrink-0 items-center gap-0.5 rounded-lg bg-white/[0.04] p-0.5 text-[11px] text-dy-muted">
+                {(
+                  [
+                    { id: "newest", label: "最新" },
+                    { id: "oldest", label: "最早" },
+                    { id: "views", label: "常看" },
+                  ] as const
+                ).map((opt) => (
+                  <button
+                    key={opt.id}
+                    type="button"
+                    onClick={() => onSortChange(opt.id)}
+                    className={`rounded-md px-2.5 py-1 transition ${
+                      sortMode === opt.id
+                        ? "bg-white/[0.12] font-medium text-white"
+                        : "hover:text-white"
+                    }`}
+                  >
+                    {opt.label}
+                  </button>
+                ))}
                 <button
-                  key={opt.id}
                   type="button"
-                  onClick={() => onSortChange(opt.id)}
-                  className={`rounded-md px-2.5 py-1 transition ${
-                    sortMode === opt.id
+                  onClick={() => onSortChange("shuffle")}
+                  className={`inline-flex items-center gap-1 rounded-md px-2.5 py-1 transition ${
+                    sortMode === "shuffle"
                       ? "bg-white/[0.12] font-medium text-white"
                       : "hover:text-white"
                   }`}
+                  title="随机乱序"
                 >
-                  {opt.label}
+                  <Shuffle className="h-3 w-3" />
+                  随机
                 </button>
-              ))}
-              <button
-                type="button"
-                onClick={() => onSortChange("shuffle")}
-                className={`inline-flex items-center gap-1 rounded-md px-2.5 py-1 transition ${
-                  sortMode === "shuffle"
-                    ? "bg-white/[0.12] font-medium text-white"
-                    : "hover:text-white"
-                }`}
-                title="随机乱序"
-              >
-                <Shuffle className="h-3 w-3" />
-                随机
-              </button>
+              </div>
             </div>
           </div>
 
@@ -1683,6 +1812,7 @@ export const GalleryView: React.FC<GalleryViewProps> = ({
                       onSearchChange("");
                       onSelectCategory(null);
                       onSelectTag(null);
+                      onPlatformFilterChange("all");
                     }}
                     className="rounded-lg border border-white/10 bg-white/[0.05] px-3.5 py-1.5 text-xs text-dy-text hover:bg-white/[0.1]"
                   >
@@ -1823,6 +1953,21 @@ export const GalleryView: React.FC<GalleryViewProps> = ({
                             <span>{video.view_count}</span>
                           </button>
                         )}
+
+                        {/* 右下角低调来源微标（仅在混排「全部」且库内含小黑盒作品时出现） */}
+                        {!batchMode &&
+                          hasHeyboxVideos &&
+                          platformFilter === "all" && (
+                            <span
+                              className={`pointer-events-none absolute bottom-2 right-2 rounded px-1.5 py-0.5 text-[9.5px] font-medium leading-none backdrop-blur-sm ${
+                                getVideoPlatform(video) === "heybox"
+                                  ? "bg-[#243B6B]/85 text-[#CFE0FF] ring-1 ring-[#6E9BF2]/35"
+                                  : "bg-black/60 text-white/80 ring-1 ring-white/15"
+                              }`}
+                            >
+                              {getVideoPlatform(video) === "heybox" ? "盒" : "抖"}
+                            </span>
+                          )}
 
                         {/* 悬停播放图标（仅普通模式） */}
                         {!batchMode && (

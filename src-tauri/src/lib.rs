@@ -26,6 +26,10 @@ const DOUYIN_USER_AGENT: &str = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) Apple
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct VideoItem {
     pub aweme_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub platform: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source_url: Option<String>,
     pub title: String,
     pub cover_url: Option<String>,
     pub cover_local: Option<String>,
@@ -69,10 +73,24 @@ pub struct DataPaths {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ExtractedVideo {
     pub aweme_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub platform: Option<String>,
     pub title: String,
     pub cover_url: Option<String>,
     pub created_at: Option<String>,
     pub source: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub is_private: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub has_video: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source_url: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct AccountStatus {
+    pub douyin_logged_in: bool,
+    pub heybox_logged_in: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -159,6 +177,8 @@ pub struct ResolvedMediaResponse {
     pub aweme_id: String,
     pub media_type: String,
     pub stream_url: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stream_format: Option<String>,
     pub image_urls: Vec<String>,
     pub audio_url: Option<String>,
     pub width: u32,
@@ -198,6 +218,14 @@ impl ResolverState {
                 guard.remove(id);
             }
         }
+    }
+}
+
+struct HeyboxResolverState(ResolverState);
+
+impl Default for HeyboxResolverState {
+    fn default() -> Self {
+        Self(ResolverState::default())
     }
 }
 
@@ -350,9 +378,33 @@ fn ensure_app_dirs(app: &AppHandle) -> Result<(PathBuf, PathBuf, PathBuf, PathBu
     Ok((data_dir, videos_file, covers_dir, webview_profile_dir))
 }
 
+fn ensure_heybox_profile_dir(app: &AppHandle) -> Result<PathBuf, String> {
+    let (data_dir, _, _, _) = ensure_app_dirs(app)?;
+    let profile_dir = data_dir.join("heybox_webview_profile");
+    fs::create_dir_all(&profile_dir).map_err(|e| format!("创建小黑盒登录态目录失败: {e}"))?;
+    Ok(profile_dir)
+}
+
+fn is_heybox_id(id: &str) -> bool {
+    id.starts_with("heybox_")
+}
+
+fn strip_heybox_prefix(id: &str) -> &str {
+    id.strip_prefix("heybox_").unwrap_or(id)
+}
+
 fn sanitize_aweme_id(aweme_id: &str) -> Result<String, String> {
     let trimmed = aweme_id.trim();
-    if trimmed.is_empty() || !trimmed.chars().all(|c| c.is_ascii_digit()) {
+    if trimmed.is_empty() || trimmed.len() > 48 {
+        return Err(format!("无效的作品 ID: {aweme_id}"));
+    }
+    if let Some(rest) = trimmed.strip_prefix("heybox_") {
+        if rest.is_empty() || rest.len() > 32 || !rest.chars().all(|c| c.is_ascii_alphanumeric()) {
+            return Err(format!("无效的小黑盒作品 ID: {aweme_id}"));
+        }
+        return Ok(trimmed.to_string());
+    }
+    if !trimmed.chars().all(|c| c.is_ascii_digit()) {
         return Err(format!("无效的作品 ID: {aweme_id}"));
     }
     Ok(trimmed.to_string())
@@ -412,9 +464,19 @@ async fn download_single_cover(
         return Err("封面地址不是有效的 HTTP(S) 链接".to_string());
     }
 
+    let referer = if is_heybox_id(&clean_id)
+        || trimmed_url.contains("xiaoheihe.cn")
+        || trimmed_url.contains("max-c.com")
+        || trimmed_url.contains("heybox")
+    {
+        "https://www.xiaoheihe.cn/"
+    } else {
+        "https://www.douyin.com/"
+    };
+
     let resp = client
         .get(trimmed_url)
-        .header("Referer", "https://www.douyin.com/")
+        .header("Referer", referer)
         .header("Accept", "image/avif,image/webp,image/apng,image/*,*/*;q=0.8")
         .send()
         .await
@@ -728,6 +790,160 @@ async fn extract_videos_from_login_window(
     Ok(result)
 }
 
+async fn ensure_heybox_login_window(
+    app: &AppHandle,
+    target_url: &str,
+    force_navigate: bool,
+) -> Result<(), String> {
+    let url = Url::parse(target_url).map_err(|e| e.to_string())?;
+
+    if let Some(existing) = app.get_webview_window("heybox-login") {
+        if force_navigate {
+            let _ = existing.navigate(url);
+        }
+        let _ = existing.unminimize();
+        let _ = existing.set_focus();
+        return Ok(());
+    }
+
+    let profile_dir = ensure_heybox_profile_dir(app)?;
+
+    WebviewWindowBuilder::new(app, "heybox-login", WebviewUrl::External(url))
+        .title("登录小黑盒 / 仅自己可见视频同步（登录态将持久保留）")
+        .inner_size(1180.0, 800.0)
+        .data_directory(profile_dir)
+        .additional_browser_args(DOUYIN_WEBVIEW_ARGS)
+        .initialization_script(scripts::HEYBOX_SYNC_INIT_SCRIPT)
+        .build()
+        .map_err(|e| format!("打开小黑盒窗口失败: {e}"))?;
+
+    Ok(())
+}
+
+/// 打开带有独立持久化 WebView2 目录的小黑盒登录窗口
+#[tauri::command]
+async fn open_heybox_login_window(
+    app: AppHandle,
+    lock_state: State<'_, DesktopLockState>,
+) -> Result<(), String> {
+    ensure_desktop_unlocked(&lock_state)?;
+    ensure_heybox_login_window(&app, "https://www.xiaoheihe.cn/", false).await
+}
+
+/// 打开小黑盒个人主页或创作者中心页面，便于查看并同步「仅自己可见」视频
+#[tauri::command]
+async fn open_heybox_private_page(
+    app: AppHandle,
+    lock_state: State<'_, DesktopLockState>,
+    entry: Option<String>,
+) -> Result<(), String> {
+    ensure_desktop_unlocked(&lock_state)?;
+    let target = match entry.as_deref() {
+        Some("profile") => "https://www.xiaoheihe.cn/app/user/profile",
+        _ => "https://www.xiaoheihe.cn/creator",
+    };
+    ensure_heybox_login_window(&app, target, true).await
+}
+
+/// 从已打开的小黑盒内置窗口提取当前页面已加载的作品列表（API 被动缓存 + DOM）
+#[tauri::command]
+async fn extract_heybox_videos_from_login_window(
+    app: AppHandle,
+    lock_state: State<'_, DesktopLockState>,
+) -> Result<ExtractResult, String> {
+    ensure_desktop_unlocked(&lock_state)?;
+    let login_webview = app
+        .get_webview("heybox-login")
+        .ok_or_else(|| "请先点击「打开小黑盒页面」并在窗口中登录查看你的内容列表".to_string())?;
+
+    let (tx, rx) = tokio::sync::oneshot::channel::<String>();
+    let tx_holder = std::sync::Mutex::new(Some(tx));
+
+    login_webview
+        .eval_with_callback(scripts::HEYBOX_EXTRACT_SCRIPT, move |raw| {
+            if let Ok(mut guard) = tx_holder.lock() {
+                if let Some(sender) = guard.take() {
+                    let _ = sender.send(raw);
+                }
+            }
+        })
+        .map_err(|e| format!("执行小黑盒提取脚本失败: {e}"))?;
+
+    let raw = tokio::time::timeout(Duration::from_secs(10), rx)
+        .await
+        .map_err(|_| "提取超时，请确认小黑盒页面已加载完成后重试".to_string())?
+        .map_err(|_| "页面提取通道已关闭".to_string())?;
+
+    let parsed_value: serde_json::Value =
+        serde_json::from_str(&raw).map_err(|e| format!("解析小黑盒返回数据失败: {e}"))?;
+
+    let result: ExtractResult = match parsed_value {
+        serde_json::Value::String(inner) => serde_json::from_str(&inner)
+            .map_err(|e| format!("解析小黑盒提取结果 JSON 失败: {e}"))?,
+        other => serde_json::from_value(other)
+            .map_err(|e| format!("解析小黑盒提取结果对象失败: {e}"))?,
+    };
+
+    if !result.ok {
+        return Err(result
+            .error
+            .unwrap_or_else(|| "小黑盒页面提取脚本返回未知错误".to_string()));
+    }
+
+    Ok(result)
+}
+
+fn has_profile_cookies(profile_dir: &Path) -> bool {
+    let candidates = [
+        profile_dir.join("EBWebView").join("Default").join("Network").join("Cookies"),
+        profile_dir.join("EBWebView").join("Default").join("Cookies"),
+    ];
+    candidates.iter().any(|p| {
+        fs::metadata(p).map(|m| m.len() > 2048).unwrap_or(false)
+    })
+}
+
+/// 返回抖音 / 小黑盒当前持久化登录状态（优先检查活动 WebView Cookie，其次检测本地 profile Cookie 库）
+#[tauri::command]
+fn get_account_status(
+    app: AppHandle,
+    lock_state: State<'_, DesktopLockState>,
+) -> Result<AccountStatus, String> {
+    ensure_desktop_unlocked(&lock_state)?;
+    let (data_dir, _, _, douyin_profile) = ensure_app_dirs(&app)?;
+    let heybox_profile = data_dir.join("heybox_webview_profile");
+
+    let douyin_cookie = collect_douyin_cookie_header(&app);
+    let douyin_logged_in = match douyin_cookie {
+        Some(ref raw) => {
+            raw.contains("sessionid=")
+                || raw.contains("sessionid_ss=")
+                || raw.contains("sid_tt=")
+                || raw.contains("uid_tt=")
+                || raw.contains("passport_auth_status=")
+        }
+        None => has_profile_cookies(&douyin_profile),
+    };
+
+    let heybox_cookie = collect_heybox_cookie_header(&app);
+    let heybox_logged_in = match heybox_cookie {
+        Some(ref raw) => {
+            raw.contains("x_xhh_tokenid=")
+                || raw.contains("user_pkey=")
+                || raw.contains("pkey=")
+                || raw.contains("heybox_id=")
+                || raw.contains("session")
+                || raw.len() > 60
+        }
+        None => has_profile_cookies(&heybox_profile),
+    };
+
+    Ok(AccountStatus {
+        douyin_logged_in,
+        heybox_logged_in,
+    })
+}
+
 /// 下载单条作品封面到本地 covers/{aweme_id}.jpg（不下载视频本体）
 #[tauri::command]
 async fn download_cover(
@@ -826,12 +1042,14 @@ fn evict_resolver_js_cache(app: &AppHandle, ids: &[String]) {
     if ids.is_empty() {
         return;
     }
-    if let Some(existing) = app.get_webview_window("douyin-resolver") {
-        if let Ok(ids_json) = serde_json::to_string(ids) {
-            let js = format!(
-                "try{{if(window.__DPF_RESOLVED_MAP__){{for(const id of {ids_json}){{delete window.__DPF_RESOLVED_MAP__[id];}}}}}}catch(_){{}}"
-            );
-            let _ = existing.eval(&js);
+    if let Ok(ids_json) = serde_json::to_string(ids) {
+        let js = format!(
+            "try{{if(window.__DPF_RESOLVED_MAP__){{for(const id of {ids_json}){{delete window.__DPF_RESOLVED_MAP__[id];}}}}}}catch(_){{}}"
+        );
+        for label in ["douyin-resolver", "heybox-resolver"] {
+            if let Some(existing) = app.get_webview_window(label) {
+                let _ = existing.eval(&js);
+            }
         }
     }
 }
@@ -842,6 +1060,7 @@ fn delete_video_cover(
     app: AppHandle,
     lock_state: State<'_, DesktopLockState>,
     resolver: State<'_, ResolverState>,
+    heybox_resolver: State<'_, HeyboxResolverState>,
     proxy: State<'_, MediaProxyState>,
     aweme_id: String,
 ) -> Result<(), String> {
@@ -854,6 +1073,7 @@ fn delete_video_cover(
     }
     let ids = vec![clean_id];
     resolver.evict_cache(&ids);
+    heybox_resolver.0.evict_cache(&ids);
     proxy.evict_aweme_ids(&ids);
     evict_resolver_js_cache(&app, &ids);
     Ok(())
@@ -865,6 +1085,7 @@ fn delete_videos_assets(
     app: AppHandle,
     lock_state: State<'_, DesktopLockState>,
     resolver: State<'_, ResolverState>,
+    heybox_resolver: State<'_, HeyboxResolverState>,
     proxy: State<'_, MediaProxyState>,
     aweme_ids: Vec<String>,
 ) -> Result<usize, String> {
@@ -882,32 +1103,56 @@ fn delete_videos_assets(
         }
     }
     resolver.evict_cache(&cleaned);
+    heybox_resolver.0.evict_cache(&cleaned);
     proxy.evict_aweme_ids(&cleaned);
     evict_resolver_js_cache(&app, &cleaned);
     Ok(removed_covers)
 }
 
-/// 使用同一份持久化登录态打开指定私密视频进行独立窗口播放（向后兼容 M1 入口）
+/// 使用对应平台的持久化登录态打开原页独立窗口播放（支持抖音与小黑盒）
 #[tauri::command]
 async fn open_video_window(
     app: AppHandle,
     lock_state: State<'_, DesktopLockState>,
     aweme_id: String,
     title: String,
+    source_url: Option<String>,
 ) -> Result<(), String> {
     ensure_desktop_unlocked(&lock_state)?;
-    let (_, _, _, profile_dir) = ensure_app_dirs(&app)?;
     let clean_id = sanitize_aweme_id(&aweme_id)?;
-    let video_url_str = format!("https://www.douyin.com/video/{}", clean_id);
+    let is_hb = is_heybox_id(&clean_id);
+    let (win_label, profile_dir, video_url_str, win_w, win_h) = if is_hb {
+        let raw_id = strip_heybox_prefix(&clean_id);
+        let fallback = format!("https://www.xiaoheihe.cn/app/bbs/link/{raw_id}");
+        let target = source_url
+            .filter(|u| u.starts_with("http://") || u.starts_with("https://"))
+            .unwrap_or(fallback);
+        (
+            "heybox-player",
+            ensure_heybox_profile_dir(&app)?,
+            target,
+            1060.0,
+            780.0,
+        )
+    } else {
+        let (_, _, _, douyin_profile) = ensure_app_dirs(&app)?;
+        (
+            "douyin-player",
+            douyin_profile,
+            format!("https://www.douyin.com/video/{clean_id}"),
+            520.0,
+            860.0,
+        )
+    };
     let url = Url::parse(&video_url_str).map_err(|e| e.to_string())?;
 
     let window_title = if title.is_empty() {
-        format!("播放作品 - {}", clean_id)
+        format!("播放作品 - {}", strip_heybox_prefix(&clean_id))
     } else {
         title
     };
 
-    if let Some(existing) = app.get_webview_window("douyin-player") {
+    if let Some(existing) = app.get_webview_window(win_label) {
         existing
             .navigate(url)
             .map_err(|e| format!("切换视频地址失败: {e}"))?;
@@ -917,9 +1162,9 @@ async fn open_video_window(
         return Ok(());
     }
 
-    WebviewWindowBuilder::new(&app, "douyin-player", WebviewUrl::External(url))
+    WebviewWindowBuilder::new(&app, win_label, WebviewUrl::External(url))
         .title(window_title)
-        .inner_size(520.0, 860.0)
+        .inner_size(win_w, win_h)
         .data_directory(profile_dir)
         .additional_browser_args(DOUYIN_WEBVIEW_ARGS)
         .build()
@@ -1134,9 +1379,10 @@ async fn reload_feed_player(
 
 async fn eval_get_resolved(
     app: &AppHandle,
+    webview_label: &str,
     clean_id: &str,
 ) -> Result<Option<ResolvedMediaRaw>, String> {
-    let webview = match app.get_webview("douyin-resolver") {
+    let webview = match app.get_webview(webview_label) {
         Some(w) => w,
         None => return Ok(None),
     };
@@ -1188,6 +1434,13 @@ async fn resolve_raw_media(
     force_refresh: bool,
     is_background: bool,
 ) -> Result<ResolvedMediaRaw, String> {
+    let is_hb = is_heybox_id(clean_id);
+    let webview_label = if is_hb {
+        "heybox-resolver"
+    } else {
+        "douyin-resolver"
+    };
+
     if force_refresh {
         if let Ok(mut guard) = resolver.cache.lock() {
             guard.remove(clean_id);
@@ -1241,9 +1494,24 @@ async fn resolve_raw_media(
         }
     }
 
-    let (_, _, _, profile_dir) = ensure_app_dirs(app)?;
-    let url = Url::parse(&format!("https://www.douyin.com/video/{}", clean_id))
-        .map_err(|e| e.to_string())?;
+    let (profile_dir, target_url_str, init_script, resolver_title) = if is_hb {
+        let raw_id = strip_heybox_prefix(clean_id);
+        (
+            ensure_heybox_profile_dir(app)?,
+            format!("https://www.xiaoheihe.cn/app/bbs/link/{raw_id}"),
+            scripts::HEYBOX_RESOLVER_INIT_SCRIPT,
+            "dpf-heybox-resolver",
+        )
+    } else {
+        let (_, _, _, douyin_profile) = ensure_app_dirs(app)?;
+        (
+            douyin_profile,
+            format!("https://www.douyin.com/video/{clean_id}"),
+            scripts::DOUYIN_RESOLVER_INIT_SCRIPT,
+            "dpf-resolver",
+        )
+    };
+    let url = Url::parse(&target_url_str).map_err(|e| e.to_string())?;
 
     let (tx, mut rx) = tokio::sync::oneshot::channel::<()>();
     if let Ok(mut w) = resolver.waiters.lock() {
@@ -1255,7 +1523,7 @@ async fn resolve_raw_media(
         }
     }
 
-    if let Some(existing) = app.get_webview_window("douyin-resolver") {
+    if let Some(existing) = app.get_webview_window(webview_label) {
         // 先清空旧缓存中该 ID（强制刷新时）
         if force_refresh {
             let _ = existing.eval(&format!(
@@ -1268,14 +1536,14 @@ async fn resolve_raw_media(
             .map_err(|e| format!("后台解析器导航失败: {e}"))?;
     } else {
         let waiters_clone = Arc::clone(&resolver.waiters);
-        WebviewWindowBuilder::new(app, "douyin-resolver", WebviewUrl::External(url))
-            .title("dpf-resolver")
-            .inner_size(480.0, 720.0)
+        WebviewWindowBuilder::new(app, webview_label, WebviewUrl::External(url))
+            .title(resolver_title)
+            .inner_size(960.0, 720.0)
             .visible(false)
             .skip_taskbar(true)
             .data_directory(profile_dir)
             .additional_browser_args(DOUYIN_WEBVIEW_ARGS)
-            .initialization_script(scripts::DOUYIN_RESOLVER_INIT_SCRIPT)
+            .initialization_script(init_script)
             .on_new_window(|_, _| NewWindowResponse::Deny)
             .on_document_title_changed(move |_win, title| {
                 if let Some(rest) = title.strip_prefix("__DPF_RES__:") {
@@ -1294,6 +1562,8 @@ async fn resolve_raw_media(
 
     let total_wait = if is_background {
         Duration::from_secs(8)
+    } else if is_hb {
+        Duration::from_secs(14)
     } else {
         Duration::from_secs(12)
     };
@@ -1322,14 +1592,14 @@ async fn resolve_raw_media(
             rx = rx2;
         }
 
-        if let Ok(Some(data)) = eval_get_resolved(app, clean_id).await {
+        if let Ok(Some(data)) = eval_get_resolved(app, webview_label, clean_id).await {
             found = Some(data);
             break;
         }
 
         if signaled {
             tokio::time::sleep(Duration::from_millis(80)).await;
-            if let Ok(Some(data)) = eval_get_resolved(app, clean_id).await {
+            if let Ok(Some(data)) = eval_get_resolved(app, webview_label, clean_id).await {
                 found = Some(data);
                 break;
             }
@@ -1348,7 +1618,11 @@ async fn resolve_raw_media(
     }
 
     let resolved = found.ok_or_else(|| {
-        "未能解析到该私密作品的视频流（可能抖音登录态已过期，请点击右上角「登录抖音」重新扫码，或点击「独立窗口」查看）".to_string()
+        if is_hb {
+            "未能解析到该小黑盒作品的视频流（可能小黑盒登录态已过期或触发验证，请在右上角「账号 → 小黑盒」登录后重试，或点「独立窗口打开」）".to_string()
+        } else {
+            "未能解析到该私密作品的视频流（可能抖音登录态已过期，请在右上角「账号 → 抖音」重新扫码，或点击「独立窗口」查看）".to_string()
+        }
     })?;
 
     if let Ok(mut guard) = resolver.cache.lock() {
@@ -1392,29 +1666,104 @@ fn collect_douyin_cookie_header(app: &AppHandle) -> Option<String> {
     Some(joined)
 }
 
+fn collect_heybox_cookie_header(app: &AppHandle) -> Option<String> {
+    let webview = app
+        .get_webview("heybox-resolver")
+        .or_else(|| app.get_webview("heybox-login"))?;
+
+    let mut pairs: HashMap<String, String> = HashMap::new();
+    for raw_url in [
+        "https://www.xiaoheihe.cn/",
+        "https://xiaoheihe.cn/",
+        "https://api.xiaoheihe.cn/",
+    ] {
+        if let Ok(u) = Url::parse(raw_url) {
+            if let Ok(cookies) = webview.cookies_for_url(u) {
+                for c in cookies {
+                    pairs.insert(c.name().to_string(), c.value().to_string());
+                }
+            }
+        }
+    }
+
+    if pairs.is_empty() {
+        return None;
+    }
+
+    let joined = pairs
+        .into_iter()
+        .map(|(k, v)| format!("{k}={v}"))
+        .collect::<Vec<_>>()
+        .join("; ");
+    Some(joined)
+}
+
 async fn wrap_with_proxy(
     app: &AppHandle,
     proxy: &MediaProxyState,
     raw: ResolvedMediaRaw,
 ) -> Result<ResolvedMediaResponse, String> {
-    let cookie_header = collect_douyin_cookie_header(app);
-    let aweme_tag = Some(raw.aweme_id.clone());
-
-    let stream_url = if !raw.video_urls.is_empty() {
-        Some(
-            proxy
-                .register(aweme_tag.clone(), raw.video_urls, "video/mp4", cookie_header.clone())
-                .await?,
+    let is_hb = is_heybox_id(&raw.aweme_id);
+    let (cookie_header, referer, cookie_domains) = if is_hb {
+        (
+            collect_heybox_cookie_header(app),
+            "https://www.xiaoheihe.cn/",
+            vec!["xiaoheihe.cn".to_string()],
         )
     } else {
-        None
+        (
+            collect_douyin_cookie_header(app),
+            "https://www.douyin.com/",
+            vec!["douyin.com".to_string(), "iesdouyin.com".to_string()],
+        )
+    };
+    let aweme_tag = Some(raw.aweme_id.clone());
+
+    let primary_is_hls = raw
+        .video_urls
+        .first()
+        .map(|u| {
+            let path = u.split('?').next().unwrap_or(u).to_ascii_lowercase();
+            path.ends_with(".m3u8")
+        })
+        .unwrap_or(false);
+
+    let (stream_url, stream_format) = if !raw.video_urls.is_empty() {
+        let mime = if primary_is_hls {
+            "application/vnd.apple.mpegurl"
+        } else {
+            "video/mp4"
+        };
+        let proxied = proxy
+            .register(
+                aweme_tag.clone(),
+                raw.video_urls,
+                mime,
+                cookie_header.clone(),
+                referer,
+                cookie_domains.clone(),
+            )
+            .await?;
+        (
+            Some(proxied),
+            Some(if primary_is_hls { "hls" } else { "mp4" }.to_string()),
+        )
+    } else {
+        (None, None)
     };
 
     let mut proxied_images = Vec::with_capacity(raw.image_urls.len());
     for img_url in raw.image_urls {
         proxied_images.push(
             proxy
-                .register(aweme_tag.clone(), vec![img_url], "image/jpeg", cookie_header.clone())
+                .register(
+                    aweme_tag.clone(),
+                    vec![img_url],
+                    "image/jpeg",
+                    cookie_header.clone(),
+                    referer,
+                    cookie_domains.clone(),
+                )
                 .await?,
         );
     }
@@ -1422,7 +1771,14 @@ async fn wrap_with_proxy(
     let audio_url = if !raw.audio_urls.is_empty() {
         Some(
             proxy
-                .register(aweme_tag, raw.audio_urls, "audio/mpeg", cookie_header)
+                .register(
+                    aweme_tag,
+                    raw.audio_urls,
+                    "audio/mpeg",
+                    cookie_header,
+                    referer,
+                    cookie_domains,
+                )
                 .await?,
         )
     } else {
@@ -1433,6 +1789,7 @@ async fn wrap_with_proxy(
         aweme_id: raw.aweme_id,
         media_type: raw.media_type,
         stream_url,
+        stream_format,
         image_urls: proxied_images,
         audio_url,
         width: raw.width,
@@ -1443,21 +1800,27 @@ async fn wrap_with_proxy(
     })
 }
 
-/// 解析私密作品的真实视频流/图文地址，并通过本地零落盘 Range 代理返回可直接给原生 <video> 播放的 URL
+/// 解析作品的真实视频流/图文地址（支持抖音 MP4 与小黑盒 MP4/HLS .m3u8），通过本地零落盘代理返回
 #[tauri::command]
 async fn resolve_video_media(
     app: AppHandle,
     lock_state: State<'_, DesktopLockState>,
     resolver: State<'_, ResolverState>,
+    heybox_resolver: State<'_, HeyboxResolverState>,
     proxy: State<'_, MediaProxyState>,
     aweme_id: String,
     force_refresh: Option<bool>,
 ) -> Result<ResolvedMediaResponse, String> {
     ensure_desktop_unlocked(&lock_state)?;
     let clean_id = sanitize_aweme_id(&aweme_id)?;
+    let target_resolver = if is_heybox_id(&clean_id) {
+        &heybox_resolver.0
+    } else {
+        &*resolver
+    };
     let raw = resolve_raw_media(
         &app,
-        &resolver,
+        target_resolver,
         &clean_id,
         force_refresh.unwrap_or(false),
         false,
@@ -1472,11 +1835,17 @@ async fn prefetch_video_media(
     app: AppHandle,
     lock_state: State<'_, DesktopLockState>,
     resolver: State<'_, ResolverState>,
+    heybox_resolver: State<'_, HeyboxResolverState>,
     aweme_id: String,
 ) -> Result<(), String> {
     ensure_desktop_unlocked(&lock_state)?;
     let clean_id = sanitize_aweme_id(&aweme_id)?;
-    let _ = resolve_raw_media(&app, &resolver, &clean_id, false, true).await;
+    let target_resolver = if is_heybox_id(&clean_id) {
+        &heybox_resolver.0
+    } else {
+        &*resolver
+    };
+    let _ = resolve_raw_media(&app, target_resolver, &clean_id, false, true).await;
     Ok(())
 }
 
@@ -1672,6 +2041,7 @@ pub fn run() {
     tauri::Builder::default()
         .manage(EmbedPlayerState::default())
         .manage(ResolverState::default())
+        .manage(HeyboxResolverState::default())
         .manage(MediaProxyState::new())
         .manage(WindowLayoutState::default())
         .manage(DesktopLockState::default())
@@ -1707,6 +2077,10 @@ pub fn run() {
             open_douyin_login_window,
             open_douyin_private_page,
             extract_videos_from_login_window,
+            open_heybox_login_window,
+            open_heybox_private_page,
+            extract_heybox_videos_from_login_window,
+            get_account_status,
             download_cover,
             download_covers_batch,
             delete_video_cover,
@@ -1782,5 +2156,16 @@ mod tests {
         assert!(!r4.ok);
         assert!(!r4.unlocked);
         assert!(r4.locked);
+    }
+
+    #[test]
+    fn sanitize_accepts_douyin_and_heybox_ids_and_rejects_traversal() {
+        assert_eq!(sanitize_aweme_id("7321098765432109876").unwrap(), "7321098765432109876");
+        assert_eq!(sanitize_aweme_id("heybox_12345678").unwrap(), "heybox_12345678");
+        assert!(is_heybox_id("heybox_12345678"));
+        assert_eq!(strip_heybox_prefix("heybox_12345678"), "12345678");
+        assert!(sanitize_aweme_id("heybox_../evil").is_err());
+        assert!(sanitize_aweme_id("../secret").is_err());
+        assert!(sanitize_aweme_id("heybox_").is_err());
     }
 }

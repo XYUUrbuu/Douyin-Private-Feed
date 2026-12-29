@@ -335,6 +335,51 @@ export async function extractVideosFromLoginWindow(): Promise<ExtractResult> {
   throw new Error("页面自动提取仅在桌面端或安卓客户端中可用");
 }
 
+export interface AccountStatus {
+  douyin_logged_in: boolean;
+  heybox_logged_in: boolean;
+}
+
+export async function getAccountStatus(): Promise<AccountStatus> {
+  if (isTauriDesktop()) {
+    try {
+      return await invoke<AccountStatus>("get_account_status");
+    } catch {
+      return { douyin_logged_in: false, heybox_logged_in: false };
+    }
+  }
+  return { douyin_logged_in: false, heybox_logged_in: false };
+}
+
+export async function openHeyboxLoginWindow(): Promise<void> {
+  if (isTauriDesktop()) {
+    await invoke("open_heybox_login_window");
+    return;
+  }
+  window.open("https://www.xiaoheihe.cn/", "_blank", "noopener,noreferrer");
+}
+
+export async function openHeyboxPrivatePage(
+  entry: "creator" | "profile" = "creator"
+): Promise<void> {
+  if (isTauriDesktop()) {
+    await invoke("open_heybox_private_page", { entry });
+    return;
+  }
+  const url =
+    entry === "profile"
+      ? "https://www.xiaoheihe.cn/app/user/profile"
+      : "https://www.xiaoheihe.cn/creator";
+  window.open(url, "_blank", "noopener,noreferrer");
+}
+
+export async function extractHeyboxVideosFromLoginWindow(): Promise<ExtractResult> {
+  if (isTauriDesktop()) {
+    return await invoke<ExtractResult>("extract_heybox_videos_from_login_window");
+  }
+  throw new Error("小黑盒页面自动提取目前仅在 Windows 桌面端可用");
+}
+
 export async function downloadCover(
   awemeId: string,
   coverUrl: string
@@ -390,21 +435,25 @@ export function listenAndroidExtractResult(
 
 export async function openVideoWindow(
   awemeId: string,
-  title: string
+  title: string,
+  sourceUrl?: string | null
 ): Promise<void> {
   if (isTauriDesktop()) {
-    await invoke("open_video_window", { awemeId, title });
+    await invoke("open_video_window", {
+      awemeId,
+      title,
+      sourceUrl: sourceUrl ?? null,
+    });
     return;
   }
   if (isAndroidApp()) {
     await invokeAndroid<void>("open_video_window", { awemeId, title });
     return;
   }
-  window.open(
-    `https://www.douyin.com/video/${awemeId}`,
-    "_blank",
-    "noopener,noreferrer"
-  );
+  const fallback = awemeId.startsWith("heybox_")
+    ? sourceUrl || `https://www.xiaoheihe.cn/app/bbs/link/${awemeId.slice("heybox_".length)}`
+    : `https://www.douyin.com/video/${awemeId}`;
+  window.open(fallback, "_blank", "noopener,noreferrer");
 }
 
 export interface FeedBounds {
@@ -494,6 +543,7 @@ export interface ResolvedMedia {
   aweme_id: string;
   media_type: "video" | "images" | string;
   stream_url?: string | null;
+  stream_format?: "hls" | "mp4" | string | null;
   image_urls: string[];
   audio_url?: string | null;
   width: number;

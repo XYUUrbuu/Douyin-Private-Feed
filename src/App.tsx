@@ -8,10 +8,12 @@ import { DesktopPasscodeGate } from "./components/DesktopPasscodeGate";
 import { ConfirmDialog } from "./components/ConfirmDialog";
 import { MOCK_VIDEOS } from "./data/mockVideos";
 import {
+  AccountStatus,
   AppStateData,
   deleteVideosAssets,
   downloadCoversBatch,
   exportBackupJson,
+  getAccountStatus,
   getDataPaths,
   isAndroidApp,
   isTauriDesktop,
@@ -24,6 +26,7 @@ import {
   loadVideos,
   MediaWarmupStatus,
   openDouyinLoginWindow,
+  openHeyboxLoginWindow,
   openVideoWindow,
   prefetchVideoBatch,
   saveAppState,
@@ -41,12 +44,17 @@ import {
   getCategoryDisplayName,
   getDirectOnlyCategoryVideoSet,
   getEffectiveCategoryVideoSet,
+  getRawSourceId,
+  getVideoPlatform,
+  isValidVideoId,
   makeSubUncategorizedId,
   parseSubUncategorizedParentId,
+  PlatformFilter,
   PlayerMode,
   SortMode,
   UNCATEGORIZED_ID,
   VideoItem,
+  VideoPlatform,
   ViewMode,
 } from "./types/video";
 
@@ -72,8 +80,13 @@ export default function App() {
     null
   );
   const [selectedTag, setSelectedTag] = useState<string | null>(null);
+  const [platformFilter, setPlatformFilter] = useState<PlatformFilter>("all");
   const [sortMode, setSortMode] = useState<SortMode>("newest");
   const [shuffleSeed, setShuffleSeed] = useState(0);
+  const [accountStatus, setAccountStatus] = useState<AccountStatus>({
+    douyin_logged_in: false,
+    heybox_logged_in: false,
+  });
 
   // 弹窗、封面缓存进度与提示状态
   const [isImportOpen, setIsImportOpen] = useState(false);
@@ -142,6 +155,16 @@ export default function App() {
       })
       .catch(() => {});
 
+    const refreshAccounts = () => {
+      getAccountStatus()
+        .then((st) => {
+          if (!cancelled) setAccountStatus(st);
+        })
+        .catch(() => {});
+    };
+    refreshAccounts();
+    window.addEventListener("focus", refreshAccounts);
+
     Promise.all([
       loadVideos().catch(() => [] as VideoItem[]),
       loadAppState().catch(() => ({ initialized: false, deleted_ids: [] }) as AppStateData),
@@ -186,6 +209,7 @@ export default function App() {
 
     return () => {
       cancelled = true;
+      window.removeEventListener("focus", refreshAccounts);
     };
   }, [isDesktopUnlocked]);
 
@@ -354,9 +378,21 @@ export default function App() {
     return getEffectiveCategoryVideoSet(categories, selectedCategoryId);
   }, [categories, selectedCategoryId]);
 
-  const filteredVideos = useMemo(() => {
+  const hasHeyboxVideos = useMemo(
+    () => videos.some((v) => getVideoPlatform(v) === "heybox"),
+    [videos]
+  );
+
+  // 删除完最后一个小黑盒视频时自动切回全部来源，防止停留在空筛选视图
+  useEffect(() => {
+    if (platformFilter === "heybox" && !hasHeyboxVideos) {
+      setPlatformFilter("all");
+    }
+  }, [platformFilter, hasHeyboxVideos]);
+
+  const videosBeforePlatformFilter = useMemo(() => {
     const q = searchQuery.trim().toLowerCase();
-    const list = videos.filter((v) => {
+    return videos.filter((v) => {
       if (selectedCategoryId === UNCATEGORIZED_ID) {
         if (categorizedIdSet.has(v.aweme_id)) return false;
       } else if (selectedCategoryVideoSet) {
@@ -367,11 +403,43 @@ export default function App() {
         const matchTitle = v.title.toLowerCase().includes(q);
         const matchTag = v.tags.some((t) => t.toLowerCase().includes(q));
         const matchNote = (v.note || "").toLowerCase().includes(q);
-        const matchId = v.aweme_id.includes(q);
+        const matchId =
+          v.aweme_id.toLowerCase().includes(q) ||
+          getRawSourceId(v.aweme_id).toLowerCase().includes(q);
         if (!matchTitle && !matchTag && !matchNote && !matchId) return false;
       }
       return true;
     });
+  }, [
+    videos,
+    searchQuery,
+    selectedCategoryId,
+    selectedCategoryVideoSet,
+    categorizedIdSet,
+    selectedTag,
+  ]);
+
+  const platformCounts = useMemo(() => {
+    let douyin = 0;
+    let heybox = 0;
+    for (const v of videosBeforePlatformFilter) {
+      if (getVideoPlatform(v) === "heybox") heybox += 1;
+      else douyin += 1;
+    }
+    return {
+      all: videosBeforePlatformFilter.length,
+      douyin,
+      heybox,
+    };
+  }, [videosBeforePlatformFilter]);
+
+  const filteredVideos = useMemo(() => {
+    const list =
+      platformFilter === "all"
+        ? videosBeforePlatformFilter
+        : videosBeforePlatformFilter.filter(
+            (v) => getVideoPlatform(v) === platformFilter
+          );
 
     const sorted = [...list];
     if (sortMode === "newest") {
@@ -395,16 +463,7 @@ export default function App() {
       }
     }
     return sorted;
-  }, [
-    videos,
-    searchQuery,
-    selectedCategoryId,
-    selectedCategoryVideoSet,
-    categorizedIdSet,
-    selectedTag,
-    sortMode,
-    shuffleSeed,
-  ]);
+  }, [videosBeforePlatformFilter, platformFilter, sortMode, shuffleSeed]);
 
   // 播放视图使用的稳定队列：保持进入播放瞬间的顺序不变，同时实时反映最新标题/标签/分类/计数
   const playbackVideos = useMemo(() => {
@@ -925,8 +984,8 @@ export default function App() {
       setConfirmDialog({
         title: "从本地库删除该视频？",
         description:
-          "将同步从本地作品库、所有所属分类以及本地封面缓存中移除，此操作不可撤销（不会删除你抖音账号里的原作品）。",
-        detail: target ? target.title : `ID: ${uniqueIds[0]}`,
+          "将同步从本地作品库、所有所属分类以及本地封面缓存中移除，此操作不可撤销（不会删除原平台账号里的作品）。",
+        detail: target ? target.title : `ID: ${getRawSourceId(uniqueIds[0])}`,
         confirmLabel: "确认删除",
         onConfirm: () => {
           setConfirmDialog(null);
@@ -937,7 +996,7 @@ export default function App() {
       setConfirmDialog({
         title: `删除所选的 ${uniqueIds.length} 条视频？`,
         description:
-          "将同步从本地作品库、所有所属分类以及本地封面缓存中移除，此操作不可撤销（不会删除你抖音账号里的原作品）。",
+          "将同步从本地作品库、所有所属分类以及本地封面缓存中移除，此操作不可撤销（不会删除原平台账号里的作品）。",
         confirmLabel: `删除这 ${uniqueIds.length} 条`,
         onConfirm: () => {
           setConfirmDialog(null);
@@ -957,15 +1016,25 @@ export default function App() {
       const existing = byId.get(incoming.aweme_id);
       if (existing) {
         const nextCoverUrl = incoming.cover_url || existing.cover_url;
+        const nextSourceUrl = incoming.source_url || existing.source_url;
+        const nextPlatform = incoming.platform || existing.platform;
+        const isGenericTitle =
+          existing.title.startsWith("私密作品 ") ||
+          existing.title.startsWith("小黑盒视频 ");
         const nextTitle =
-          existing.title.startsWith("私密作品 ") && incoming.title
-            ? incoming.title
-            : existing.title;
-        if (nextCoverUrl !== existing.cover_url || nextTitle !== existing.title) {
+          isGenericTitle && incoming.title ? incoming.title : existing.title;
+        if (
+          nextCoverUrl !== existing.cover_url ||
+          nextTitle !== existing.title ||
+          nextSourceUrl !== existing.source_url ||
+          nextPlatform !== existing.platform
+        ) {
           byId.set(incoming.aweme_id, {
             ...existing,
             title: nextTitle,
             cover_url: nextCoverUrl,
+            ...(nextPlatform ? { platform: nextPlatform } : {}),
+            ...(nextSourceUrl ? { source_url: nextSourceUrl } : {}),
           });
           updatedCount += 1;
         }
@@ -1043,11 +1112,24 @@ export default function App() {
 
       for (const raw of incomingVideos) {
         const id = String(raw.aweme_id || "").trim();
-        if (!/^\d{15,22}$/.test(id)) continue;
+        if (!isValidVideoId(id)) continue;
         const existing = byId.get(id);
+        const plat: VideoPlatform =
+          raw.platform === "heybox" || id.startsWith("heybox_")
+            ? "heybox"
+            : existing?.platform || "douyin";
         const normalized: VideoItem = {
           aweme_id: id,
-          title: String(raw.title || `私密作品 ${id.slice(-6)}`),
+          ...(plat === "heybox" ? { platform: "heybox" } : {}),
+          ...(raw.source_url || existing?.source_url
+            ? { source_url: raw.source_url || existing?.source_url }
+            : {}),
+          title: String(
+            raw.title ||
+              (plat === "heybox"
+                ? `小黑盒视频 ${getRawSourceId(id).slice(-6)}`
+                : `私密作品 ${id.slice(-6)}`)
+          ),
           cover_url: raw.cover_url || existing?.cover_url,
           cover_local: existing?.cover_local,
           badge: raw.badge ?? existing?.badge,
@@ -1171,12 +1253,22 @@ export default function App() {
     setPlaybackQueueIds(null);
   };
 
-  const handleOpenLoginWindow = () => {
-    openDouyinLoginWindow()
-      .then(() => showToast("已打开内置抖音登录窗口，登录态将持久化保存"))
+  const handleOpenLoginWindow = (platform: VideoPlatform = "douyin") => {
+    const task =
+      platform === "heybox" ? openHeyboxLoginWindow() : openDouyinLoginWindow();
+    const label = platform === "heybox" ? "小黑盒" : "抖音";
+    task
+      .then(() => {
+        showToast(`已打开内置${label}登录窗口，登录态将持久化保存`);
+        window.setTimeout(() => {
+          getAccountStatus()
+            .then((st) => setAccountStatus(st))
+            .catch(() => {});
+        }, 1200);
+      })
       .catch((err) => {
         console.error("Failed to open login window:", err);
-        showToast(`打开登录窗口失败: ${String(err)}`, "error");
+        showToast(`打开${label}登录窗口失败: ${String(err)}`, "error");
       });
   };
 
@@ -1187,7 +1279,7 @@ export default function App() {
         : v
     );
     persistVideos(next, isDemoModeRef.current);
-    openVideoWindow(video.aweme_id, video.title).catch((err) => {
+    openVideoWindow(video.aweme_id, video.title, video.source_url).catch((err) => {
       console.error("Failed to open video window:", err);
       showToast(`打开播放窗口失败: ${String(err)}`, "error");
     });
@@ -1218,6 +1310,10 @@ export default function App() {
           dataDir={dataPaths?.data_dir}
           searchQuery={searchQuery}
           selectedTag={selectedTag}
+          platformFilter={platformFilter}
+          platformCounts={platformCounts}
+          hasHeyboxVideos={hasHeyboxVideos}
+          accountStatus={accountStatus}
           sortMode={sortMode}
           isDemoMode={isDemoMode}
           missingCoverCount={missingCoverCount}
@@ -1225,6 +1321,7 @@ export default function App() {
           onSearchChange={setSearchQuery}
           onSelectCategory={setSelectedCategoryId}
           onSelectTag={setSelectedTag}
+          onPlatformFilterChange={setPlatformFilter}
           onSortChange={handleSortChange}
           onSelectVideo={handleSelectVideo}
           onToggleFavorite={handleToggleFavorite}

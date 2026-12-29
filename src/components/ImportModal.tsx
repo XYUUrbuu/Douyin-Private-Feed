@@ -14,17 +14,22 @@ import {
   X,
 } from "lucide-react";
 import {
+  extractHeyboxVideosFromLoginWindow,
   extractVideosFromLoginWindow,
   isAndroidApp,
+  isTauriDesktop,
   isTauriRuntime,
   openDouyinPrivatePage,
+  openHeyboxPrivatePage,
 } from "../lib/tauriBridge";
 import {
   CategoryItem,
-  extractAwemeId,
   ExtractedVideo,
   ExtractResult,
+  extractVideoReference,
+  getRawSourceId,
   VideoItem,
+  VideoPlatform,
 } from "../types/video";
 
 interface ImportModalProps {
@@ -68,6 +73,7 @@ export const ImportModal: React.FC<ImportModalProps> = ({
   const [manualError, setManualError] = useState<string | null>(null);
 
   // 半自动同步状态
+  const [syncPlatform, setSyncPlatform] = useState<VideoPlatform>("douyin");
   const [syncTag, setSyncTag] = useState("");
   const [isOpeningPage, setIsOpeningPage] = useState(false);
   const [isExtracting, setIsExtracting] = useState(false);
@@ -85,6 +91,7 @@ export const ImportModal: React.FC<ImportModalProps> = ({
   useEffect(() => {
     if (!isOpen || !externalExtractResult) return;
     setActiveTab("sync");
+    setSyncPlatform("douyin");
     setExtractResult(externalExtractResult);
     if (externalExtractResult.items.length === 0) {
       setSyncError(
@@ -104,6 +111,11 @@ export const ImportModal: React.FC<ImportModalProps> = ({
       .length;
   }, [extractResult, existingIds]);
 
+  const privateOnlyCount = useMemo(() => {
+    if (!extractResult) return 0;
+    return extractResult.items.filter((i) => Boolean(i.is_private)).length;
+  }, [extractResult]);
+
   if (!isOpen) return null;
 
   const parseTags = (raw: string) =>
@@ -112,13 +124,27 @@ export const ImportModal: React.FC<ImportModalProps> = ({
       .map((t) => t.trim())
       .filter(Boolean);
 
-  const handleOpenPrivatePage = async () => {
+  const switchSyncPlatform = (next: VideoPlatform) => {
+    if (next === syncPlatform) return;
+    setSyncPlatform(next);
+    setSyncError(null);
+    setExtractResult(null);
+    setSelectedIds(new Set());
+  };
+
+  const handleOpenPrivatePage = async (heyboxEntry: "creator" | "profile" = "creator") => {
     setSyncError(null);
     setIsOpeningPage(true);
     try {
-      await openDouyinPrivatePage();
+      if (syncPlatform === "heybox") {
+        await openHeyboxPrivatePage(heyboxEntry);
+      } else {
+        await openDouyinPrivatePage();
+      }
     } catch (err) {
-      setSyncError(`打开抖音私密页失败：${String(err)}`);
+      setSyncError(
+        `打开${syncPlatform === "heybox" ? "小黑盒" : "抖音"}页面失败：${String(err)}`
+      );
     } finally {
       setIsOpeningPage(false);
     }
@@ -128,13 +154,22 @@ export const ImportModal: React.FC<ImportModalProps> = ({
     setSyncError(null);
     setIsExtracting(true);
     try {
-      const res = await extractVideosFromLoginWindow();
+      const res =
+        syncPlatform === "heybox"
+          ? await extractHeyboxVideosFromLoginWindow()
+          : await extractVideosFromLoginWindow();
       setExtractResult(res);
       if (res.items.length === 0) {
         setSyncError(
-          "当前页面未检测到作品卡片。请先确认在抖音窗口已登录并打开了「我的 → 私密」，稍微向下滚动加载后再点提取。"
+          syncPlatform === "heybox"
+            ? "当前页面未检测到小黑盒作品。请先在小黑盒窗口中登录账号，进入「创作者中心 / 个人主页」并向下滚动加载你的仅自己可见视频后再提取。"
+            : "当前页面未检测到作品卡片。请先确认在抖音窗口已登录并打开了「我的 → 私密」，稍微向下滚动加载后再点提取。"
         );
         setSelectedIds(new Set());
+      } else if (syncPlatform === "heybox") {
+        const privates = res.items.filter((i) => Boolean(i.is_private));
+        const defaultPick = privates.length > 0 ? privates : res.items;
+        setSelectedIds(new Set(defaultPick.map((i) => i.aweme_id)));
       } else {
         setSelectedIds(new Set(res.items.map((i) => i.aweme_id)));
       }
@@ -157,6 +192,17 @@ export const ImportModal: React.FC<ImportModalProps> = ({
   const selectAll = () => {
     if (!extractResult) return;
     setSelectedIds(new Set(extractResult.items.map((i) => i.aweme_id)));
+  };
+
+  const selectPrivateOnly = () => {
+    if (!extractResult) return;
+    setSelectedIds(
+      new Set(
+        extractResult.items
+          .filter((i) => Boolean(i.is_private))
+          .map((i) => i.aweme_id)
+      )
+    );
   };
 
   const selectNewOnly = () => {
@@ -184,15 +230,30 @@ export const ImportModal: React.FC<ImportModalProps> = ({
 
     const tags = parseTags(syncTag);
     const nowIso = new Date().toISOString();
-    const videoItems: VideoItem[] = chosen.map((item) => ({
-      aweme_id: item.aweme_id,
-      title: item.title || `私密作品 ${item.aweme_id.slice(-6)}`,
-      cover_url: item.cover_url || undefined,
-      tags,
-      is_favorite: false,
-      view_count: 0,
-      created_at: item.created_at || nowIso,
-    }));
+    const videoItems: VideoItem[] = chosen.map((item) => {
+      const plat: VideoPlatform =
+        item.platform === "heybox" ||
+        item.aweme_id.startsWith("heybox_") ||
+        syncPlatform === "heybox"
+          ? "heybox"
+          : "douyin";
+      const rawId = getRawSourceId(item.aweme_id);
+      return {
+        aweme_id: item.aweme_id,
+        platform: plat,
+        ...(item.source_url ? { source_url: item.source_url } : {}),
+        title:
+          item.title ||
+          (plat === "heybox"
+            ? `小黑盒视频 ${rawId.slice(-6)}`
+            : `私密作品 ${rawId.slice(-6)}`),
+        cover_url: item.cover_url || undefined,
+        tags,
+        is_favorite: false,
+        view_count: 0,
+        created_at: item.created_at || nowIso,
+      };
+    });
 
     onImport(videoItems, true);
     setSyncError(null);
@@ -211,18 +272,25 @@ export const ImportModal: React.FC<ImportModalProps> = ({
     const tags = parseTags(defaultTag);
 
     for (const line of lines) {
-      const id = extractAwemeId(line);
-      if (!id || seen.has(id)) continue;
-      seen.add(id);
+      const ref = extractVideoReference(line);
+      if (!ref || seen.has(ref.aweme_id)) continue;
+      seen.add(ref.aweme_id);
 
       const cleanedTitle = line
         .replace(/https?:\/\/\S+/g, "")
-        .replace(id, "")
+        .replace(ref.aweme_id, "")
+        .replace(ref.raw_id, "")
         .trim();
 
       parsed.push({
-        aweme_id: id,
-        title: cleanedTitle || `私密作品 ${id.slice(-6)}`,
+        aweme_id: ref.aweme_id,
+        platform: ref.platform,
+        ...(ref.source_url ? { source_url: ref.source_url } : {}),
+        title:
+          cleanedTitle ||
+          (ref.platform === "heybox"
+            ? `小黑盒视频 ${ref.raw_id.slice(-6)}`
+            : `私密作品 ${ref.raw_id.slice(-6)}`),
         tags,
         is_favorite: false,
         view_count: 0,
@@ -232,7 +300,7 @@ export const ImportModal: React.FC<ImportModalProps> = ({
 
     if (parsed.length === 0) {
       setManualError(
-        "未识别到有效的抖音视频 ID 或链接（请粘贴含 video/数字ID 或纯数字 ID 的内容）"
+        "未识别到有效的抖音或小黑盒链接 / 作品 ID（支持抖音 video/数字ID、小黑盒帖子分享链接或 heybox_ID）"
       );
       return;
     }
@@ -334,10 +402,10 @@ export const ImportModal: React.FC<ImportModalProps> = ({
         <div className="flex shrink-0 items-center justify-between border-b border-dy-border/80 px-4 py-3.5 sm:px-5 sm:py-4">
           <div className="min-w-0 pr-2">
             <h2 className="text-sm font-semibold text-dy-text sm:text-base">
-              同步 / 导入抖音私密作品
+              同步 / 导入作品
             </h2>
             <p className="mt-0.5 text-[11px] text-dy-muted sm:text-xs">
-              本地仅保存轻索引和封面缩略图，绝不下载视频本体
+              支持抖音私密作品与小黑盒仅自己可见视频 · 仅存轻索引与封面，绝不下载视频本体
             </p>
           </div>
           <button
@@ -361,7 +429,7 @@ export const ImportModal: React.FC<ImportModalProps> = ({
                 : "bg-dy-card/70 text-dy-muted hover:text-dy-text"
             }`}
           >
-            同步私密页
+            同步作品
           </button>
           <button
             type="button"
@@ -390,54 +458,147 @@ export const ImportModal: React.FC<ImportModalProps> = ({
 
         {activeTab === "sync" ? (
           <div className="flex flex-1 flex-col overflow-hidden p-4 sm:p-5">
+            {/* 双平台切换胶囊（抖音 / 小黑盒） */}
+            {isTauriDesktop() && (
+              <div className="mb-3 flex items-center justify-between gap-2">
+                <div className="inline-flex items-center gap-1 rounded-xl border border-white/[0.08] bg-dy-bg/80 p-1">
+                  <button
+                    type="button"
+                    onClick={() => switchSyncPlatform("douyin")}
+                    className={`rounded-lg px-3 py-1 text-xs font-medium transition ${
+                      syncPlatform === "douyin"
+                        ? "bg-white/[0.14] text-white shadow-sm"
+                        : "text-dy-muted hover:text-white"
+                    }`}
+                  >
+                    抖音私密页
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => switchSyncPlatform("heybox")}
+                    className={`rounded-lg px-3 py-1 text-xs font-medium transition ${
+                      syncPlatform === "heybox"
+                        ? "bg-[#4A78D6] text-white shadow-sm"
+                        : "text-dy-muted hover:text-white"
+                    }`}
+                  >
+                    小黑盒仅自己可见
+                  </button>
+                </div>
+                <span className="hidden text-[11px] text-dy-muted sm:inline">
+                  {syncPlatform === "heybox"
+                    ? "登录态与抖音完全隔离，支持 MP4 / HLS"
+                    : "仅被动记录你滚动浏览的私密作品"}
+                </span>
+              </div>
+            )}
+
             {/* 两步操作条 */}
             <div className="rounded-xl border border-dy-border/80 bg-dy-bg/70 p-3.5 sm:p-4">
               <div className="flex flex-wrap items-center gap-2">
-                <button
-                  type="button"
-                  onClick={handleOpenPrivatePage}
-                  disabled={isOpeningPage}
-                  className="inline-flex items-center gap-1.5 rounded-lg border border-dy-border bg-dy-card px-3.5 py-2 text-xs font-medium text-dy-text transition hover:border-dy-accent/60 hover:bg-dy-surface disabled:opacity-50"
-                >
-                  {isOpeningPage ? (
-                    <Loader2 className="h-3.5 w-3.5 animate-spin" />
-                  ) : (
-                    <ExternalLink className="h-3.5 w-3.5 text-dy-accent" />
-                  )}
-                  1. 打开抖音私密页
-                </button>
+                {syncPlatform === "heybox" ? (
+                  <>
+                    <button
+                      type="button"
+                      onClick={() => handleOpenPrivatePage("creator")}
+                      disabled={isOpeningPage}
+                      className="inline-flex items-center gap-1.5 rounded-lg border border-dy-border bg-dy-card px-3.5 py-2 text-xs font-medium text-dy-text transition hover:border-[#4A78D6]/70 hover:bg-dy-surface disabled:opacity-50"
+                    >
+                      {isOpeningPage ? (
+                        <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                      ) : (
+                        <ExternalLink className="h-3.5 w-3.5 text-[#6E9BF2]" />
+                      )}
+                      1. 打开小黑盒创作者中心
+                    </button>
 
-                <button
-                  type="button"
-                  onClick={handleExtract}
-                  disabled={isExtracting}
-                  className="inline-flex items-center gap-1.5 rounded-lg bg-dy-accent px-3.5 py-2 text-xs font-medium text-white transition hover:bg-dy-accent/90 disabled:opacity-50"
-                >
-                  {isExtracting ? (
-                    <Loader2 className="h-3.5 w-3.5 animate-spin" />
-                  ) : (
-                    <RefreshCw className="h-3.5 w-3.5" />
-                  )}
-                  2. 提取当前已加载作品
-                </button>
+                    <button
+                      type="button"
+                      onClick={() => handleOpenPrivatePage("profile")}
+                      disabled={isOpeningPage}
+                      className="inline-flex items-center gap-1 rounded-lg border border-white/10 bg-white/[0.04] px-2.5 py-2 text-xs text-dy-muted transition hover:bg-white/[0.08] hover:text-white disabled:opacity-50"
+                      title="如果在个人主页查看仅自己可见帖子，可点此打开"
+                    >
+                      个人主页
+                    </button>
+
+                    <button
+                      type="button"
+                      onClick={handleExtract}
+                      disabled={isExtracting}
+                      className="inline-flex items-center gap-1.5 rounded-lg bg-[#4A78D6] px-3.5 py-2 text-xs font-medium text-white transition hover:bg-[#5785E3] disabled:opacity-50"
+                    >
+                      {isExtracting ? (
+                        <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                      ) : (
+                        <RefreshCw className="h-3.5 w-3.5" />
+                      )}
+                      2. 提取当前已加载作品
+                    </button>
+                  </>
+                ) : (
+                  <>
+                    <button
+                      type="button"
+                      onClick={() => handleOpenPrivatePage("creator")}
+                      disabled={isOpeningPage}
+                      className="inline-flex items-center gap-1.5 rounded-lg border border-dy-border bg-dy-card px-3.5 py-2 text-xs font-medium text-dy-text transition hover:border-dy-accent/60 hover:bg-dy-surface disabled:opacity-50"
+                    >
+                      {isOpeningPage ? (
+                        <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                      ) : (
+                        <ExternalLink className="h-3.5 w-3.5 text-dy-accent" />
+                      )}
+                      1. 打开抖音私密页
+                    </button>
+
+                    <button
+                      type="button"
+                      onClick={handleExtract}
+                      disabled={isExtracting}
+                      className="inline-flex items-center gap-1.5 rounded-lg bg-dy-accent px-3.5 py-2 text-xs font-medium text-white transition hover:bg-dy-accent/90 disabled:opacity-50"
+                    >
+                      {isExtracting ? (
+                        <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                      ) : (
+                        <RefreshCw className="h-3.5 w-3.5" />
+                      )}
+                      2. 提取当前已加载作品
+                    </button>
+                  </>
+                )}
               </div>
 
-              <ol className="mt-3 space-y-1 text-[11px] leading-relaxed text-dy-muted">
-                <li>
-                  • 点「打开抖音私密页」后会自动尝试切到
-                  <span className="text-dy-text">「我的 → 作品 → 私密作品 🔒」</span>
-                  （如未登录可先在内置页面用验证码/密码登录）。
-                </li>
-                <li>
-                  • 手动向下滚动直到加载完你的私密作品（后台会自动被动记录滚过的私密列表，不发额外爬虫请求）。
-                </li>
-                <li>
-                  •{" "}
-                  {android
-                    ? "滚完后直接点击内置页面底部的「提取并导入」，即可回到这里确认入库并自动缓存封面。"
-                    : "滚完后回到这里点击「提取当前已加载作品」，确认无误后一键入库并自动缓存本地封面图。"}
-                </li>
-              </ol>
+              {syncPlatform === "heybox" ? (
+                <ol className="mt-3 space-y-1 text-[11px] leading-relaxed text-dy-muted">
+                  <li>
+                    • 点「打开小黑盒创作者中心」（或「个人主页」），使用小黑盒 App 扫码或验证码登录你的账号。
+                  </li>
+                  <li>
+                    • 切换到你的<span className="text-dy-text">「内容管理 / 我的视频」</span>并向下滚动加载出带有「仅自己可见」标记的视频（后台仅被动记录页面数据）。
+                  </li>
+                  <li>
+                    • 回到这里点「提取当前已加载作品」勾选入库；若网页端未列出某条帖子，也可直接去「手动导入」粘贴帖子分享链接。
+                  </li>
+                </ol>
+              ) : (
+                <ol className="mt-3 space-y-1 text-[11px] leading-relaxed text-dy-muted">
+                  <li>
+                    • 点「打开抖音私密页」后会自动尝试切到
+                    <span className="text-dy-text">「我的 → 作品 → 私密作品 🔒」</span>
+                    （如未登录可先在内置页面用验证码/密码登录）。
+                  </li>
+                  <li>
+                    • 手动向下滚动直到加载完你的私密作品（后台会自动被动记录滚过的私密列表，不发额外爬虫请求）。
+                  </li>
+                  <li>
+                    •{" "}
+                    {android
+                      ? "滚完后直接点击内置页面底部的「提取并导入」，即可回到这里确认入库并自动缓存封面。"
+                      : "滚完后回到这里点击「提取当前已加载作品」，确认无误后一键入库并自动缓存本地封面图。"}
+                  </li>
+                </ol>
+              )}
             </div>
 
             {syncError && (
@@ -458,14 +619,30 @@ export const ImportModal: React.FC<ImportModalProps> = ({
                     <span className="rounded bg-emerald-500/15 px-2 py-0.5 text-[11px] text-emerald-300">
                       新增 {newOnlyCount} 条
                     </span>
+                    {syncPlatform === "heybox" && privateOnlyCount > 0 && (
+                      <span className="rounded bg-violet-500/15 px-2 py-0.5 text-[11px] text-violet-300">
+                        仅自己可见 {privateOnlyCount} 条
+                      </span>
+                    )}
                     {!extractResult.is_private_page && (
                       <span className="rounded bg-amber-500/15 px-2 py-0.5 text-[11px] text-amber-300">
-                        当前似乎不在「私密」页，请确认内容
+                        {syncPlatform === "heybox"
+                          ? "请确认当前在自己的内容管理/主页"
+                          : "当前似乎不在「私密」页，请确认内容"}
                       </span>
                     )}
                   </div>
 
                   <div className="flex items-center gap-1.5 text-[11px]">
+                    {syncPlatform === "heybox" && privateOnlyCount > 0 && (
+                      <button
+                        type="button"
+                        onClick={selectPrivateOnly}
+                        className="rounded bg-violet-500/15 px-2 py-1 text-violet-200 hover:bg-violet-500/25"
+                      >
+                        仅选私密
+                      </button>
+                    )}
                     <button
                       type="button"
                       onClick={selectAll}
@@ -528,10 +705,23 @@ export const ImportModal: React.FC<ImportModalProps> = ({
 
                         <div className="min-w-0 flex-1">
                           <p className="truncate text-xs font-medium text-dy-text">
-                            {item.title || `私密作品 ${item.aweme_id.slice(-6)}`}
+                            {item.title ||
+                              (syncPlatform === "heybox"
+                                ? `小黑盒视频 ${getRawSourceId(item.aweme_id).slice(-6)}`
+                                : `私密作品 ${item.aweme_id.slice(-6)}`)}
                           </p>
-                          <div className="mt-0.5 flex items-center gap-2 font-mono text-[10px] text-dy-muted">
-                            <span>{item.aweme_id}</span>
+                          <div className="mt-0.5 flex flex-wrap items-center gap-1.5 font-mono text-[10px] text-dy-muted">
+                            <span>{getRawSourceId(item.aweme_id)}</span>
+                            {item.is_private && (
+                              <span className="rounded bg-violet-500/20 px-1.5 py-0.5 font-sans text-[10px] text-violet-200">
+                                仅自己可见
+                              </span>
+                            )}
+                            {syncPlatform === "heybox" && item.has_video && (
+                              <span className="rounded bg-sky-500/20 px-1.5 py-0.5 font-sans text-[10px] text-sky-200">
+                                视频
+                              </span>
+                            )}
                             {existed && (
                               <span className="rounded bg-white/10 px-1.5 py-0.5 font-sans text-[10px] text-dy-muted">
                                 已在库中（可刷新封面）
@@ -675,7 +865,7 @@ export const ImportModal: React.FC<ImportModalProps> = ({
           >
             <div>
               <label className="mb-1.5 block text-xs font-medium text-dy-text">
-                视频链接 / 作品 ID（每行一条）
+                抖音 / 小黑盒链接或作品 ID（每行一条，自动识别来源）
               </label>
               <textarea
                 rows={7}
@@ -685,7 +875,7 @@ export const ImportModal: React.FC<ImportModalProps> = ({
                   setManualError(null);
                 }}
                 placeholder={
-                  "例如：\nhttps://www.douyin.com/video/7321098765432109876\n7321098765432109877 我的自定义标题"
+                  "支持混贴抖音与小黑盒链接，例如：\nhttps://www.douyin.com/video/7321098765432109876\nhttps://www.xiaoheihe.cn/app/bbs/link/123456789 我的小黑盒视频\nheybox_123456789 自定义标题"
                 }
                 className="w-full rounded-xl border border-dy-border bg-dy-bg p-3 font-mono text-xs text-dy-text placeholder:text-dy-muted/60 focus:border-dy-accent focus:outline-none"
               />

@@ -2,6 +2,7 @@ use std::collections::HashMap;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, RwLock};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use reqwest::Url;
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::net::{TcpListener, TcpStream};
 
@@ -12,6 +13,8 @@ struct ProxyEntry {
     urls: Vec<String>,
     default_mime: String,
     cookie_header: Option<String>,
+    referer: String,
+    cookie_domains: Vec<String>,
 }
 
 #[derive(Clone)]
@@ -104,6 +107,8 @@ impl MediaProxyState {
         urls: Vec<String>,
         default_mime: &str,
         cookie_header: Option<String>,
+        referer: &str,
+        cookie_domains: Vec<String>,
     ) -> Result<String, String> {
         let port = self.ensure_started().await?;
         let seq = self.inner.counter.fetch_add(1, Ordering::Relaxed);
@@ -127,6 +132,8 @@ impl MediaProxyState {
                     urls,
                     default_mime: default_mime.to_string(),
                     cookie_header,
+                    referer: referer.to_string(),
+                    cookie_domains,
                 },
             );
         }
@@ -150,12 +157,203 @@ impl MediaProxyState {
     }
 }
 
+fn percent_encode(input: &str) -> String {
+    let mut out = String::with_capacity(input.len() + 16);
+    for &b in input.as_bytes() {
+        let safe = matches!(
+            b,
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~'
+        );
+        if safe {
+            out.push(b as char);
+        } else {
+            out.push('%');
+            let hi = b >> 4;
+            let lo = b & 0x0f;
+            out.push(if hi < 10 { (b'0' + hi) as char } else { (b'A' + hi - 10) as char });
+            out.push(if lo < 10 { (b'0' + lo) as char } else { (b'A' + lo - 10) as char });
+        }
+    }
+    out
+}
+
+fn percent_decode(input: &str) -> Option<String> {
+    let bytes = input.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'%' => {
+                if i + 2 >= bytes.len() {
+                    return None;
+                }
+                let hi = (bytes[i + 1] as char).to_digit(16)?;
+                let lo = (bytes[i + 2] as char).to_digit(16)?;
+                out.push(((hi << 4) | lo) as u8);
+                i += 3;
+            }
+            b'+' => {
+                out.push(b' ');
+                i += 1;
+            }
+            b => {
+                out.push(b);
+                i += 1;
+            }
+        }
+    }
+    String::from_utf8(out).ok()
+}
+
+fn extract_query_param(raw_query: &str, name: &str) -> Option<String> {
+    for pair in raw_query.split('&') {
+        if let Some((k, v)) = pair.split_once('=') {
+            if k == name {
+                return percent_decode(v);
+            }
+        }
+    }
+    None
+}
+
+fn host_matches_domains(host: &str, domains: &[String]) -> bool {
+    let lower = host.to_ascii_lowercase();
+    for d in domains {
+        let dom = d.trim().trim_start_matches('.').to_ascii_lowercase();
+        if dom.is_empty() {
+            continue;
+        }
+        if lower == dom || lower.ends_with(&format!(".{dom}")) {
+            return true;
+        }
+    }
+    false
+}
+
+fn is_hls_manifest(url: &str, content_type: &str, default_mime: &str) -> bool {
+    let ct_low = content_type.to_ascii_lowercase();
+    let dm_low = default_mime.to_ascii_lowercase();
+    if ct_low.contains("mpegurl") || dm_low.contains("mpegurl") {
+        return true;
+    }
+    let path_only = url.split('?').next().unwrap_or(url).to_ascii_lowercase();
+    path_only.ends_with(".m3u8")
+}
+
+fn rewrite_m3u8_manifest(manifest: &str, base_url: &Url, proxy_hls_prefix: &str) -> String {
+    let mut out = String::with_capacity(manifest.len() + 256);
+
+    for raw_line in manifest.lines() {
+        let line = raw_line.trim_end_matches('\r');
+        let trimmed = line.trim();
+
+        if trimmed.is_empty() {
+            out.push_str("\n");
+            continue;
+        }
+
+        if trimmed.starts_with('#') {
+            // 重写 #EXT-X-KEY / #EXT-X-MAP / #EXT-X-MEDIA 等标签内的 URI="..."
+            if let Some(rewritten) = rewrite_tag_uri_attr(line, base_url, proxy_hls_prefix) {
+                out.push_str(&rewritten);
+            } else {
+                out.push_str(line);
+            }
+            out.push('\n');
+            continue;
+        }
+
+        if let Ok(resolved) = base_url.join(trimmed) {
+            let s = resolved.as_str();
+            if s.starts_with("http://") || s.starts_with("https://") {
+                out.push_str(proxy_hls_prefix);
+                out.push_str(&percent_encode(s));
+                out.push('\n');
+                continue;
+            }
+        }
+
+        out.push_str(line);
+        out.push('\n');
+    }
+
+    out
+}
+
+fn rewrite_tag_uri_attr(line: &str, base_url: &Url, proxy_hls_prefix: &str) -> Option<String> {
+    let marker = "URI=\"";
+    let start_idx = line.find(marker)?;
+    let val_start = start_idx + marker.len();
+    let rest = &line[val_start..];
+    let end_rel = rest.find('"')?;
+    let raw_uri = &rest[..end_rel];
+    let resolved = base_url.join(raw_uri.trim()).ok()?;
+    let resolved_str = resolved.as_str();
+    if !resolved_str.starts_with("http://") && !resolved_str.starts_with("https://") {
+        return None;
+    }
+
+    let mut rebuilt = String::with_capacity(line.len() + proxy_hls_prefix.len() + 64);
+    rebuilt.push_str(&line[..val_start]);
+    rebuilt.push_str(proxy_hls_prefix);
+    rebuilt.push_str(&percent_encode(resolved_str));
+    rebuilt.push_str(&rest[end_rel..]);
+    Some(rebuilt)
+}
+
 async fn write_error(socket: &mut TcpStream, status: &str, body: &str) {
     let resp = format!(
         "HTTP/1.1 {status}\r\nContent-Type: text/plain; charset=utf-8\r\nContent-Length: {}\r\nAccess-Control-Allow-Origin: *\r\nConnection: close\r\n\r\n{body}",
         body.len()
     );
     let _ = socket.write_all(resp.as_bytes()).await;
+}
+
+async fn fetch_upstream(
+    client: &reqwest::Client,
+    url: &str,
+    referer: &str,
+    cookie_header: Option<&str>,
+    cookie_domains: &[String],
+    range_header: Option<&str>,
+    default_mime: &str,
+) -> Option<reqwest::Response> {
+    let host_raw = url.split('/').nth(2).unwrap_or("unknown");
+    let host = host_raw.split(':').next().unwrap_or(host_raw);
+
+    let mut req = client.get(url).header("Accept", "*/*");
+    if !referer.is_empty() {
+        req = req.header("Referer", referer);
+    }
+
+    if let Some(cookie) = cookie_header {
+        if !cookie.is_empty() && host_matches_domains(host, cookie_domains) {
+            req = req.header("Cookie", cookie);
+        }
+    }
+
+    if let Some(rng) = range_header {
+        req = req.header("Range", rng);
+    }
+
+    if let Ok(resp) = req.send().await {
+        let ct_low = resp
+            .headers()
+            .get(reqwest::header::CONTENT_TYPE)
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or("")
+            .to_ascii_lowercase();
+        let expecting_hls = is_hls_manifest(url, &ct_low, default_mime);
+        let bad_non_media = !expecting_hls
+            && (default_mime.starts_with("video/") || default_mime.starts_with("audio/"))
+            && (ct_low.contains("text/html")
+                || ct_low.contains("application/json")
+                || ct_low.contains("text/plain"));
+        if resp.status().is_success() && !bad_non_media {
+            return Some(resp);
+        }
+    }
+    None
 }
 
 async fn handle_connection(mut socket: TcpStream, inner: Arc<ProxyInner>) -> Result<(), ()> {
@@ -167,8 +365,11 @@ async fn handle_connection(mut socket: TcpStream, inner: Arc<ProxyInner>) -> Res
 
     let mut parts = request_line.split_whitespace();
     let method = parts.next().unwrap_or("");
-    let raw_path = parts.next().unwrap_or("");
-    let path = raw_path.split('?').next().unwrap_or("");
+    let raw_target = parts.next().unwrap_or("");
+    let (path, raw_query) = match raw_target.split_once('?') {
+        Some((p, q)) => (p, Some(q)),
+        None => (raw_target, None),
+    };
 
     let mut range_header: Option<String> = None;
     let mut line = String::new();
@@ -199,13 +400,33 @@ async fn handle_connection(mut socket: TcpStream, inner: Arc<ProxyInner>) -> Res
         return Ok(());
     }
 
-    let expected_prefix = format!("/media/{}/", inner.token);
-    let key = match path.strip_prefix(&expected_prefix) {
-        Some(k) if !k.is_empty() => k.to_string(),
-        _ => {
+    let media_prefix = format!("/media/{}/", inner.token);
+    let hls_prefix = format!("/hls/{}/", inner.token);
+
+    let (key, explicit_hls_url) = if let Some(k) = path.strip_prefix(&media_prefix) {
+        if k.is_empty() {
             write_error(&mut socket, "404 Not Found", "Not found").await;
             return Ok(());
         }
+        (k.to_string(), None)
+    } else if let Some(k) = path.strip_prefix(&hls_prefix) {
+        if k.is_empty() {
+            write_error(&mut socket, "404 Not Found", "Not found").await;
+            return Ok(());
+        }
+        let target_url = raw_query
+            .and_then(|q| extract_query_param(q, "u"))
+            .filter(|u| u.starts_with("http://") || u.starts_with("https://"));
+        match target_url {
+            Some(u) => (k.to_string(), Some(u)),
+            None => {
+                write_error(&mut socket, "400 Bad Request", "Invalid HLS target").await;
+                return Ok(());
+            }
+        }
+    } else {
+        write_error(&mut socket, "404 Not Found", "Not found").await;
+        return Ok(());
     };
 
     let found = {
@@ -215,10 +436,12 @@ async fn handle_connection(mut socket: TcpStream, inner: Arc<ProxyInner>) -> Res
                 entry.urls.clone(),
                 entry.default_mime.clone(),
                 entry.cookie_header.clone(),
+                entry.referer.clone(),
+                entry.cookie_domains.clone(),
             )
         })
     };
-    let (urls, default_mime, cookie_header) = match found {
+    let (urls, default_mime, cookie_header, referer, cookie_domains) = match found {
         Some(v) => v,
         None => {
             write_error(&mut socket, "404 Not Found", "Media key expired").await;
@@ -226,45 +449,42 @@ async fn handle_connection(mut socket: TcpStream, inner: Arc<ProxyInner>) -> Res
         }
     };
 
+    let candidate_urls: Vec<String> = match explicit_hls_url {
+        Some(u) => vec![u],
+        None => urls,
+    };
+
+    let mut chosen_url = String::new();
     let mut upstream_resp: Option<reqwest::Response> = None;
-    for url in &urls {
-        let host_raw = url.split('/').nth(2).unwrap_or("unknown");
-        let host = host_raw.split(':').next().unwrap_or(host_raw).to_ascii_lowercase();
-        let mut req = inner
-            .client
-            .get(url)
-            .header("Referer", "https://www.douyin.com/")
-            .header("Accept", "*/*");
-
-        if let Some(ref cookie) = cookie_header {
-            let is_douyin_host = host == "douyin.com"
-                || host.ends_with(".douyin.com")
-                || host == "iesdouyin.com"
-                || host.ends_with(".iesdouyin.com");
-            if !cookie.is_empty() && is_douyin_host {
-                req = req.header("Cookie", cookie);
+    for url in &candidate_urls {
+        let effective_mime = if path.starts_with(&hls_prefix) {
+            if url.split('?').next().unwrap_or(url).to_ascii_lowercase().ends_with(".m3u8") {
+                "application/vnd.apple.mpegurl"
+            } else {
+                "application/octet-stream"
             }
-        }
-
-        if let Some(ref rng) = range_header {
-            req = req.header("Range", rng);
-        }
-
-        if let Ok(resp) = req.send().await {
-            let ct_low = resp
-                .headers()
-                .get(reqwest::header::CONTENT_TYPE)
-                .and_then(|v| v.to_str().ok())
-                .unwrap_or("")
-                .to_ascii_lowercase();
-            let bad_non_media = (default_mime.starts_with("video/") || default_mime.starts_with("audio/"))
-                && (ct_low.contains("text/html")
-                    || ct_low.contains("application/json")
-                    || ct_low.contains("text/plain"));
-            if resp.status().is_success() && !bad_non_media {
-                upstream_resp = Some(resp);
-                break;
-            }
+        } else {
+            default_mime.as_str()
+        };
+        let eff_range = if is_hls_manifest(url, "", effective_mime) {
+            None
+        } else {
+            range_header.as_deref()
+        };
+        if let Some(resp) = fetch_upstream(
+            &inner.client,
+            url,
+            &referer,
+            cookie_header.as_deref(),
+            &cookie_domains,
+            eff_range,
+            effective_mime,
+        )
+        .await
+        {
+            chosen_url = url.clone();
+            upstream_resp = Some(resp);
+            break;
         }
     }
 
@@ -276,6 +496,44 @@ async fn handle_connection(mut socket: TcpStream, inner: Arc<ProxyInner>) -> Res
         }
     };
 
+    let raw_ct = resp
+        .headers()
+        .get(reqwest::header::CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("")
+        .to_string();
+
+    // 若为 HLS .m3u8 播放列表，在内存中将分片/子列表/密钥 URI 重写回本机代理（零落盘）
+    if is_hls_manifest(&chosen_url, &raw_ct, &default_mime) {
+        let final_url = resp.url().clone();
+        let port = inner.port.read().ok().and_then(|g| *g).unwrap_or(0);
+        let hls_base = format!("http://127.0.0.1:{port}/hls/{}/{key}?u=", inner.token);
+
+        if method == "HEAD" {
+            let headers = "HTTP/1.1 200 OK\r\nContent-Type: application/vnd.apple.mpegurl; charset=utf-8\r\nAccess-Control-Allow-Origin: *\r\nCache-Control: no-store\r\nConnection: close\r\n\r\n";
+            let _ = socket.write_all(headers.as_bytes()).await;
+            return Ok(());
+        }
+
+        let body_text = match resp.text().await {
+            Ok(t) => t,
+            Err(_) => {
+                write_error(&mut socket, "502 Bad Gateway", "Failed to read HLS manifest").await;
+                return Ok(());
+            }
+        };
+        let rewritten = rewrite_m3u8_manifest(&body_text, &final_url, &hls_base);
+        let bytes = rewritten.as_bytes();
+        let headers = format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: application/vnd.apple.mpegurl; charset=utf-8\r\nContent-Length: {}\r\nAccess-Control-Allow-Origin: *\r\nCache-Control: no-store\r\nConnection: close\r\n\r\n",
+            bytes.len()
+        );
+        if socket.write_all(headers.as_bytes()).await.is_ok() {
+            let _ = socket.write_all(bytes).await;
+        }
+        return Ok(());
+    }
+
     let status_code = resp.status();
     let status_line = format!(
         "{} {}",
@@ -283,13 +541,24 @@ async fn handle_connection(mut socket: TcpStream, inner: Arc<ProxyInner>) -> Res
         status_code.canonical_reason().unwrap_or("OK")
     );
 
-    let content_type = resp
-        .headers()
-        .get(reqwest::header::CONTENT_TYPE)
-        .and_then(|v| v.to_str().ok())
-        .filter(|s| !s.is_empty() && !s.contains("octet-stream"))
-        .unwrap_or(&default_mime)
-        .to_string();
+    let fallback_mime = if path.starts_with(&hls_prefix) {
+        let low = chosen_url.to_ascii_lowercase();
+        if low.contains(".m4s") || low.contains(".mp4") {
+            "video/mp4"
+        } else if low.contains(".ts") {
+            "video/mp2t"
+        } else {
+            "application/octet-stream"
+        }
+    } else {
+        default_mime.as_str()
+    };
+
+    let content_type = if !raw_ct.is_empty() && !raw_ct.contains("octet-stream") {
+        raw_ct
+    } else {
+        fallback_mime.to_string()
+    };
 
     let content_length = resp
         .headers()
@@ -330,4 +599,43 @@ async fn handle_connection(mut socket: TcpStream, inner: Arc<ProxyInner>) -> Res
     }
 
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn percent_encode_decode_roundtrip() {
+        let raw = "https://cdn.xiaoheihe.cn/v/abc 123/seg_01.ts?a=1&b=2%203";
+        let enc = percent_encode(raw);
+        assert!(!enc.contains('?'));
+        assert!(!enc.contains('&'));
+        assert_eq!(percent_decode(&enc).as_deref(), Some(raw));
+    }
+
+    #[test]
+    fn rewrites_relative_hls_segments_and_tag_uris() {
+        let base = Url::parse("https://vod.xiaoheihe.cn/stream/720p/index.m3u8?auth=abc").unwrap();
+        let manifest = "#EXTM3U\n#EXT-X-VERSION:3\n#EXT-X-KEY:METHOD=AES-128,URI=\"key.bin\"\n#EXT-X-MAP:URI=\"../init.mp4\"\n#EXTINF:4.0,\nseg001.ts\nhttps://other.cdn.com/seg002.ts?x=1\n";
+        let prefix = "http://127.0.0.1:9999/hls/tok/m1?u=";
+        let rewritten = rewrite_m3u8_manifest(manifest, &base, prefix);
+
+        assert!(rewritten.contains(&format!(
+            "URI=\"{prefix}{}\"",
+            percent_encode("https://vod.xiaoheihe.cn/stream/720p/key.bin")
+        )));
+        assert!(rewritten.contains(&format!(
+            "URI=\"{prefix}{}\"",
+            percent_encode("https://vod.xiaoheihe.cn/stream/init.mp4")
+        )));
+        assert!(rewritten.contains(&format!(
+            "{prefix}{}",
+            percent_encode("https://vod.xiaoheihe.cn/stream/720p/seg001.ts")
+        )));
+        assert!(rewritten.contains(&format!(
+            "{prefix}{}",
+            percent_encode("https://other.cdn.com/seg002.ts?x=1")
+        )));
+    }
 }

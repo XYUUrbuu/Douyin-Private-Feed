@@ -1311,3 +1311,859 @@ pub const DOUYIN_RESOLVER_INIT_SCRIPT: &str = r#"
 })();
 "#;
 
+/// 注入到小黑盒登录/个人主页/创作者中心窗口的轻量被动监听脚本。
+/// 合规边界：绝不主动发起任何额外请求，仅在用户自己登录并滚动浏览个人主页或创作者中心时，
+/// 被动记录网页自身拉取的帖子/视频列表 JSON（含「仅自己可见」状态标记与封面地址）。
+pub const HEYBOX_SYNC_INIT_SCRIPT: &str = r#"
+(function () {
+  if (window.__DPF_HEYBOX_SYNC_INSTALLED__) return;
+  window.__DPF_HEYBOX_SYNC_INSTALLED__ = true;
+
+  const store = (window.__DPF_HEYBOX_CAPTURED__ = window.__DPF_HEYBOX_CAPTURED__ || new Map());
+
+  function normalizeHttpUrl(u) {
+    if (typeof u !== "string") return null;
+    const s = u.trim();
+    if (s.startsWith("//")) return "https:" + s;
+    if (s.startsWith("http://") || s.startsWith("https://")) return s;
+    return null;
+  }
+
+  function stripHtml(str) {
+    if (typeof str !== "string") return "";
+    return str.replace(/<[^>]+>/g, " ").replace(/\s+/g, " ").trim();
+  }
+
+  function parseRichBlocks(raw) {
+    if (Array.isArray(raw)) return raw;
+    if (typeof raw === "string" && (raw.trim().startsWith("[") || raw.trim().startsWith("{"))) {
+      try {
+        const parsed = JSON.parse(raw);
+        if (Array.isArray(parsed)) return parsed;
+        if (parsed && Array.isArray(parsed.blocks)) return parsed.blocks;
+      } catch (_) {}
+    }
+    return [];
+  }
+
+  function detectHeyboxPrivate(item, rawJsonText) {
+    if (!item || typeof item !== "object") return false;
+    if (
+      item.is_private === true ||
+      item.is_private === 1 ||
+      item.only_self === true ||
+      item.only_self === 1 ||
+      item.only_me === true ||
+      item.only_me === 1 ||
+      item.self_visible === true ||
+      item.self_visible === 1 ||
+      item.private === true ||
+      item.private === 1
+    ) {
+      return true;
+    }
+    const vis = item.visible_type ?? item.visibility ?? item.privacy ?? item.show_range ?? item.permission ?? item.view_permission;
+    if (typeof vis === "string") {
+      const low = vis.toLowerCase();
+      if (low.includes("self") || low.includes("private") || low.includes("me") || vis.includes("仅自己")) {
+        return true;
+      }
+    }
+    // 小黑盒常见数值权限：2 或 3 常代表仅自己可见（结合文案再次校验）
+    if (item.privacy === 1 || item.privacy === 2 || item.visible_type === 2 || item.show_range === 2) {
+      return true;
+    }
+    const textFields = [
+      item.status_text,
+      item.permission_text,
+      item.visibility_text,
+      item.visible_text,
+      item.privacy_text,
+      item.tag_text,
+      item.audit_desc,
+      item.state_desc,
+    ];
+    for (const tf of textFields) {
+      if (typeof tf === "string" && (tf.includes("仅自己") || tf.includes("私密"))) {
+        return true;
+      }
+    }
+    if (rawJsonText && (rawJsonText.includes("仅自己可见") || rawJsonText.includes("\"only_self\":true"))) {
+      return true;
+    }
+    return false;
+  }
+
+  function pickHeyboxCoverAndVideo(item) {
+    let cover = null;
+    let hasVideo = Boolean(
+      item.has_video ||
+      item.is_video ||
+      item.video_url ||
+      item.videoUrl ||
+      item.video_m3u8 ||
+      item.m3u8_url ||
+      item.play_url ||
+      item.video ||
+      item.link_type === "video" ||
+      item.content_type === "video" ||
+      Number(item.link_type) === 2 ||
+      Number(item.content_type) === 2
+    );
+
+    const coverCandidates = [
+      item.video_thumb,
+      item.video_cover,
+      item.video && item.video.thumb,
+      item.video && item.video.cover,
+      item.video && item.video.poster,
+      item.cover,
+      item.thumb,
+      item.thumbnail,
+      item.img,
+      item.image,
+      Array.isArray(item.imgs) && item.imgs[0],
+      Array.isArray(item.images) && item.images[0],
+      Array.isArray(item.thumbs) && item.thumbs[0],
+    ];
+    for (const c of coverCandidates) {
+      if (typeof c === "string") {
+        const u = normalizeHttpUrl(c);
+        if (u) { cover = u; break; }
+      } else if (c && typeof c === "object") {
+        const u = normalizeHttpUrl(c.url || c.thumb || c.src || c.cover || c.original);
+        if (u) { cover = u; break; }
+      }
+    }
+
+    const blocks = parseRichBlocks(item.text || item.content || item.body);
+    for (const b of blocks) {
+      if (!b || typeof b !== "object") continue;
+      const t = String(b.type || "").toLowerCase();
+      if (t === "video" || b.video_url || b.m3u8 || (typeof b.url === "string" && (b.url.includes(".m3u8") || b.url.includes(".mp4")))) {
+        hasVideo = true;
+        if (!cover) {
+          cover = normalizeHttpUrl(b.thumb || b.cover || b.poster || b.img || b.snapshot);
+        }
+      } else if (!cover && (t === "img" || t === "image")) {
+        cover = normalizeHttpUrl(b.url || b.thumb || b.src);
+      }
+    }
+
+    return { cover, hasVideo };
+  }
+
+  function recordHeyboxItem(item, urlHint) {
+    if (!item || typeof item !== "object") return;
+    const rawIdVal = item.link_id || item.linkid || item.linkId || item.article_id;
+    if (!rawIdVal) return;
+    const rawId = String(rawIdVal).trim();
+    if (!/^\d{5,18}$/.test(rawId)) return;
+
+    // 过滤明显不是帖子/稿件的嵌套对象（如纯用户资料或评论）
+    if (item.comment_id && !item.title && !item.video && !item.imgs && !item.text) return;
+
+    const { cover, hasVideo } = pickHeyboxCoverAndVideo(item);
+    const titleRaw = stripHtml(item.title || item.description || item.summary || "");
+    const title = titleRaw || `小黑盒视频 ${rawId.slice(-6)}`;
+
+    let createdAt = null;
+    const ts = Number(item.create_at || item.create_time || item.created_at || item.modify_at || 0);
+    if (ts > 1_000_000_000_000) {
+      createdAt = new Date(ts).toISOString();
+    } else if (ts > 1_000_000_000) {
+      createdAt = new Date(ts * 1000).toISOString();
+    }
+
+    const isPrivate =
+      detectHeyboxPrivate(item, "") ||
+      String(urlHint || "").toLowerCase().includes("private") ||
+      String(urlHint || "").toLowerCase().includes("self");
+
+    const sourceUrl =
+      normalizeHttpUrl(item.share_url || item.web_url) ||
+      `https://www.xiaoheihe.cn/app/bbs/link/${rawId}`;
+
+    const fullId = "heybox_" + rawId;
+    const prev = store.get(fullId);
+    store.set(fullId, {
+      aweme_id: fullId,
+      platform: "heybox",
+      title: title.length >= (prev?.title?.length || 0) && !title.startsWith("小黑盒视频 ")
+        ? title
+        : (prev?.title || title),
+      cover_url: cover || prev?.cover_url || null,
+      created_at: createdAt || prev?.created_at || null,
+      is_private: Boolean(isPrivate || prev?.is_private),
+      has_video: Boolean(hasVideo || prev?.has_video),
+      source_url: sourceUrl || prev?.source_url || null,
+      source: "heybox_network",
+    });
+  }
+
+  function walkPayload(obj, urlHint, depth) {
+    if (!obj || typeof obj !== "object" || depth > 7) return;
+    if (Array.isArray(obj)) {
+      for (const el of obj) {
+        if (el && typeof el === "object") {
+          if (el.link_id || el.linkid || el.linkId) {
+            recordHeyboxItem(el, urlHint);
+          }
+          if (el.link && typeof el.link === "object") {
+            recordHeyboxItem(el.link, urlHint);
+          }
+          walkPayload(el, urlHint, depth + 1);
+        }
+      }
+      return;
+    }
+
+    if (obj.link_id || obj.linkid || obj.linkId) {
+      recordHeyboxItem(obj, urlHint);
+    }
+
+    for (const key of Object.keys(obj)) {
+      if (
+        key === "result" ||
+        key === "data" ||
+        key === "links" ||
+        key === "list" ||
+        key === "items" ||
+        key === "posts" ||
+        key === "articles" ||
+        key === "videos" ||
+        key === "link" ||
+        key === "moments"
+      ) {
+        walkPayload(obj[key], urlHint, depth + 1);
+      }
+    }
+  }
+
+  function shouldObserveUrl(urlStr) {
+    if (!urlStr) return false;
+    const s = String(urlStr).toLowerCase();
+    if (!s.includes("xiaoheihe.cn")) return false;
+    // 排除社区公共推荐流/评论流/热榜，专注个人主页与创作者稿件接口
+    const excluded = [
+      "/comment/",
+      "/hot/",
+      "/recommend",
+      "/feed/recommend",
+      "/game/",
+      "/mall/",
+      "/search/",
+    ];
+    if (excluded.some((p) => s.includes(p))) return false;
+    return (
+      s.includes("/bbs/") ||
+      s.includes("/user/") ||
+      s.includes("/creator/") ||
+      s.includes("/link/") ||
+      s.includes("/article/") ||
+      s.includes("/video/") ||
+      s.includes("/profile")
+    );
+  }
+
+  const origFetch = window.fetch;
+  if (typeof origFetch === "function") {
+    window.fetch = async function (...args) {
+      const resp = await origFetch.apply(this, args);
+      try {
+        const reqUrl = typeof args[0] === "string" ? args[0] : args[0]?.url || "";
+        if (shouldObserveUrl(reqUrl)) {
+          resp
+            .clone()
+            .json()
+            .then((json) => walkPayload(json, reqUrl, 0))
+            .catch(() => {});
+        }
+      } catch (_) {}
+      return resp;
+    };
+  }
+
+  const origOpen = XMLHttpRequest.prototype.open;
+  const origSend = XMLHttpRequest.prototype.send;
+  XMLHttpRequest.prototype.open = function (method, url, ...rest) {
+    this.__dpf_hb_url = typeof url === "string" ? url : String(url || "");
+    return origOpen.call(this, method, url, ...rest);
+  };
+  XMLHttpRequest.prototype.send = function (...args) {
+    try {
+      if (shouldObserveUrl(this.__dpf_hb_url)) {
+        this.addEventListener("load", function () {
+          try {
+            if (this.responseType === "" || this.responseType === "text") {
+              walkPayload(JSON.parse(this.responseText), this.__dpf_hb_url, 0);
+            } else if (this.responseType === "json" && this.response) {
+              walkPayload(this.response, this.__dpf_hb_url, 0);
+            }
+          } catch (_) {}
+        });
+      }
+    } catch (_) {}
+    return origSend.apply(this, args);
+  };
+})();
+"#;
+
+/// 在用户点击「提取当前页面已加载作品（小黑盒）」时执行的提取脚本。
+/// 同时结合：1) 滚动期间被动捕获的 API 作品列表；2) 当前页面可见 DOM 卡片（含仅自己可见标记）。
+pub const HEYBOX_EXTRACT_SCRIPT: &str = r#"
+(function () {
+  try {
+    const url = location.href || "";
+    const pageTitle = document.title || "";
+    const isSelfContext =
+      url.includes("creator") ||
+      url.includes("profile") ||
+      url.includes("user") ||
+      url.includes("manage") ||
+      (document.body && (document.body.innerText || "").includes("仅自己可见"));
+
+    function extractLinkId(str) {
+      if (!str) return null;
+      const s = String(str);
+      const m =
+        s.match(/\/bbs\/(?:web\/)?link\/(\d{5,18})/) ||
+        s.match(/\/app\/bbs\/link\/(\d{5,18})/) ||
+        s.match(/[?&]link_id=(\d{5,18})/) ||
+        s.match(/\/link\/(\d{5,18})/);
+      return m ? m[1] : null;
+    }
+
+    function pickImg(container) {
+      const imgs = Array.from(container.querySelectorAll("img"));
+      for (const img of imgs) {
+        const src = img.currentSrc || img.src || img.getAttribute("data-src") || "";
+        if (!src || !src.startsWith("http")) continue;
+        const low = src.toLowerCase();
+        if (low.includes("avatar") || low.includes("icon") || low.includes("logo") || low.includes("badge")) continue;
+        const rect = img.getBoundingClientRect();
+        if (rect.width > 0 && rect.width < 40 && rect.height > 0 && rect.height < 40) continue;
+        return src;
+      }
+      return null;
+    }
+
+    function inspectComponentProps(el) {
+      try {
+        // Vue 3 / Vue 2 / React 内部数据辅助读取
+        const vueComp = el.__vueParentComponent || el.__vue__;
+        const candidates = [];
+        if (vueComp) {
+          candidates.push(vueComp.props, vueComp.ctx, vueComp.data, vueComp.$props, vueComp.$data);
+        }
+        const rk = Object.keys(el).find((k) => k.startsWith("__reactFiber$") || k.startsWith("__reactProps$"));
+        if (rk) {
+          let node = el[rk];
+          for (let d = 0; d < 6 && node; d++) {
+            candidates.push(node.memoizedProps || node.pendingProps || node);
+            node = node.return;
+          }
+        }
+        for (const c of candidates) {
+          if (!c || typeof c !== "object") continue;
+          const items = [c, c.item, c.link, c.data, c.post, c.article, c.row];
+          for (const it of items) {
+            if (!it || typeof it !== "object") continue;
+            const rid = it.link_id || it.linkid || it.linkId;
+            if (rid && /^\d{5,18}$/.test(String(rid))) {
+              return {
+                raw_id: String(rid),
+                title: String(it.title || it.description || "").trim(),
+                cover_url: it.video_thumb || it.cover || it.thumb || (Array.isArray(it.imgs) && it.imgs[0]) || null,
+                is_private: Boolean(it.is_private || it.only_self || it.privacy === 2 || it.visible_type === 2),
+                has_video: Boolean(it.has_video || it.is_video || it.video || it.video_url),
+              };
+            }
+          }
+        }
+      } catch (_) {}
+      return null;
+    }
+
+    const domMap = new Map();
+    const candidates = new Set([
+      ...document.querySelectorAll('a[href*="/link/"], a[href*="link_id="]'),
+      ...document.querySelectorAll('[data-link-id], [class*="post"], [class*="article"], [class*="video"], [class*="card"], tr, li'),
+    ]);
+
+    for (const el of candidates) {
+      const rect = el.getBoundingClientRect();
+      if (rect.width < 80 || rect.height < 48) continue;
+
+      const anchor = el.tagName === "A" ? el : el.querySelector('a[href*="/link/"], a[href*="link_id="]');
+      const href = (anchor && anchor.getAttribute("href")) || el.getAttribute("data-href") || "";
+      let rawId = el.getAttribute("data-link-id") || extractLinkId(href);
+      const compInfo = inspectComponentProps(el);
+      if (!rawId && compInfo?.raw_id) rawId = compInfo.raw_id;
+      if (!rawId || !/^\d{5,18}$/.test(rawId)) continue;
+
+      const fullId = "heybox_" + rawId;
+      const textContent = (el.innerText || "").trim();
+      const lines = textContent
+        .split(/\r?\n/)
+        .map((l) => l.trim())
+        .filter((l) => l.length >= 2 && !/^\d+$/.test(l) && !/^\d{1,2}:\d{2}$/.test(l) && l !== "仅自己可见" && l !== "编辑" && l !== "删除");
+      const title = compInfo?.title || lines[0] || `小黑盒视频 ${rawId.slice(-6)}`;
+      const coverUrl = (typeof compInfo?.cover_url === "string" ? compInfo.cover_url : null) || pickImg(el);
+      const isPrivate = Boolean(compInfo?.is_private || textContent.includes("仅自己可见") || textContent.includes("私密"));
+      const hasVideo = Boolean(
+        compInfo?.has_video ||
+        el.querySelector("video") ||
+        el.querySelector('[class*="play"], [class*="video"], [class*="duration"]') ||
+        /\d{1,2}:\d{2}/.test(textContent)
+      );
+
+      const prev = domMap.get(fullId);
+      domMap.set(fullId, {
+        aweme_id: fullId,
+        platform: "heybox",
+        title: title.length >= (prev?.title?.length || 0) ? title : prev.title,
+        cover_url: coverUrl || prev?.cover_url || null,
+        created_at: prev?.created_at || null,
+        is_private: Boolean(isPrivate || prev?.is_private),
+        has_video: Boolean(hasVideo || prev?.has_video),
+        source_url: `https://www.xiaoheihe.cn/app/bbs/link/${rawId}`,
+        source: "heybox_dom",
+      });
+    }
+
+    const capturedStore =
+      window.__DPF_HEYBOX_CAPTURED__ instanceof Map ? window.__DPF_HEYBOX_CAPTURED__ : new Map();
+    const capturedList = Array.from(capturedStore.values());
+
+    const merged = new Map();
+    for (const [id, item] of domMap.entries()) {
+      merged.set(id, item);
+    }
+    for (const item of capturedList) {
+      const prev = merged.get(item.aweme_id);
+      if (prev) {
+        merged.set(item.aweme_id, {
+          ...prev,
+          title: item.title && !item.title.startsWith("小黑盒视频 ") && item.title.length >= prev.title.length
+            ? item.title
+            : prev.title,
+          cover_url: item.cover_url || prev.cover_url || null,
+          created_at: item.created_at || prev.created_at || null,
+          is_private: Boolean(item.is_private || prev.is_private),
+          has_video: Boolean(item.has_video || prev.has_video),
+          source_url: item.source_url || prev.source_url || null,
+          source: "heybox_merged",
+        });
+      } else {
+        merged.set(item.aweme_id, item);
+      }
+    }
+
+    // 优先把「仅自己可见」且含视频的作品排在前面
+    const items = Array.from(merged.values()).sort((a, b) => {
+      const score = (x) => (x.is_private ? 4 : 0) + (x.has_video ? 2 : 0);
+      return score(b) - score(a);
+    });
+
+    return JSON.stringify({
+      ok: true,
+      url,
+      page_title: pageTitle,
+      is_private_page: isSelfContext || items.some((x) => x.is_private),
+      dom_count: domMap.size,
+      captured_count: capturedList.length,
+      items,
+    });
+  } catch (err) {
+    return JSON.stringify({
+      ok: false,
+      error: String(err && err.message ? err.message : err),
+      url: location.href || "",
+      page_title: document.title || "",
+      is_private_page: false,
+      dom_count: 0,
+      captured_count: 0,
+      items: [],
+    });
+  }
+})();
+"#;
+
+/// 注入到不可见后台小黑盒解析器 WebView（heybox-resolver）的脚本。
+/// 同时从 4 个通道提取真实视频流（MP4 / HLS .m3u8）或图文图片列表：
+/// 1) 拦截播放器实际请求的 .m3u8 / .mp4 网络流地址；
+/// 2) 拦截 api.xiaoheihe.cn 帖子详情 JSON（含富文本 text 块数组与 video 字段）；
+/// 3) 检查页面 SSR / Vue / React 状态对象；
+/// 4) 兜底扫描页面 <video> / <source> 元素（保持全程静音暂停）。
+pub const HEYBOX_RESOLVER_INIT_SCRIPT: &str = r#"
+(function () {
+  if (window.__DPF_HEYBOX_RESOLVER_INSTALLED__) return;
+  window.__DPF_HEYBOX_RESOLVER_INSTALLED__ = true;
+
+  const cache = (window.__DPF_RESOLVED_MAP__ = window.__DPF_RESOLVED_MAP__ || {});
+  let sigSeq = 0;
+  let trackedRawId = null;
+  let trackedSince = 0;
+  const interceptedMediaByTarget = new Map();
+
+  // 彻底静音并阻止后台解析窗口播放任何声音
+  try {
+    HTMLMediaElement.prototype.play = function () {
+      try {
+        this.muted = true;
+        this.volume = 0;
+        this.pause();
+      } catch (_) {}
+      return Promise.resolve();
+    };
+  } catch (_) {}
+
+  function notifyResolved(fullId) {
+    try {
+      sigSeq += 1;
+      document.title = "__DPF_RES__:" + fullId + ":" + Date.now() + ":" + sigSeq;
+    } catch (_) {}
+  }
+
+  function normalizeHttpUrl(u) {
+    if (typeof u !== "string") return null;
+    const s = u.trim();
+    if (s.startsWith("//")) return "https:" + s;
+    if (s.startsWith("http://") || s.startsWith("https://")) return s;
+    return null;
+  }
+
+  function isJunkMediaUrl(u) {
+    if (typeof u !== "string") return true;
+    const low = u.toLowerCase();
+    if (!low.startsWith("http://") && !low.startsWith("https://")) return true;
+    return (
+      low.includes("avatar") ||
+      low.includes("favicon") ||
+      low.includes("logo") ||
+      low.includes("placeholder") ||
+      low.includes("empty_video") ||
+      low.includes("login_guide") ||
+      low.includes(".svg")
+    );
+  }
+
+  function isVideoStreamUrl(u) {
+    if (!u || isJunkMediaUrl(u)) return false;
+    const path = u.split("?")[0].toLowerCase();
+    return (
+      path.endsWith(".m3u8") ||
+      path.endsWith(".mp4") ||
+      path.endsWith(".mov") ||
+      path.endsWith(".webm") ||
+      u.toLowerCase().includes(".m3u8?") ||
+      u.toLowerCase().includes(".mp4?")
+    );
+  }
+
+  function sortHeyboxVideoUrls(urls) {
+    const score = (u) => {
+      const low = u.toLowerCase();
+      const path = low.split("?")[0];
+      // 优先高清 mp4，其次高质量/主 m3u8（避开低清 preview/sd）
+      let s = path.endsWith(".mp4") ? 0 : path.endsWith(".m3u8") ? 1 : 2;
+      if (low.includes("1080") || low.includes("hd") || low.includes("high") || low.includes("orig")) s -= 0.4;
+      if (low.includes("360") || low.includes("sd") || low.includes("preview") || low.includes("low")) s += 0.5;
+      return s;
+    };
+    const uniq = [];
+    for (const u of urls) {
+      const n = normalizeHttpUrl(u);
+      if (n && !isJunkMediaUrl(n) && !uniq.includes(n)) uniq.push(n);
+    }
+    return uniq.sort((a, b) => score(a) - score(b));
+  }
+
+  function currentTargetRawId() {
+    const m =
+      location.href.match(/\/bbs\/(?:web\/)?link\/(\d{5,18})/) ||
+      location.href.match(/\/app\/bbs\/link\/(\d{5,18})/) ||
+      location.href.match(/[?&]link_id=(\d{5,18})/) ||
+      location.href.match(/\/link\/(\d{5,18})/);
+    const id = m ? m[1] : null;
+    if (id && id !== trackedRawId) {
+      trackedRawId = id;
+      trackedSince = Date.now();
+    }
+    return id;
+  }
+
+  function commitResolved(rawId, videoUrls, imageUrls, meta) {
+    if (!rawId) return null;
+    const fullId = "heybox_" + rawId;
+    const sortedVideos = sortHeyboxVideoUrls(videoUrls || []);
+    const cleanImages = [];
+    for (const img of imageUrls || []) {
+      const n = normalizeHttpUrl(img);
+      if (n && !isJunkMediaUrl(n) && !cleanImages.includes(n)) cleanImages.push(n);
+    }
+
+    if (sortedVideos.length === 0 && cleanImages.length === 0) return null;
+    const isImages = sortedVideos.length === 0 && cleanImages.length > 0;
+
+    const payload = {
+      aweme_id: fullId,
+      media_type: isImages ? "images" : "video",
+      video_urls: isImages ? [] : sortedVideos.slice(0, 8),
+      image_urls: isImages ? cleanImages : [],
+      audio_urls: [],
+      width: Number((meta && meta.width) || 0),
+      height: Number((meta && meta.height) || 0),
+      duration_ms: Number((meta && meta.duration_ms) || 0),
+      title: String((meta && meta.title) || "").trim(),
+      cover_url: normalizeHttpUrl(meta && meta.cover_url),
+    };
+
+    cache[fullId] = payload;
+    notifyResolved(fullId);
+    return payload;
+  }
+
+  function parseRichBlocks(raw) {
+    if (Array.isArray(raw)) return raw;
+    if (typeof raw === "string" && (raw.trim().startsWith("[") || raw.trim().startsWith("{"))) {
+      try {
+        const parsed = JSON.parse(raw);
+        if (Array.isArray(parsed)) return parsed;
+        if (parsed && Array.isArray(parsed.blocks)) return parsed.blocks;
+      } catch (_) {}
+    }
+    return [];
+  }
+
+  function collectMediaFromLinkObject(obj, targetRawId) {
+    if (!obj || typeof obj !== "object") return null;
+    const rid = obj.link_id || obj.linkid || obj.linkId;
+    if (rid && String(rid) !== String(targetRawId)) return null;
+
+    const videoUrls = [];
+    const imageUrls = [];
+    let width = Number(obj.video_width || (obj.video && obj.video.width) || 0);
+    let height = Number(obj.video_height || (obj.video && obj.video.height) || 0);
+    let durationSec = Number(obj.video_duration || (obj.video && obj.video.duration) || 0);
+    let coverUrl = obj.video_thumb || obj.video_cover || (obj.video && (obj.video.thumb || obj.video.cover)) || obj.cover || obj.thumb || null;
+    const title = String(obj.title || obj.description || "").trim();
+
+    function pushMaybeVideo(val) {
+      if (typeof val === "string") {
+        const n = normalizeHttpUrl(val);
+        if (n && isVideoStreamUrl(n)) videoUrls.push(n);
+      } else if (Array.isArray(val)) {
+        val.forEach(pushMaybeVideo);
+      } else if (val && typeof val === "object") {
+        for (const k of ["url", "src", "play_url", "playUrl", "video_url", "videoUrl", "m3u8_url", "mp4_url", "hd_url", "sd_url", "origin_url", "default_url"]) {
+          if (val[k]) pushMaybeVideo(val[k]);
+        }
+        if (!width && val.width) width = Number(val.width) || 0;
+        if (!height && val.height) height = Number(val.height) || 0;
+        if (!durationSec && val.duration) durationSec = Number(val.duration) || 0;
+        if (!coverUrl && (val.thumb || val.cover || val.poster)) coverUrl = val.thumb || val.cover || val.poster;
+      }
+    }
+
+    for (const k of ["video_url", "videoUrl", "video_hd_url", "video_sd_url", "video_m3u8", "m3u8_url", "mp4_url", "play_url", "playUrl", "video", "videos", "media", "video_info"]) {
+      if (obj[k]) pushMaybeVideo(obj[k]);
+    }
+
+    const blocks = parseRichBlocks(obj.text || obj.content || obj.body);
+    for (const b of blocks) {
+      if (!b || typeof b !== "object") continue;
+      const t = String(b.type || "").toLowerCase();
+      if (t === "video" || b.video_url || b.m3u8_url || b.play_url) {
+        pushMaybeVideo(b);
+      } else if (typeof b.url === "string" && isVideoStreamUrl(b.url)) {
+        pushMaybeVideo(b.url);
+      } else if (t === "img" || t === "image") {
+        const u = normalizeHttpUrl(b.url || b.original || b.src || b.thumb);
+        if (u) imageUrls.push(u);
+      }
+    }
+
+    for (const imgField of [obj.imgs, obj.images]) {
+      if (Array.isArray(imgField)) {
+        for (const it of imgField) {
+          const u = typeof it === "string" ? it : (it && (it.url || it.original || it.src || it.thumb));
+          if (u) imageUrls.push(u);
+        }
+      }
+    }
+
+    const durationMs = durationSec > 10000 ? Math.round(durationSec) : Math.round(durationSec * 1000);
+    return commitResolved(targetRawId, videoUrls, imageUrls, {
+      width,
+      height,
+      duration_ms: durationMs,
+      title,
+      cover_url: coverUrl,
+    });
+  }
+
+  function walkDetailJson(obj, targetRawId, depth) {
+    if (!obj || typeof obj !== "object" || depth > 7 || !targetRawId) return;
+    if (Array.isArray(obj)) {
+      for (const el of obj) {
+        walkDetailJson(el, targetRawId, depth + 1);
+        if (cache["heybox_" + targetRawId]) return;
+      }
+      return;
+    }
+
+    const rid = obj.link_id || obj.linkid || obj.linkId;
+    if (rid && String(rid) === String(targetRawId)) {
+      const res = collectMediaFromLinkObject(obj, targetRawId);
+      if (res) return;
+    }
+
+    for (const k of ["result", "data", "link", "detail", "post", "article", "links"]) {
+      if (obj[k] && typeof obj[k] === "object") {
+        walkDetailJson(obj[k], targetRawId, depth + 1);
+        if (cache["heybox_" + targetRawId]) return;
+      }
+    }
+  }
+
+  function recordInterceptedStreamUrl(rawUrl) {
+    const targetRawId = currentTargetRawId();
+    if (!targetRawId) return;
+    const n = normalizeHttpUrl(rawUrl);
+    if (!n || !isVideoStreamUrl(n)) return;
+    const list = interceptedMediaByTarget.get(targetRawId) || [];
+    if (!list.includes(n)) list.push(n);
+    interceptedMediaByTarget.set(targetRawId, list);
+    // 优先等 JSON detail 提供宽高与标题；若已超过 1.2s 或已有直接流地址则立刻提交
+    if (!cache["heybox_" + targetRawId]) {
+      commitResolved(targetRawId, list, [], { title: document.title || "" });
+    }
+  }
+
+  const origFetch = window.fetch;
+  if (typeof origFetch === "function") {
+    window.fetch = async function (...args) {
+      const reqUrl = typeof args[0] === "string" ? args[0] : (args[0] && args[0].url) || "";
+      if (isVideoStreamUrl(reqUrl)) {
+        recordInterceptedStreamUrl(reqUrl);
+      }
+      const resp = await origFetch.apply(this, args);
+      try {
+        if (reqUrl && reqUrl.toLowerCase().includes("xiaoheihe.cn") && !reqUrl.includes("/comment")) {
+          resp
+            .clone()
+            .json()
+            .then((json) => {
+              const targetRawId = currentTargetRawId();
+              if (targetRawId) walkDetailJson(json, targetRawId, 0);
+            })
+            .catch(() => {});
+        }
+      } catch (_) {}
+      return resp;
+    };
+  }
+
+  const origOpen = XMLHttpRequest.prototype.open;
+  const origSend = XMLHttpRequest.prototype.send;
+  XMLHttpRequest.prototype.open = function (method, url, ...rest) {
+    this.__dpf_hb_r_url = typeof url === "string" ? url : String(url || "");
+    if (isVideoStreamUrl(this.__dpf_hb_r_url)) {
+      recordInterceptedStreamUrl(this.__dpf_hb_r_url);
+    }
+    return origOpen.call(this, method, url, ...rest);
+  };
+  XMLHttpRequest.prototype.send = function (...args) {
+    try {
+      const u = this.__dpf_hb_r_url || "";
+      if (u.toLowerCase().includes("xiaoheihe.cn") && !u.includes("/comment")) {
+        this.addEventListener("load", function () {
+          try {
+            const targetRawId = currentTargetRawId();
+            if (!targetRawId) return;
+            if (this.responseType === "" || this.responseType === "text") {
+              walkDetailJson(JSON.parse(this.responseText), targetRawId, 0);
+            } else if (this.responseType === "json" && this.response) {
+              walkDetailJson(this.response, targetRawId, 0);
+            }
+          } catch (_) {}
+        });
+      }
+    } catch (_) {}
+    return origSend.apply(this, args);
+  };
+
+  function scanDomFallback() {
+    const targetRawId = currentTargetRawId();
+
+    try {
+      document.querySelectorAll("video, audio").forEach((m) => {
+        m.muted = true;
+        m.volume = 0;
+        if (!m.paused) m.pause();
+      });
+    } catch (_) {}
+
+    if (!targetRawId) return;
+    const fullId = "heybox_" + targetRawId;
+    if (cache[fullId]) return;
+
+    // 1. SSR 状态对象
+    try {
+      if (window.__NUXT__) walkDetailJson(window.__NUXT__, targetRawId, 0);
+      if (!cache[fullId] && window.__INITIAL_STATE__) walkDetailJson(window.__INITIAL_STATE__, targetRawId, 0);
+      if (cache[fullId]) return;
+    } catch (_) {}
+
+    // 2. 拦截到的直接流地址
+    const hinted = interceptedMediaByTarget.get(targetRawId);
+    if (hinted && hinted.length > 0) {
+      commitResolved(targetRawId, hinted, [], { title: document.title || "" });
+      return;
+    }
+
+    // 3. 兜底扫描 DOM <video> / <source>
+    if (Date.now() - trackedSince < 2200) return;
+    try {
+      const urls = [];
+      let mainVideo = null;
+      document.querySelectorAll("video, video source").forEach((el) => {
+        if (el.tagName === "VIDEO" && !mainVideo) mainVideo = el;
+        const s = el.getAttribute("src") || el.currentSrc || "";
+        if (s && !s.startsWith("blob:") && isVideoStreamUrl(s)) {
+          if (!urls.includes(s)) urls.push(s);
+        }
+      });
+      if (urls.length > 0) {
+        commitResolved(targetRawId, urls, [], {
+          width: (mainVideo && mainVideo.videoWidth) || 0,
+          height: (mainVideo && mainVideo.videoHeight) || 0,
+          duration_ms:
+            mainVideo && mainVideo.duration && Number.isFinite(mainVideo.duration)
+              ? Math.round(mainVideo.duration * 1000)
+              : 0,
+          title: document.title || "",
+        });
+      }
+    } catch (_) {}
+  }
+
+  window.__DPF_GET_RESOLVED__ = function (id) {
+    if (!cache[id]) scanDomFallback();
+    const hit = cache[id];
+    if (hit && String(hit.aweme_id) === String(id)) return hit;
+    return null;
+  };
+
+  if (document.readyState === "loading") {
+    document.addEventListener("DOMContentLoaded", scanDomFallback);
+  } else {
+    scanDomFallback();
+  }
+  setInterval(scanDomFallback, 350);
+})();
+"#;
+
+

@@ -1,4 +1,5 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import Hls from "hls.js";
 import {
   ArrowLeft,
   Check,
@@ -61,13 +62,102 @@ import {
   CategoryItem,
   getCategoryColorStyle,
   getChildCategories,
-  getDouyinVideoUrl,
   getEffectiveCategoryVideoSet,
+  getPlatformLabel,
+  getRawSourceId,
   getRootCategories,
   getVideoCategoryBadges,
+  getVideoPlatform,
+  getVideoSourceUrl,
   PlayerMode,
   VideoItem,
+  VideoPlatform,
 } from "../types/video";
+
+/** 仿 B 站进度条常驻小电视图案指示器：实时标记当前进度，悬停/拖动时灵动放大倾角 */
+const ProgressHeadEmblem: React.FC<{
+  compact?: boolean;
+  active?: boolean;
+  dragDir?: -1 | 0 | 1;
+  accent?: "douyin" | "heybox";
+}> = ({ compact = false, active = false, dragDir = 0, accent = "douyin" }) => {
+  const accentHex = accent === "heybox" ? "#5B8FF9" : "#FE2C55";
+  const tiltClass =
+    active && dragDir < 0
+      ? "-rotate-12"
+      : active && dragDir > 0
+      ? "rotate-12"
+      : "rotate-0";
+  return (
+    <span
+      className={`pointer-events-none flex items-center justify-center transition-transform duration-150 ${tiltClass} ${
+        active
+          ? "scale-125 drop-shadow-[0_0_10px_rgba(254,44,85,0.85)]"
+          : "scale-100 group-hover/scrub:scale-[1.15] drop-shadow-[0_1px_5px_rgba(0,0,0,0.92)]"
+      }`}
+    >
+      <svg
+        width={compact ? 18 : 22}
+        height={compact ? 16 : 20}
+        viewBox="0 0 24 22"
+        fill="none"
+        aria-hidden="true"
+      >
+        {/* 顶部小电视双天线 */}
+        <path
+          d="M7.2 2.1L10.3 5.4M16.8 2.1L13.7 5.4"
+          stroke={active ? accentHex : "#FFFFFF"}
+          strokeWidth="2.1"
+          strokeLinecap="round"
+        />
+        {/* 小电视圆角机身 */}
+        <rect
+          x="2.2"
+          y="5.2"
+          width="19.6"
+          height="14.2"
+          rx="4.6"
+          fill="#FFFFFF"
+          stroke={accentHex}
+          strokeWidth={active ? "2" : "1.5"}
+        />
+        {/* 屏幕底色 */}
+        <rect
+          x="4.8"
+          y="7.8"
+          width="14.4"
+          height="9"
+          rx="2.6"
+          fill="#151826"
+        />
+        {/* 灵动表情（拖动时变成开心 ^ ^ 眼，平时为明亮双瞳） */}
+        {active ? (
+          <>
+            <path
+              d="M7.6 12.8L9.2 11.2L10.8 12.8"
+              stroke={accentHex}
+              strokeWidth="1.7"
+              strokeLinecap="round"
+              strokeLinejoin="round"
+            />
+            <path
+              d="M13.2 12.8L14.8 11.2L16.4 12.8"
+              stroke={accentHex}
+              strokeWidth="1.7"
+              strokeLinecap="round"
+              strokeLinejoin="round"
+            />
+          </>
+        ) : (
+          <>
+            <circle cx="9.2" cy="12.2" r="1.45" fill={accentHex} />
+            <circle cx="14.8" cy="12.2" r="1.45" fill={accentHex} />
+          </>
+        )}
+      </svg>
+    </span>
+  );
+};
 
 interface FeedViewProps {
   videos: VideoItem[];
@@ -84,7 +174,7 @@ interface FeedViewProps {
   onToggleFavorite: (awemeId: string) => void;
   onToggleVideoInCategory: (awemeId: string, categoryId: string) => void;
   onOpenCategoryManager: (categoryId?: string | null) => void;
-  onOpenLogin: () => void;
+  onOpenLogin: (platform?: VideoPlatform) => void;
   onUpdateVideo: (
     awemeId: string,
     patch: Partial<Pick<VideoItem, "tags" | "note" | "badge" | "rotation">>
@@ -213,6 +303,9 @@ export const FeedView: React.FC<FeedViewProps> = ({
   const [duration, setDuration] = useState(0);
   const [bufferedRatio, setBufferedRatio] = useState(0);
   const [isScrubbing, setIsScrubbing] = useState(false);
+  const [scrubPreviewTime, setScrubPreviewTime] = useState<number | null>(null);
+  const [pendingSeekTime, setPendingSeekTime] = useState<number | null>(null);
+  const [scrubDragDir, setScrubDragDir] = useState<-1 | 0 | 1>(0);
   const [hoverScrubTime, setHoverScrubTime] = useState<number | null>(null);
   const [hoverScrubPct, setHoverScrubPct] = useState(0);
 
@@ -227,9 +320,18 @@ export const FeedView: React.FC<FeedViewProps> = ({
 
   // Refs
   const videoRef = useRef<HTMLVideoElement | null>(null);
+  const hlsRef = useRef<Hls | null>(null);
   const audioRef = useRef<HTMLAudioElement | null>(null);
   const phoneRef = useRef<HTMLDivElement | null>(null);
-  const scrubRef = useRef<HTMLDivElement | null>(null);
+  const scrubTrackRef = useRef<HTMLDivElement | null>(null);
+  const scrubbingRef = useRef(false);
+  const scrubStartTimeRef = useRef(0);
+  const scrubLastXRef = useRef(0);
+  const scrubLatestTargetRef = useRef<number | null>(null);
+  const wasPlayingBeforeScrubRef = useRef(false);
+  const lastLiveSeekMsRef = useRef(0);
+  const liveSeekTimerRef = useRef<number | null>(null);
+  const pendingSeekTimerRef = useRef<number | null>(null);
   const wheelLockRef = useRef(0);
   const recordedIdRef = useRef<string | null>(null);
   const retryCountRef = useRef(0);
@@ -432,7 +534,7 @@ export const FeedView: React.FC<FeedViewProps> = ({
     }
     if (!isCinemaLayout) return;
     hudTimerRef.current = window.setTimeout(() => {
-      if (!controlsHoveredRef.current) {
+      if (!controlsHoveredRef.current && !scrubbingRef.current) {
         setHudVisible(false);
       }
     }, isMobileLandscape ? 3000 : 2400);
@@ -447,7 +549,7 @@ export const FeedView: React.FC<FeedViewProps> = ({
       setHudVisible(false);
       return;
     }
-    if (!isPlaying || activeSheet || mediaError || isResolving) {
+    if (!isPlaying || isScrubbing || activeSheet || mediaError || isResolving) {
       setHudVisible(true);
       if (hudTimerRef.current) {
         window.clearTimeout(hudTimerRef.current);
@@ -467,6 +569,7 @@ export const FeedView: React.FC<FeedViewProps> = ({
     isMobileLandscape,
     landscapeLocked,
     isPlaying,
+    isScrubbing,
     activeSheet,
     mediaError,
     isResolving,
@@ -691,11 +794,26 @@ export const FeedView: React.FC<FeedViewProps> = ({
       window.clearTimeout(holdTimerRef.current);
       holdTimerRef.current = null;
     }
+    if (liveSeekTimerRef.current) {
+      window.clearTimeout(liveSeekTimerRef.current);
+      liveSeekTimerRef.current = null;
+    }
+    if (pendingSeekTimerRef.current) {
+      window.clearTimeout(pendingSeekTimerRef.current);
+      pendingSeekTimerRef.current = null;
+    }
     rightKeyDownRef.current = false;
     rightHoldActiveRef.current = false;
     holdSpeedRateRef.current = null;
     gestureModeRef.current = "idle";
     seekTargetTimeRef.current = null;
+    scrubbingRef.current = false;
+    scrubLatestTargetRef.current = null;
+    setIsScrubbing(false);
+    setScrubPreviewTime(null);
+    setPendingSeekTime(null);
+    setScrubDragDir(0);
+    setHoverScrubTime(null);
     setRightKeyHoldSpeeding(false);
     setMouseHoldSpeedRate(null);
     setGestureSeek(null);
@@ -731,6 +849,12 @@ export const FeedView: React.FC<FeedViewProps> = ({
       if (lockTimerRef.current) window.clearTimeout(lockTimerRef.current);
       if (singleTapTimerRef.current) window.clearTimeout(singleTapTimerRef.current);
       if (holdTimerRef.current) window.clearTimeout(holdTimerRef.current);
+      if (liveSeekTimerRef.current) window.clearTimeout(liveSeekTimerRef.current);
+      if (pendingSeekTimerRef.current) window.clearTimeout(pendingSeekTimerRef.current);
+      if (hlsRef.current) {
+        hlsRef.current.destroy();
+        hlsRef.current = null;
+      }
       setKeepScreenOn(false).catch(() => {});
       setScreenOrientation("portrait").catch(() => {});
     };
@@ -783,6 +907,76 @@ export const FeedView: React.FC<FeedViewProps> = ({
   // 同步音量、静音与倍速到原生 <video> / <audio>
   const effectiveRate = activeHoldRate ?? playbackRate;
 
+  const isCurrentMediaHls = Boolean(
+    media?.media_type === "video" &&
+      media.stream_url &&
+      (media.stream_format === "hls" || /\.m3u8(\?|$)/i.test(media.stream_url))
+  );
+
+  // 为小黑盒等 HLS (.m3u8) 视频流自动挂载 hls.js（普通 MP4 仍走零开销原生 <video>）
+  useEffect(() => {
+    if (hlsRef.current) {
+      hlsRef.current.destroy();
+      hlsRef.current = null;
+    }
+    const v = videoRef.current;
+    if (
+      !v ||
+      !currentVideo ||
+      !isCurrentMediaHls ||
+      !media?.stream_url ||
+      media.aweme_id !== currentVideo.aweme_id
+    ) {
+      return;
+    }
+
+    if (Hls.isSupported()) {
+      const hls = new Hls({
+        enableWorker: true,
+        lowLatencyMode: false,
+        backBufferLength: 30,
+        maxBufferLength: 30,
+      });
+      hlsRef.current = hls;
+      let recoveredMediaOnce = false;
+      hls.loadSource(media.stream_url);
+      hls.attachMedia(v);
+      hls.on(Hls.Events.MANIFEST_PARSED, () => {
+        if (!isObstructed && !userPausedRef.current) {
+          v.play().catch(() => {
+            if (!v.muted) {
+              setMuted(true);
+              v.muted = true;
+              v.play().catch(() => {});
+            }
+          });
+        }
+      });
+      hls.on(Hls.Events.ERROR, (_evt, data) => {
+        if (!data.fatal) return;
+        if (data.type === Hls.ErrorTypes.MEDIA_ERROR && !recoveredMediaOnce) {
+          recoveredMediaOnce = true;
+          hls.recoverMediaError();
+          return;
+        }
+        hls.destroy();
+        if (hlsRef.current === hls) hlsRef.current = null;
+        if (retryCountRef.current < 1) {
+          retryCountRef.current += 1;
+          loadMediaForCurrent(true);
+        } else {
+          setMediaError("视频流播放失败，可能小黑盒登录态失效或视频地址过期，可点刷新或重新登录");
+        }
+      });
+      return () => {
+        hls.destroy();
+        if (hlsRef.current === hls) hlsRef.current = null;
+      };
+    } else if (v.canPlayType("application/vnd.apple.mpegurl")) {
+      v.src = media.stream_url;
+    }
+  }, [currentVideo?.aweme_id, media?.aweme_id, media?.stream_url, isCurrentMediaHls]);
+
   // 当预解码好的下一条 <video> 晋升为当前条时，直接读取元数据并零延迟起播
   useEffect(() => {
     const v = videoRef.current;
@@ -805,7 +999,7 @@ export const FeedView: React.FC<FeedViewProps> = ({
     if (v.readyState >= 2) {
       setVideoReady(true);
     }
-    if (!isObstructed && !userPausedRef.current && v.paused) {
+    if (!isObstructed && !userPausedRef.current && !scrubbingRef.current && v.paused && !isCurrentMediaHls) {
       v.play().catch(() => {
         if (!v.muted) {
           setMuted(true);
@@ -814,7 +1008,7 @@ export const FeedView: React.FC<FeedViewProps> = ({
         }
       });
     }
-  }, [currentVideo?.aweme_id, media?.aweme_id, media?.stream_url, media?.media_type, isObstructed]);
+  }, [currentVideo?.aweme_id, media?.aweme_id, media?.stream_url, media?.media_type, isObstructed, isCurrentMediaHls]);
 
   useEffect(() => {
     const v = videoRef.current;
@@ -875,12 +1069,26 @@ export const FeedView: React.FC<FeedViewProps> = ({
     }
   }, [media?.media_type]);
 
+  // 锁定目标进度直至解码器触发 onSeeked（杜绝松手后进度图案瞬间回弹）
+  const lockPendingSeek = useCallback((targetTime: number) => {
+    setPendingSeekTime(targetTime);
+    if (pendingSeekTimerRef.current) {
+      window.clearTimeout(pendingSeekTimerRef.current);
+    }
+    pendingSeekTimerRef.current = window.setTimeout(() => {
+      pendingSeekTimerRef.current = null;
+      setPendingSeekTime(null);
+    }, 450);
+  }, []);
+
   const seekBy = useCallback((deltaSec: number) => {
     const v = videoRef.current;
     if (!v || !Number.isFinite(v.duration) || v.duration <= 0) return;
-    v.currentTime = Math.max(0, Math.min(v.duration, v.currentTime + deltaSec));
-    setCurrentTime(v.currentTime);
-  }, []);
+    const next = Math.max(0, Math.min(v.duration, v.currentTime + deltaSec));
+    lockPendingSeek(next);
+    v.currentTime = next;
+    setCurrentTime(next);
+  }, [lockPendingSeek]);
 
   const keyDepsRef = useRef({
     activeSheet,
@@ -1236,6 +1444,7 @@ export const FeedView: React.FC<FeedViewProps> = ({
       setGestureSeek(null);
       const v = videoRef.current;
       if (target !== null && v && Number.isFinite(v.duration) && v.duration > 0) {
+        lockPendingSeek(target);
         v.currentTime = target;
         setCurrentTime(target);
       }
@@ -1312,44 +1521,154 @@ export const FeedView: React.FC<FeedViewProps> = ({
     setDragOffsetY(0);
   };
 
-  // 底部进度条拖拽跳转
-  const seekFromClientX = (clientX: number) => {
-    const bar = scrubRef.current;
+  // 根据进度轨道精确像素位置计算百分比（剥离外层点击热区 padding，左右端点 100% 对齐）
+  const computeScrubPoint = (clientX: number): { pct: number; time: number } | null => {
+    const track = scrubTrackRef.current;
     const v = videoRef.current;
-    if (!bar || !v || !Number.isFinite(v.duration) || v.duration <= 0) return;
-    const rect = bar.getBoundingClientRect();
+    const totalDur =
+      v && Number.isFinite(v.duration) && v.duration > 0 ? v.duration : duration;
+    if (!track || !Number.isFinite(totalDur) || totalDur <= 0) return null;
+    const rect = track.getBoundingClientRect();
+    if (rect.width <= 0) return null;
     const pct = Math.max(0, Math.min(1, (clientX - rect.left) / rect.width));
-    v.currentTime = pct * v.duration;
-    setCurrentTime(v.currentTime);
-    setHoverScrubPct(pct);
-    setHoverScrubTime(v.currentTime);
+    return { pct, time: pct * totalDur };
+  };
+
+  // 拖动期间节流预览解码帧（每 ~115ms 最多 seek 一次，避免高频 mousemove 击穿解码器与代理）
+  const scheduleLivePreviewSeek = (targetTime: number) => {
+    const applyPreview = (t: number) => {
+      const v = videoRef.current;
+      if (!v || !Number.isFinite(v.duration) || v.duration <= 0) return;
+      const clamped = Math.max(0, Math.min(v.duration, t));
+      lastLiveSeekMsRef.current = performance.now();
+      try {
+        if (typeof (v as HTMLVideoElement & { fastSeek?: (time: number) => void }).fastSeek === "function") {
+          (v as HTMLVideoElement & { fastSeek: (time: number) => void }).fastSeek(clamped);
+        } else {
+          v.currentTime = clamped;
+        }
+      } catch {
+        v.currentTime = clamped;
+      }
+    };
+
+    const elapsed = performance.now() - lastLiveSeekMsRef.current;
+    if (liveSeekTimerRef.current) {
+      window.clearTimeout(liveSeekTimerRef.current);
+      liveSeekTimerRef.current = null;
+    }
+    if (elapsed >= 115) {
+      applyPreview(targetTime);
+    } else {
+      liveSeekTimerRef.current = window.setTimeout(() => {
+        liveSeekTimerRef.current = null;
+        if (scrubbingRef.current && scrubLatestTargetRef.current !== null) {
+          applyPreview(scrubLatestTargetRef.current);
+        }
+      }, Math.max(40, 115 - elapsed));
+    }
+  };
+
+  const finishScrub = (commitExact: boolean) => {
+    if (liveSeekTimerRef.current) {
+      window.clearTimeout(liveSeekTimerRef.current);
+      liveSeekTimerRef.current = null;
+    }
+    const finalTarget = scrubLatestTargetRef.current;
+    const shouldResume = wasPlayingBeforeScrubRef.current;
+    scrubbingRef.current = false;
+    scrubLatestTargetRef.current = null;
+    wasPlayingBeforeScrubRef.current = false;
+    setIsScrubbing(false);
+    setScrubPreviewTime(null);
+    setScrubDragDir(0);
+
+    const v = videoRef.current;
+    if (commitExact && finalTarget !== null && v && Number.isFinite(v.duration) && v.duration > 0) {
+      const clamped = Math.max(0, Math.min(v.duration, finalTarget));
+      lockPendingSeek(clamped);
+      v.currentTime = clamped;
+      setCurrentTime(clamped);
+    }
+    if (shouldResume && v && !userPausedRef.current && !isObstructed) {
+      v.play().catch(() => {});
+    }
+    wakeHud();
   };
 
   const handleScrubPointerDown = (e: React.PointerEvent<HTMLDivElement>) => {
+    if (!e.isPrimary || e.button !== 0) return;
     e.stopPropagation();
-    e.currentTarget.setPointerCapture(e.pointerId);
+    e.preventDefault();
+    try {
+      e.currentTarget.setPointerCapture(e.pointerId);
+    } catch {
+      // 忽略
+    }
+    const point = computeScrubPoint(e.clientX);
+    if (!point) return;
+
+    const v = videoRef.current;
+    scrubbingRef.current = true;
+    scrubStartTimeRef.current = v ? v.currentTime : currentTime;
+    scrubLastXRef.current = e.clientX;
+    scrubLatestTargetRef.current = point.time;
+    wasPlayingBeforeScrubRef.current = Boolean(v && !v.paused);
+
+    // 拖动期间静默暂停解码播放，避免声音断续爆音并与拖拽光标抢进度
+    if (v && !v.paused) {
+      v.pause();
+    }
+
+    setPendingSeekTime(null);
     setIsScrubbing(true);
-    seekFromClientX(e.clientX);
+    setScrubDragDir(0);
+    setScrubPreviewTime(point.time);
+    setHoverScrubPct(point.pct);
+    setHoverScrubTime(point.time);
+    scheduleLivePreviewSeek(point.time);
   };
 
   const handleScrubPointerMove = (e: React.PointerEvent<HTMLDivElement>) => {
     e.stopPropagation();
-    const bar = scrubRef.current;
-    if (bar && duration > 0) {
-      const rect = bar.getBoundingClientRect();
-      const pct = Math.max(0, Math.min(1, (e.clientX - rect.left) / rect.width));
-      setHoverScrubPct(pct);
-      setHoverScrubTime(pct * duration);
-    }
-    if (isScrubbing) {
-      seekFromClientX(e.clientX);
+    const point = computeScrubPoint(e.clientX);
+    if (!point) return;
+
+    setHoverScrubPct(point.pct);
+    setHoverScrubTime(point.time);
+
+    if (scrubbingRef.current) {
+      const dx = e.clientX - scrubLastXRef.current;
+      if (Math.abs(dx) >= 2) {
+        setScrubDragDir(dx > 0 ? 1 : -1);
+        scrubLastXRef.current = e.clientX;
+      }
+      scrubLatestTargetRef.current = point.time;
+      setScrubPreviewTime(point.time);
+      scheduleLivePreviewSeek(point.time);
     }
   };
 
   const handleScrubPointerUp = (e: React.PointerEvent<HTMLDivElement>) => {
     e.stopPropagation();
-    if (isScrubbing) {
-      setIsScrubbing(false);
+    try {
+      if (e.currentTarget.hasPointerCapture(e.pointerId)) {
+        e.currentTarget.releasePointerCapture(e.pointerId);
+      }
+    } catch {
+      // 忽略
+    }
+    if (scrubbingRef.current) {
+      const point = computeScrubPoint(e.clientX);
+      if (point) scrubLatestTargetRef.current = point.time;
+      finishScrub(true);
+    }
+  };
+
+  const handleScrubPointerCancel = (e: React.PointerEvent<HTMLDivElement>) => {
+    e.stopPropagation();
+    if (scrubbingRef.current) {
+      finishScrub(true);
     }
   };
 
@@ -1360,7 +1679,8 @@ export const FeedView: React.FC<FeedViewProps> = ({
       loadMediaForCurrent(true);
       return;
     }
-    setMediaError("视频流播放失败，可能链接已过期或登录态失效，可点刷新或重新登录抖音");
+    const platName = getPlatformLabel(getVideoPlatform(currentVideo));
+    setMediaError(`视频流播放失败，可能链接已过期或${platName}登录态失效，可点刷新或重新登录`);
   };
 
   const cycleSpeed = () => {
@@ -1423,9 +1743,20 @@ export const FeedView: React.FC<FeedViewProps> = ({
   }
 
   const coverSrc = resolveCoverSrc(currentVideo, dataDir);
-  const displayTime = gestureSeek ? gestureSeek.targetTime : currentTime;
+  const currentPlatform = getVideoPlatform(currentVideo);
+  const currentPlatformLabel = getPlatformLabel(currentPlatform);
+  const displayTime =
+    scrubPreviewTime !== null
+      ? scrubPreviewTime
+      : gestureSeek
+      ? gestureSeek.targetTime
+      : pendingSeekTime !== null
+      ? pendingSeekTime
+      : currentTime;
   const progressPct =
-    duration > 0 ? Math.min(100, (displayTime / duration) * 100) : 0;
+    duration > 0 ? Math.min(100, Math.max(0, (displayTime / duration) * 100)) : 0;
+  const scrubDeltaSec =
+    scrubPreviewTime !== null ? scrubPreviewTime - scrubStartTimeRef.current : 0;
   const suggestedTags = allTags
     .filter((t) => !currentVideo.tags.includes(t))
     .slice(0, 10);
@@ -1549,7 +1880,13 @@ export const FeedView: React.FC<FeedViewProps> = ({
                 ) {
                   slots.push({ item: nextPreloadMedia, active: false });
                 }
-                return slots.map(({ item, active }) => (
+                return slots.map(({ item, active }) => {
+                  const slotIsHls = Boolean(
+                    item.stream_url &&
+                      (item.stream_format === "hls" ||
+                        /\.m3u8(\?|$)/i.test(item.stream_url))
+                  );
+                  return (
                   <video
                     key={item.aweme_id}
                     data-aweme-id={item.aweme_id}
@@ -1560,7 +1897,7 @@ export const FeedView: React.FC<FeedViewProps> = ({
                         videoRef.current = null;
                       }
                     }}
-                    src={item.stream_url || undefined}
+                    src={slotIsHls ? undefined : item.stream_url || undefined}
                     autoPlay={active}
                     preload="auto"
                     playsInline
@@ -1590,7 +1927,12 @@ export const FeedView: React.FC<FeedViewProps> = ({
                         return;
                       }
                       setVideoReady(true);
-                      if (!isObstructed && !userPausedRef.current && v.paused) {
+                      if (
+                        !isObstructed &&
+                        !userPausedRef.current &&
+                        !scrubbingRef.current &&
+                        v.paused
+                      ) {
                         v.play().catch(() => {
                           if (!v.muted) {
                             setMuted(true);
@@ -1623,7 +1965,18 @@ export const FeedView: React.FC<FeedViewProps> = ({
                       setVideoReady(true);
                     }}
                     onPause={() => {
-                      if (active) setIsPlaying(false);
+                      if (active && !scrubbingRef.current) setIsPlaying(false);
+                    }}
+                    onSeeked={(e) => {
+                      if (!active) return;
+                      if (!scrubbingRef.current) {
+                        setCurrentTime(e.currentTarget.currentTime);
+                        setPendingSeekTime(null);
+                        if (pendingSeekTimerRef.current) {
+                          window.clearTimeout(pendingSeekTimerRef.current);
+                          pendingSeekTimerRef.current = null;
+                        }
+                      }
                     }}
                     onTimeUpdate={(e) => {
                       if (!active) return;
@@ -1631,7 +1984,7 @@ export const FeedView: React.FC<FeedViewProps> = ({
                       if (v.currentTime > 0 || v.readyState >= 2) {
                         setVideoReady((prev) => (prev ? prev : true));
                       }
-                      if (!isScrubbing) {
+                      if (!scrubbingRef.current) {
                         setCurrentTime(v.currentTime);
                       }
                       if (v.buffered.length > 0 && v.duration > 0) {
@@ -1645,9 +1998,9 @@ export const FeedView: React.FC<FeedViewProps> = ({
                       }
                     }}
                     onError={() => {
-                      if (active) {
+                      if (active && !slotIsHls) {
                         handleVideoError();
-                      } else {
+                      } else if (!active) {
                         setNextPreloadMedia((prev) =>
                           prev?.aweme_id === item.aweme_id ? null : prev
                         );
@@ -1661,7 +2014,8 @@ export const FeedView: React.FC<FeedViewProps> = ({
                         : "pointer-events-none z-0 opacity-0"
                     }`}
                   />
-                ));
+                  );
+                });
               })()}
 
               {/* 图文作品画布 */}
@@ -1786,12 +2140,12 @@ export const FeedView: React.FC<FeedViewProps> = ({
                         type="button"
                         onClick={() => {
                           exitLandscapeIfNeeded();
-                          onOpenLogin();
+                          onOpenLogin(currentPlatform);
                         }}
                         className="inline-flex items-center gap-1.5 rounded-full bg-white/15 px-3.5 py-2 text-xs text-white transition hover:bg-white/25"
                       >
                         <LogIn className="h-3.5 w-3.5" />
-                        登录抖音
+                        登录{currentPlatformLabel}
                       </button>
                     </>
                   )}
@@ -1810,8 +2164,8 @@ export const FeedView: React.FC<FeedViewProps> = ({
               </div>
             )}
 
-            {/* 暂停态居中半透明播放大图标（手机抖音经典手感） */}
-            {!isPlaying && videoReady && !mediaError && (
+            {/* 暂停态居中半透明播放大图标（拖动进度条时不闪烁干扰画面） */}
+            {!isPlaying && !isScrubbing && videoReady && !mediaError && (
               <div className="pointer-events-none absolute inset-0 z-10 flex items-center justify-center">
                 <div className="flex h-16 w-16 items-center justify-center rounded-full bg-black/45 text-white/90 shadow-2xl backdrop-blur-md">
                   <Play className="ml-1 h-8 w-8 fill-current" />
@@ -2283,7 +2637,7 @@ export const FeedView: React.FC<FeedViewProps> = ({
           {!isCinemaLayout && !cleanMode && (
             <div
               onPointerDown={(e) => e.stopPropagation()}
-              style={{ paddingBottom: "calc(28px + var(--dpf-sab, 0px))" }}
+              style={{ paddingBottom: "calc(34px + var(--dpf-sab, 0px))" }}
               className="pointer-events-none absolute inset-x-0 bottom-0 z-10 bg-gradient-to-t from-black/85 via-black/45 to-transparent px-4 pt-16 pr-16"
             >
               {/* 所属分类与标签胶囊 */}
@@ -2340,8 +2694,8 @@ export const FeedView: React.FC<FeedViewProps> = ({
 
               {/* 简洁时间显示 */}
               {duration > 0 && (
-                <p className="mt-1.5 font-mono text-[10px] text-white/60">
-                  {formatTime(currentTime)} / {formatTime(duration)}
+                <p className="mt-1.5 font-mono text-[10px] tabular-nums text-white/65">
+                  {formatTime(displayTime)} / {formatTime(duration)}
                 </p>
               )}
             </div>
@@ -2378,45 +2732,100 @@ export const FeedView: React.FC<FeedViewProps> = ({
                   hudVisible ? "opacity-100" : "pointer-events-none opacity-0"
                 }`}
               >
-                {/* 影院横屏进度条 */}
+                {/* 影院横屏进度条（仿 B 站常驻小电视图案 + 顺滑无滞后拖拽） */}
                 {media?.media_type === "video" && duration > 0 && (
                   <div
-                    ref={scrubRef}
                     onPointerDown={handleScrubPointerDown}
                     onPointerMove={handleScrubPointerMove}
                     onPointerUp={handleScrubPointerUp}
+                    onPointerCancel={handleScrubPointerCancel}
                     onPointerLeave={() => {
-                      if (!isScrubbing) setHoverScrubTime(null);
+                      if (!scrubbingRef.current) setHoverScrubTime(null);
                     }}
-                    className="group/scrub relative mb-2.5 flex h-4 cursor-pointer items-center"
+                    style={{ touchAction: "none" }}
+                    className={`group/scrub relative mb-2 flex h-7 items-center select-none ${
+                      isScrubbing ? "cursor-grabbing" : "cursor-pointer"
+                    }`}
                   >
                     {(isScrubbing || hoverScrubTime !== null) && (
                       <div
                         style={{
-                          left: `${Math.max(8, Math.min(92, hoverScrubPct * 100))}%`,
+                          left: `${Math.max(
+                            9,
+                            Math.min(
+                              91,
+                              isScrubbing ? progressPct : hoverScrubPct * 100
+                            )
+                          )}%`,
                         }}
-                        className="pointer-events-none absolute -top-7 -translate-x-1/2 rounded-full bg-black/85 px-2.5 py-0.5 font-mono text-[10px] font-medium text-white shadow-lg backdrop-blur-md"
+                        className="pointer-events-none absolute -top-8 flex -translate-x-1/2 items-center gap-1.5 whitespace-nowrap rounded-full border border-white/15 bg-black/85 px-2.5 py-1 font-mono text-[10.5px] font-medium text-white shadow-xl backdrop-blur-md"
                       >
-                        {formatTime(hoverScrubTime ?? currentTime)} / {formatTime(duration)}
+                        <span>
+                          {formatTime(
+                            isScrubbing
+                              ? displayTime
+                              : hoverScrubTime ?? displayTime
+                          )}
+                        </span>
+                        <span className="text-white/40">/</span>
+                        <span className="text-white/70">
+                          {formatTime(duration)}
+                        </span>
+                        {isScrubbing && Math.abs(scrubDeltaSec) >= 0.5 && (
+                          <span
+                            className={`ml-0.5 text-[10px] font-semibold ${
+                              scrubDeltaSec >= 0
+                                ? "text-emerald-300"
+                                : "text-amber-300"
+                            }`}
+                          >
+                            {scrubDeltaSec >= 0 ? "+" : "-"}
+                            {formatTime(Math.abs(scrubDeltaSec))}
+                          </span>
+                        )}
                       </div>
                     )}
-                    <div className="relative h-1 w-full overflow-visible rounded-full bg-white/25 transition-all duration-150 group-hover/scrub:h-1.5">
+
+                    <div
+                      ref={scrubTrackRef}
+                      className={`relative w-full overflow-visible rounded-full bg-white/25 transition-[height] duration-150 ${
+                        isScrubbing
+                          ? "h-[7px]"
+                          : "h-[4px] group-hover/scrub:h-[6px]"
+                      }`}
+                    >
+                      {/* 缓冲进度 */}
                       <div
                         style={{ width: `${bufferedRatio * 100}%` }}
-                        className="absolute inset-y-0 left-0 rounded-full bg-white/35"
+                        className="pointer-events-none absolute inset-y-0 left-0 rounded-full bg-white/35"
                       />
+                      {/* 悬停预览细标线（非拖动时提示点击将跳到的位置） */}
+                      {!isScrubbing && hoverScrubTime !== null && (
+                        <div
+                          style={{ left: `${hoverScrubPct * 100}%` }}
+                          className="pointer-events-none absolute -top-1 -bottom-1 w-[2px] -translate-x-1/2 rounded-full bg-white/80"
+                        />
+                      )}
+                      {/* 当前已播进度 */}
                       <div
                         style={{ width: `${progressPct}%` }}
-                        className="absolute inset-y-0 left-0 rounded-full bg-[#FE2C55]"
-                      />
-                      <div
-                        style={{ left: `${progressPct}%` }}
-                        className={`absolute top-1/2 h-3.5 w-3.5 -translate-x-1/2 -translate-y-1/2 rounded-full bg-white shadow transition-opacity ${
-                          isScrubbing
-                            ? "scale-110 opacity-100"
-                            : "opacity-0 group-hover/scrub:opacity-100"
+                        className={`pointer-events-none absolute inset-y-0 left-0 rounded-full ${
+                          currentPlatform === "heybox"
+                            ? "bg-gradient-to-r from-[#4A78D6] via-[#6E9BF2] to-[#9BC0FF]"
+                            : "bg-gradient-to-r from-[#FE2C55] via-[#FF5E7E] to-[#FF96AC]"
                         }`}
                       />
+                      {/* B 站风格常驻小电视进度图案（始终可见，拖动零延迟跟随） */}
+                      <div
+                        style={{ left: `${progressPct}%` }}
+                        className="pointer-events-none absolute top-1/2 z-10 -translate-x-1/2 -translate-y-1/2"
+                      >
+                        <ProgressHeadEmblem
+                          active={isScrubbing}
+                          dragDir={scrubDragDir}
+                          accent={currentPlatform}
+                        />
+                      </div>
                     </div>
                   </div>
                 )}
@@ -2459,8 +2868,8 @@ export const FeedView: React.FC<FeedViewProps> = ({
                     )}
 
                     {duration > 0 && (
-                      <span className="ml-1 font-mono text-[11px] text-white/80">
-                        {formatTime(currentTime)} / {formatTime(duration)}
+                      <span className="ml-1 font-mono text-[11px] tabular-nums text-white/85">
+                        {formatTime(displayTime)} / {formatTime(duration)}
                       </span>
                     )}
 
@@ -2608,48 +3017,96 @@ export const FeedView: React.FC<FeedViewProps> = ({
             media?.media_type === "video" &&
             duration > 0 && (
               <div
-                ref={scrubRef}
                 onPointerDown={handleScrubPointerDown}
                 onPointerMove={handleScrubPointerMove}
                 onPointerUp={handleScrubPointerUp}
+                onPointerCancel={handleScrubPointerCancel}
                 onPointerLeave={() => {
-                  if (!isScrubbing) setHoverScrubTime(null);
+                  if (!scrubbingRef.current) setHoverScrubTime(null);
                 }}
                 style={{ bottom: "var(--dpf-sab, 0px)", touchAction: "none" }}
-                className="group/scrub absolute inset-x-0 z-30 flex h-7 cursor-pointer items-end px-3 pb-2"
+                className={`group/scrub absolute inset-x-0 z-30 flex h-8 items-end px-3.5 pb-2.5 select-none ${
+                  isScrubbing ? "cursor-grabbing" : "cursor-pointer"
+                }`}
               >
-                {/* 悬停 / 拖拽时的时间气泡 */}
+                {/* 悬停 / 拖拽时的时间与偏移气泡 */}
                 {(isScrubbing || hoverScrubTime !== null) && (
                   <div
                     style={{
-                      left: `${Math.max(12, Math.min(88, hoverScrubPct * 100))}%`,
+                      left: `${Math.max(
+                        15,
+                        Math.min(
+                          85,
+                          isScrubbing ? progressPct : hoverScrubPct * 100
+                        )
+                      )}%`,
                     }}
-                    className="pointer-events-none absolute -top-7 -translate-x-1/2 rounded-full bg-black/80 px-2.5 py-0.5 font-mono text-[10px] font-medium text-white shadow-lg backdrop-blur-md"
+                    className="pointer-events-none absolute -top-7 flex -translate-x-1/2 items-center gap-1 whitespace-nowrap rounded-full border border-white/15 bg-black/85 px-2.5 py-0.5 font-mono text-[10px] font-medium text-white shadow-xl backdrop-blur-md"
                   >
-                    {formatTime(hoverScrubTime ?? currentTime)} / {formatTime(duration)}
+                    <span>
+                      {formatTime(
+                        isScrubbing
+                          ? displayTime
+                          : hoverScrubTime ?? displayTime
+                      )}{" "}
+                      / {formatTime(duration)}
+                    </span>
+                    {isScrubbing && Math.abs(scrubDeltaSec) >= 0.5 && (
+                      <span
+                        className={`font-semibold ${
+                          scrubDeltaSec >= 0
+                            ? "text-emerald-300"
+                            : "text-amber-300"
+                        }`}
+                      >
+                        {scrubDeltaSec >= 0 ? "+" : "-"}
+                        {formatTime(Math.abs(scrubDeltaSec))}
+                      </span>
+                    )}
                   </div>
                 )}
 
-                <div className="relative h-[3px] w-full overflow-visible rounded-full bg-white/25 transition-all duration-150 group-hover/scrub:h-[6px]">
+                <div
+                  ref={scrubTrackRef}
+                  className={`relative w-full overflow-visible rounded-full bg-white/25 transition-[height] duration-150 ${
+                    isScrubbing
+                      ? "h-[6px]"
+                      : "h-[3.5px] group-hover/scrub:h-[5.5px]"
+                  }`}
+                >
                   {/* 缓冲进度 */}
                   <div
                     style={{ width: `${bufferedRatio * 100}%` }}
-                    className="absolute inset-y-0 left-0 rounded-full bg-white/35"
+                    className="pointer-events-none absolute inset-y-0 left-0 rounded-full bg-white/35"
                   />
+                  {/* 悬停预览细标线 */}
+                  {!isScrubbing && hoverScrubTime !== null && (
+                    <div
+                      style={{ left: `${hoverScrubPct * 100}%` }}
+                      className="pointer-events-none absolute -top-1 -bottom-1 w-[2px] -translate-x-1/2 rounded-full bg-white/80"
+                    />
+                  )}
                   {/* 播放进度 */}
                   <div
                     style={{ width: `${progressPct}%` }}
-                    className="absolute inset-y-0 left-0 rounded-full bg-gradient-to-r from-[#FE2C55] to-white"
-                  />
-                  {/* 拖拽光点 */}
-                  <div
-                    style={{ left: `${progressPct}%` }}
-                    className={`absolute top-1/2 h-3 w-3 -translate-x-1/2 -translate-y-1/2 rounded-full bg-white shadow-[0_0_8px_rgba(255,255,255,0.9)] transition-opacity ${
-                      isScrubbing
-                        ? "scale-110 opacity-100"
-                        : "opacity-0 group-hover/scrub:opacity-100"
+                    className={`pointer-events-none absolute inset-y-0 left-0 rounded-full ${
+                      currentPlatform === "heybox"
+                        ? "bg-gradient-to-r from-[#4A78D6] to-[#9BC0FF]"
+                        : "bg-gradient-to-r from-[#FE2C55] to-[#FF96AC]"
                     }`}
                   />
+                  {/* B 站风格常驻小电视进度图案（始终可见，拖动顺滑无回弹） */}
+                  <div
+                    style={{ left: `${progressPct}%` }}
+                    className="pointer-events-none absolute top-1/2 z-10 -translate-x-1/2 -translate-y-1/2"
+                  >
+                    <ProgressHeadEmblem
+                      compact
+                      active={isScrubbing}
+                      dragDir={scrubDragDir}
+                      accent={currentPlatform}
+                    />
+                  </div>
                 </div>
               </div>
             )
@@ -2900,7 +3357,7 @@ export const FeedView: React.FC<FeedViewProps> = ({
                   <div className="space-y-1.5">
                     <div className="mb-2 flex items-center justify-between px-1">
                       <span className="font-mono text-[11px] text-dy-muted">
-                        作品 ID：{currentVideo.aweme_id}
+                        {currentPlatformLabel} · ID：{getRawSourceId(currentVideo.aweme_id)}
                       </span>
                       <button
                         type="button"
@@ -3020,9 +3477,9 @@ export const FeedView: React.FC<FeedViewProps> = ({
                     <button
                       type="button"
                       onClick={() => {
-                        copyTextReliable(getDouyinVideoUrl(currentVideo.aweme_id))
+                        copyTextReliable(getVideoSourceUrl(currentVideo))
                           .then((ok) => {
-                            if (ok) onNotify("已复制作品链接");
+                            if (ok) onNotify(`已复制${currentPlatformLabel}作品链接`);
                           })
                           .catch(() => {});
                         setActiveSheet(null);
@@ -3030,7 +3487,7 @@ export const FeedView: React.FC<FeedViewProps> = ({
                       className="flex w-full items-center gap-2.5 rounded-xl bg-dy-card/80 px-3.5 py-2.5 text-xs text-white hover:bg-dy-card"
                     >
                       <Copy className="h-4 w-4 text-dy-muted" />
-                      复制抖音作品链接
+                      复制{currentPlatformLabel}作品链接
                     </button>
                     <button
                       type="button"
@@ -3042,7 +3499,9 @@ export const FeedView: React.FC<FeedViewProps> = ({
                       className="flex w-full items-center gap-2.5 rounded-xl bg-dy-card/80 px-3.5 py-2.5 text-xs text-white hover:bg-dy-card"
                     >
                       <ExternalLink className="h-4 w-4 text-dy-muted" />
-                      {onAndroid ? "在内置浏览器打开原页" : "在独立抖音窗口打开原页"}
+                      {onAndroid
+                        ? "在内置浏览器打开原页"
+                        : `在独立${currentPlatformLabel}窗口打开原页`}
                     </button>
                     <div className="my-1 border-t border-white/[0.08]" />
                     <button
