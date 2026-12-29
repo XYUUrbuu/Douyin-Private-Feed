@@ -525,10 +525,13 @@ export default function App() {
     });
   }, [videos.length, isDemoMode]);
 
-  // Android 内置抖音浏览器关闭后（例如刚登录完账号或刚导入完），静默触发一轮后台预热
+  // Android 内置浏览器关闭后（例如刚登录完抖音/小黑盒或刚导入完），刷新账号登录态并静默触发一轮后台预热
   useEffect(() => {
     if (!isAndroidApp()) return;
     return listenAndroidBrowserClosed(() => {
+      getAccountStatus()
+        .then((st) => setAccountStatus(st))
+        .catch(() => {});
       if (isDemoMode) return;
       const ids = filteredIdsRef.current;
       if (ids.length === 0) return;

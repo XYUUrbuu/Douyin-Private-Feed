@@ -17,7 +17,6 @@ import {
   extractHeyboxVideosFromLoginWindow,
   extractVideosFromLoginWindow,
   isAndroidApp,
-  isTauriDesktop,
   isTauriRuntime,
   openDouyinPrivatePage,
   openHeyboxPrivatePage,
@@ -87,20 +86,38 @@ export const ImportModal: React.FC<ImportModalProps> = ({
   const [isExporting, setIsExporting] = useState(false);
   const fileInputRef = useRef<HTMLInputElement | null>(null);
 
-  // 接收来自 Android 内置抖音浏览器底部「一键提取并导入」的直接推送
+  // 接收来自 Android 内置浏览器底部「一键提取导入」的直接推送（自动识别抖音 / 小黑盒）
   useEffect(() => {
     if (!isOpen || !externalExtractResult) return;
+    const isHeyboxPayload =
+      externalExtractResult.platform === "heybox" ||
+      externalExtractResult.url?.toLowerCase().includes("xiaoheihe.cn") ||
+      externalExtractResult.items.some(
+        (i) => i.platform === "heybox" || i.aweme_id.startsWith("heybox_")
+      );
     setActiveTab("sync");
-    setSyncPlatform("douyin");
+    setSyncPlatform(isHeyboxPayload ? "heybox" : "douyin");
     setExtractResult(externalExtractResult);
     if (externalExtractResult.items.length === 0) {
       setSyncError(
-        "当前页面未检测到作品卡片。请在内置抖音页登录并切换到「我的 → 作品 → 私密作品」，向下滑动加载后再点底部提取。"
+        isHeyboxPayload
+          ? "当前页面未检测到小黑盒作品。请在内置小黑盒页登录并切到「创作者中心 / 个人主页」向下滚动加载后再点底部提取。"
+          : "当前页面未检测到作品卡片。请在内置抖音页登录并切换到「我的 → 作品 → 私密作品」，向下滑动加载后再点底部提取。"
       );
       setSelectedIds(new Set());
     } else {
       setSyncError(null);
-      setSelectedIds(new Set(externalExtractResult.items.map((i) => i.aweme_id)));
+      if (isHeyboxPayload) {
+        const privates = externalExtractResult.items.filter((i) =>
+          Boolean(i.is_private)
+        );
+        const pick = privates.length > 0 ? privates : externalExtractResult.items;
+        setSelectedIds(new Set(pick.map((i) => i.aweme_id)));
+      } else {
+        setSelectedIds(
+          new Set(externalExtractResult.items.map((i) => i.aweme_id))
+        );
+      }
     }
     onConsumeExternalExtract?.();
   }, [isOpen, externalExtractResult, onConsumeExternalExtract]);
@@ -392,11 +409,12 @@ export const ImportModal: React.FC<ImportModalProps> = ({
   return (
     <div
       onClick={onClose}
-      className="fixed inset-0 z-50 flex items-center justify-center bg-black/75 p-3 backdrop-blur-sm sm:p-4"
+      className="fixed inset-0 z-50 flex items-end justify-center bg-black/75 p-0 backdrop-blur-sm sm:items-center sm:p-4"
     >
       <div
         onClick={(e) => e.stopPropagation()}
-        className="flex max-h-[92vh] w-full max-w-2xl flex-col overflow-hidden rounded-2xl border border-dy-border bg-dy-surface shadow-2xl"
+        style={{ paddingBottom: "var(--dpf-sab, 0px)" }}
+        className="dpf-sheet-up flex max-h-[92dvh] w-full max-w-2xl flex-col overflow-hidden rounded-t-3xl border border-b-0 border-dy-border bg-dy-surface shadow-2xl sm:rounded-2xl sm:border-b"
       >
         {/* 头部与 Tab 切换 */}
         <div className="flex shrink-0 items-center justify-between border-b border-dy-border/80 px-4 py-3.5 sm:px-5 sm:py-4">
@@ -458,8 +476,8 @@ export const ImportModal: React.FC<ImportModalProps> = ({
 
         {activeTab === "sync" ? (
           <div className="flex flex-1 flex-col overflow-hidden p-4 sm:p-5">
-            {/* 双平台切换胶囊（抖音 / 小黑盒） */}
-            {isTauriDesktop() && (
+            {/* 双平台切换胶囊（抖音 / 小黑盒，桌面端与安卓客户端均支持） */}
+            {isTauriRuntime() && (
               <div className="mb-3 flex items-center justify-between gap-2">
                 <div className="inline-flex items-center gap-1 rounded-xl border border-white/[0.08] bg-dy-bg/80 p-1">
                   <button
@@ -578,7 +596,10 @@ export const ImportModal: React.FC<ImportModalProps> = ({
                     • 切换到你的<span className="text-dy-text">「内容管理 / 我的视频」</span>并向下滚动加载出带有「仅自己可见」标记的视频（后台仅被动记录页面数据）。
                   </li>
                   <li>
-                    • 回到这里点「提取当前已加载作品」勾选入库；若网页端未列出某条帖子，也可直接去「手动导入」粘贴帖子分享链接。
+                    •{" "}
+                    {android
+                      ? "滚完后直接点击内置页面底部的「一键提取导入」即可回到这里勾选入库；若网页端未列出某条帖子，也可去「手动导入」粘贴分享链接。"
+                      : "回到这里点「提取当前已加载作品」勾选入库；若网页端未列出某条帖子，也可直接去「手动导入」粘贴帖子分享链接。"}
                   </li>
                 </ol>
               ) : (

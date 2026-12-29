@@ -32,7 +32,7 @@ import {
   Trash2,
   X,
 } from "lucide-react";
-import { AccountStatus, isTauriDesktop, resolveCoverSrc } from "../lib/tauriBridge";
+import { AccountStatus, isTauriRuntime, resolveCoverSrc } from "../lib/tauriBridge";
 import {
   CATEGORY_COLOR_PRESETS,
   CategoryColorKey,
@@ -287,6 +287,10 @@ export const GalleryView: React.FC<GalleryViewProps> = ({
 
   // 顶部「账号」下拉菜单（切换登录抖音 / 小黑盒）
   const [accountMenuOpen, setAccountMenuOpen] = useState(false);
+
+  // 手机端侧栏抽屉左滑关闭手势位移
+  const [drawerDragX, setDrawerDragX] = useState(0);
+  const drawerSwipeRef = useRef<{ x: number; y: number; locked: "none" | "horiz" | "vert" } | null>(null);
 
   const subCreateRef = useRef<HTMLFormElement | null>(null);
 
@@ -662,15 +666,15 @@ export const GalleryView: React.FC<GalleryViewProps> = ({
             )}
           </div>
 
-          {/* 手机端第一行右侧快捷工具按钮 */}
+          {/* 手机端第一行右侧快捷工具按钮（含双平台账号下拉菜单） */}
           <div className="flex shrink-0 items-center gap-1.5 md:hidden">
             <button
               type="button"
               onClick={toggleBatchMode}
               aria-label={batchMode ? "退出批量归类" : "批量归类"}
-              className={`inline-flex h-8 items-center gap-1 rounded-lg px-2.5 text-[11px] font-medium transition ${
+              className={`inline-flex h-9 items-center gap-1 rounded-xl px-2.5 text-[11.5px] font-medium transition active:scale-[0.96] ${
                 batchMode
-                  ? "bg-dy-accent text-white"
+                  ? "bg-dy-accent text-white shadow-sm shadow-dy-accent/30"
                   : "border border-white/[0.08] bg-white/[0.04] text-dy-text"
               }`}
             >
@@ -678,21 +682,104 @@ export const GalleryView: React.FC<GalleryViewProps> = ({
               <span>{batchMode ? "完成" : "批量"}</span>
             </button>
 
-            <button
-              type="button"
-              onClick={() => onOpenLogin("douyin")}
-              aria-label="账号登录"
-              className="inline-flex h-8 items-center gap-1 rounded-lg border border-white/[0.08] bg-white/[0.04] px-2.5 text-[11px] text-dy-text"
-            >
-              <LogIn className="h-3.5 w-3.5 text-dy-accent" />
-              <span>登录</span>
-            </button>
+            {isTauriRuntime() ? (
+              <div className="relative">
+                <button
+                  type="button"
+                  onClick={(e) => {
+                    e.stopPropagation();
+                    setAccountMenuOpen((v) => !v);
+                  }}
+                  aria-label="切换登录抖音或小黑盒账号"
+                  className={`inline-flex h-9 items-center gap-1 rounded-xl border px-2.5 text-[11.5px] text-dy-text transition active:scale-[0.96] ${
+                    accountMenuOpen
+                      ? "border-white/20 bg-white/[0.1] text-white"
+                      : "border-white/[0.08] bg-white/[0.04]"
+                  }`}
+                >
+                  <span className="relative flex items-center">
+                    <LogIn className="h-3.5 w-3.5 text-dy-accent" />
+                    {(accountStatus?.douyin_logged_in ||
+                      accountStatus?.heybox_logged_in) && (
+                      <span className="absolute -right-0.5 -top-0.5 h-1.5 w-1.5 rounded-full bg-emerald-400" />
+                    )}
+                  </span>
+                  <span>账号</span>
+                  <ChevronDown className="h-3 w-3 opacity-60" />
+                </button>
+
+                {accountMenuOpen && (
+                  <div
+                    onClick={(e) => e.stopPropagation()}
+                    className="dpf-pop-in absolute right-0 top-11 z-50 w-52 rounded-2xl border border-white/[0.12] bg-[#181B2A]/95 p-1.5 text-xs shadow-2xl backdrop-blur-xl"
+                  >
+                    <div className="px-2.5 py-1.5 text-[10px] font-medium text-dy-muted">
+                      内置浏览器登录态（互不干扰）
+                    </div>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setAccountMenuOpen(false);
+                        onOpenLogin("douyin");
+                      }}
+                      className="flex min-h-[42px] w-full items-center justify-between rounded-xl px-2.5 py-2 text-left text-white/90 transition active:scale-[0.98] hover:bg-white/[0.08]"
+                    >
+                      <span className="flex items-center gap-2">
+                        <span
+                          className={`h-2 w-2 rounded-full ${
+                            accountStatus?.douyin_logged_in
+                              ? "bg-emerald-400 shadow-[0_0_6px_rgba(52,211,153,0.8)]"
+                              : "bg-white/25"
+                          }`}
+                        />
+                        <span>抖音账号</span>
+                      </span>
+                      <span className="text-[11px] text-dy-muted">
+                        {accountStatus?.douyin_logged_in ? "已登录" : "去登录"}
+                      </span>
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setAccountMenuOpen(false);
+                        onOpenLogin("heybox");
+                      }}
+                      className="flex min-h-[42px] w-full items-center justify-between rounded-xl px-2.5 py-2 text-left text-white/90 transition active:scale-[0.98] hover:bg-white/[0.08]"
+                    >
+                      <span className="flex items-center gap-2">
+                        <span
+                          className={`h-2 w-2 rounded-full ${
+                            accountStatus?.heybox_logged_in
+                              ? "bg-emerald-400 shadow-[0_0_6px_rgba(52,211,153,0.8)]"
+                              : "bg-white/25"
+                          }`}
+                        />
+                        <span>小黑盒账号</span>
+                      </span>
+                      <span className="text-[11px] text-dy-muted">
+                        {accountStatus?.heybox_logged_in ? "已登录" : "去登录"}
+                      </span>
+                    </button>
+                  </div>
+                )}
+              </div>
+            ) : (
+              <button
+                type="button"
+                onClick={() => onOpenLogin("douyin")}
+                aria-label="账号登录"
+                className="inline-flex h-9 items-center gap-1 rounded-xl border border-white/[0.08] bg-white/[0.04] px-2.5 text-[11.5px] text-dy-text transition active:scale-[0.96]"
+              >
+                <LogIn className="h-3.5 w-3.5 text-dy-accent" />
+                <span>登录</span>
+              </button>
+            )}
 
             <button
               type="button"
               onClick={onOpenImport}
               aria-label="同步与导入"
-              className="inline-flex h-8 items-center gap-1 rounded-lg border border-white/[0.08] bg-white/[0.04] px-2.5 text-[11px] text-dy-text"
+              className="inline-flex h-9 items-center gap-1 rounded-xl border border-white/[0.08] bg-white/[0.04] px-2.5 text-[11.5px] text-dy-text transition active:scale-[0.96]"
             >
               <RefreshCw className="h-3.5 w-3.5 text-dy-accent" />
               <span>同步</span>
@@ -709,7 +796,7 @@ export const GalleryView: React.FC<GalleryViewProps> = ({
               value={searchQuery}
               onChange={(e) => onSearchChange(e.target.value)}
               placeholder="搜索标题、标签或备注..."
-              className="w-full rounded-lg border border-white/[0.08] bg-white/[0.04] py-1.5 pl-8 pr-7 text-xs text-white placeholder:text-dy-muted/70 transition focus:border-dy-accent/60 focus:bg-white/[0.06] focus:outline-none"
+              className="w-full rounded-xl border border-white/[0.08] bg-white/[0.04] py-2 pl-8 pr-7 text-xs text-white placeholder:text-dy-muted/70 transition focus:border-dy-accent/60 focus:bg-white/[0.06] focus:outline-none md:rounded-lg md:py-1.5"
             />
             {searchQuery && (
               <button
@@ -756,7 +843,7 @@ export const GalleryView: React.FC<GalleryViewProps> = ({
             {batchMode ? "退出批量" : "批量归类"}
           </button>
 
-          {isTauriDesktop() ? (
+          {isTauriRuntime() ? (
             <div className="relative hidden shrink-0 md:block">
               <button
                 type="button"
@@ -863,7 +950,45 @@ export const GalleryView: React.FC<GalleryViewProps> = ({
           />
         )}
         {sidebarOpen && (
-          <aside className="dpf-safe-top dpf-safe-bottom fixed inset-y-0 left-0 z-40 flex w-[284px] max-w-[84vw] shrink-0 flex-col border-r border-white/[0.07] bg-gradient-to-b from-[#141724] via-[#10121D] to-[#0D0F18] shadow-2xl md:static md:inset-auto md:z-auto md:w-[276px] md:max-w-none md:pt-0 md:pb-0 md:shadow-none">
+          <aside
+            onPointerDown={(e) => {
+              if (typeof window !== "undefined" && window.innerWidth >= 768) return;
+              drawerSwipeRef.current = { x: e.clientX, y: e.clientY, locked: "none" };
+            }}
+            onPointerMove={(e) => {
+              const s = drawerSwipeRef.current;
+              if (!s) return;
+              const dx = e.clientX - s.x;
+              const dy = e.clientY - s.y;
+              if (s.locked === "none") {
+                if (Math.hypot(dx, dy) < 12) return;
+                s.locked = Math.abs(dx) > Math.abs(dy) * 1.2 && dx < 0 ? "horiz" : "vert";
+              }
+              if (s.locked === "horiz") {
+                setDrawerDragX(Math.min(0, dx));
+              }
+            }}
+            onPointerUp={() => {
+              const s = drawerSwipeRef.current;
+              drawerSwipeRef.current = null;
+              if (s?.locked === "horiz" && drawerDragX <= -54) {
+                setSidebarOpen(false);
+              }
+              setDrawerDragX(0);
+            }}
+            onPointerCancel={() => {
+              drawerSwipeRef.current = null;
+              setDrawerDragX(0);
+            }}
+            style={
+              drawerDragX < 0
+                ? { transform: `translate3d(${drawerDragX}px, 0, 0)` }
+                : undefined
+            }
+            className={`dpf-safe-top dpf-safe-bottom fixed inset-y-0 left-0 z-40 flex w-[284px] max-w-[84vw] shrink-0 flex-col border-r border-white/[0.07] bg-gradient-to-b from-[#141724] via-[#10121D] to-[#0D0F18] shadow-2xl md:static md:inset-auto md:z-auto md:w-[276px] md:max-w-none md:pt-0 md:pb-0 md:shadow-none ${
+              drawerDragX === 0 ? "transition-transform duration-150" : ""
+            }`}
+          >
             <div className="flex items-center justify-between border-b border-white/[0.06] px-4 py-2.5 md:hidden">
               <div className="flex items-center gap-2">
                 <div className="flex h-6 w-6 items-center justify-center rounded-lg bg-[#4A78D6] text-white shadow-sm shadow-[#4A78D6]/30">
@@ -1689,8 +1814,8 @@ export const GalleryView: React.FC<GalleryViewProps> = ({
               )}
             </div>
 
-            {/* 来源筛选胶囊（含小黑盒作品时自动展现） + 排序选项 */}
-            <div className="flex flex-wrap items-center gap-2">
+            {/* 来源筛选胶囊（含小黑盒作品时自动展现） + 排序选项（手机端横向顺滑滚动零换行拥挤） */}
+            <div className="dpf-no-scrollbar flex max-w-full items-center gap-2 overflow-x-auto [scroll-snap-type:x_proximity]">
               {(hasHeyboxVideos || platformFilter !== "all") && (
                 <div className="flex shrink-0 items-center gap-0.5 rounded-lg bg-white/[0.04] p-0.5 text-[11px] text-dy-muted">
                   {(
@@ -1856,7 +1981,7 @@ export const GalleryView: React.FC<GalleryViewProps> = ({
                     >
                       {/* 3:4 竖版圆角封面卡片 */}
                       <div
-                        className={`relative aspect-[3/4] w-full overflow-hidden rounded-xl bg-dy-card transition duration-200 ${
+                        className={`relative aspect-[3/4] w-full overflow-hidden rounded-xl bg-dy-card transition duration-200 active:scale-[0.975] ${
                           isBatchChecked
                             ? "ring-2 ring-dy-accent shadow-lg shadow-dy-accent/25"
                             : "ring-1 ring-white/[0.07] group-hover:scale-[1.02] group-hover:ring-white/25"
@@ -1924,10 +2049,11 @@ export const GalleryView: React.FC<GalleryViewProps> = ({
                                 openUp,
                               });
                             }}
-                            className={`absolute right-2 top-2 z-10 flex h-7 w-7 items-center justify-center rounded-full border border-white/15 bg-black/60 text-white backdrop-blur-md transition hover:border-dy-accent hover:bg-dy-accent ${
+                            aria-label="归入分类或更多操作"
+                            className={`absolute right-2 top-2 z-10 flex h-7 w-7 items-center justify-center rounded-full border border-white/15 bg-black/60 text-white backdrop-blur-md transition after:absolute after:-inset-2 after:content-[''] hover:border-dy-accent hover:bg-dy-accent active:scale-90 ${
                               isMenuOpen
                                 ? "opacity-100 ring-2 ring-dy-accent/60"
-                                : "opacity-75 md:opacity-0 md:group-hover:opacity-100 focus-visible:opacity-100"
+                                : "opacity-80 md:opacity-0 md:group-hover:opacity-100 focus-visible:opacity-100"
                             }`}
                             title="归入分类 / 更多操作"
                           >

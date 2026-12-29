@@ -39,10 +39,23 @@ class AppStorage(private val context: Context) {
 
     fun sanitizeAwemeId(raw: String): String {
         val trimmed = raw.trim()
-        if (trimmed.isEmpty() || !trimmed.all { it in '0'..'9' }) {
+        if (!isValidVideoId(trimmed)) {
             throw IllegalArgumentException("无效的作品 ID: $raw")
         }
         return trimmed
+    }
+
+    companion object {
+        fun isValidVideoId(raw: String): Boolean {
+            val s = raw.trim()
+            if (s.isEmpty() || s.length > 48) return false
+            if (s.startsWith("heybox_")) {
+                val tail = s.removePrefix("heybox_")
+                return tail.isNotEmpty() && tail.length <= 32 &&
+                    tail.all { it in '0'..'9' || it in 'a'..'z' || it in 'A'..'Z' }
+            }
+            return s.length <= 32 && s.all { it in '0'..'9' }
+        }
     }
 
     fun loadVideosJson(): String = synchronized(fileLock) {
@@ -63,7 +76,7 @@ class AppStorage(private val context: Context) {
                 if (!target.exists() || target.length() < 256) {
                     obj.remove("cover_local")
                 }
-            } else if (awemeId.isNotEmpty() && awemeId.all { it in '0'..'9' }) {
+            } else if (isValidVideoId(awemeId)) {
                 val candidate = File(coversDir, "$awemeId.jpg")
                 if (candidate.exists() && candidate.length() >= 256) {
                     obj.put("cover_local", "covers/$awemeId.jpg")
@@ -138,7 +151,7 @@ class AppStorage(private val context: Context) {
             val seen = HashSet<String>()
             for (i in 0 until rawDeleted.length()) {
                 val id = rawDeleted.optString(i, "").trim()
-                if (id.isNotEmpty() && id.all { it in '0'..'9' } && seen.add(id)) {
+                if (isValidVideoId(id) && seen.add(id)) {
                     cleanedDeleted.put(id)
                 }
             }
@@ -157,7 +170,7 @@ class AppStorage(private val context: Context) {
         val seen = HashSet<String>()
         for (i in 0 until rawDeleted.length()) {
             val id = rawDeleted.optString(i, "").trim()
-            if (id.isNotEmpty() && id.all { it in '0'..'9' } && seen.add(id)) {
+            if (isValidVideoId(id) && seen.add(id)) {
                 cleanedDeleted.put(id)
             }
         }
@@ -200,10 +213,16 @@ class AppStorage(private val context: Context) {
                 throw IllegalArgumentException("封面地址不是有效的 HTTP(S) 链接")
             }
 
+            val lowUrl = trimmedUrl.lowercase()
+            val referer = if (cleanId.startsWith("heybox_") || lowUrl.contains("xiaoheihe") || lowUrl.contains("max-c.com")) {
+                "https://www.xiaoheihe.cn/"
+            } else {
+                "https://www.douyin.com/"
+            }
             val req = Request.Builder()
                 .url(trimmedUrl)
                 .header("User-Agent", DouyinScripts.DOUYIN_DESKTOP_UA)
-                .header("Referer", "https://www.douyin.com/")
+                .header("Referer", referer)
                 .header("Accept", "image/avif,image/webp,image/apng,image/*,*/*;q=0.8")
                 .build()
 

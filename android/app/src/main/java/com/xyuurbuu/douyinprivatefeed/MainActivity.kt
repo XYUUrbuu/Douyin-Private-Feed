@@ -126,6 +126,7 @@ class MainActivity : AppCompatActivity() {
             },
             onClosed = {
                 emitToJs("android-browser-closed", "{}")
+                emitToJs("account-status-changed", "{}")
             }
         )
 
@@ -456,6 +457,13 @@ class MainActivity : AppCompatActivity() {
                 "null"
             }
 
+            "get_account_status" -> {
+                JSONObject().apply {
+                    put("douyin_logged_in", mediaProxy.hasLikelyDouyinLogin())
+                    put("heybox_logged_in", mediaProxy.hasLikelyHeyboxLogin())
+                }.toString()
+            }
+
             "open_douyin_login_window" -> {
                 runOnUiThread { browserOverlay.openLogin() }
                 "null"
@@ -466,15 +474,31 @@ class MainActivity : AppCompatActivity() {
                 "null"
             }
 
+            "open_heybox_login_window" -> {
+                runOnUiThread { browserOverlay.openHeyboxLogin() }
+                "null"
+            }
+
+            "open_heybox_private_page" -> {
+                val entry = args.optString("entry", "creator")
+                runOnUiThread { browserOverlay.openHeyboxPrivatePage(entry) }
+                "null"
+            }
+
             "open_video_window" -> {
                 val awemeId = storage.sanitizeAwemeId(args.optString("awemeId", ""))
                 val title = args.optString("title", "")
-                runOnUiThread { browserOverlay.openVideoPage(awemeId, title) }
+                val sourceUrl = if (args.isNull("sourceUrl")) null else args.optString("sourceUrl", "").ifBlank { null }
+                runOnUiThread { browserOverlay.openVideoPage(awemeId, title, sourceUrl) }
                 "null"
             }
 
             "extract_videos_from_login_window" -> {
-                browserOverlay.extractVideosSuspend().toString()
+                browserOverlay.extractVideosSuspend("douyin").toString()
+            }
+
+            "extract_heybox_videos_from_login_window" -> {
+                browserOverlay.extractVideosSuspend("heybox").toString()
             }
 
             "download_cover" -> {

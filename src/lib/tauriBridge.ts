@@ -348,6 +348,13 @@ export async function getAccountStatus(): Promise<AccountStatus> {
       return { douyin_logged_in: false, heybox_logged_in: false };
     }
   }
+  if (isAndroidApp()) {
+    try {
+      return await invokeAndroid<AccountStatus>("get_account_status", {}, 5000);
+    } catch {
+      return { douyin_logged_in: false, heybox_logged_in: false };
+    }
+  }
   return { douyin_logged_in: false, heybox_logged_in: false };
 }
 
@@ -357,6 +364,9 @@ export async function listenAccountStatusChanged(
   if (isTauriDesktop()) {
     return await listen("account-status-changed", () => handler());
   }
+  if (isAndroidApp()) {
+    return subscribeAndroidEvent<unknown>("account-status-changed", () => handler());
+  }
   return () => {};
 }
 
@@ -365,7 +375,11 @@ export async function openHeyboxLoginWindow(): Promise<void> {
     await invoke("open_heybox_login_window");
     return;
   }
-  window.open("https://www.xiaoheihe.cn/", "_blank", "noopener,noreferrer");
+  if (isAndroidApp()) {
+    await invokeAndroid<void>("open_heybox_login_window");
+    return;
+  }
+  window.open("https://www.xiaoheihe.cn/app/bbs/home", "_blank", "noopener,noreferrer");
 }
 
 export async function openHeyboxPrivatePage(
@@ -373,6 +387,10 @@ export async function openHeyboxPrivatePage(
 ): Promise<void> {
   if (isTauriDesktop()) {
     await invoke("open_heybox_private_page", { entry });
+    return;
+  }
+  if (isAndroidApp()) {
+    await invokeAndroid<void>("open_heybox_private_page", { entry });
     return;
   }
   const url =
@@ -386,7 +404,14 @@ export async function extractHeyboxVideosFromLoginWindow(): Promise<ExtractResul
   if (isTauriDesktop()) {
     return await invoke<ExtractResult>("extract_heybox_videos_from_login_window");
   }
-  throw new Error("小黑盒页面自动提取目前仅在 Windows 桌面端可用");
+  if (isAndroidApp()) {
+    return await invokeAndroid<ExtractResult>(
+      "extract_heybox_videos_from_login_window",
+      {},
+      15000
+    );
+  }
+  throw new Error("小黑盒页面自动提取仅在桌面端或安卓客户端中可用");
 }
 
 export async function downloadCover(
@@ -456,7 +481,11 @@ export async function openVideoWindow(
     return;
   }
   if (isAndroidApp()) {
-    await invokeAndroid<void>("open_video_window", { awemeId, title });
+    await invokeAndroid<void>("open_video_window", {
+      awemeId,
+      title,
+      sourceUrl: sourceUrl ?? null,
+    });
     return;
   }
   const fallback = awemeId.startsWith("heybox_")

@@ -507,11 +507,12 @@ export const CategoryModal: React.FC<CategoryModalProps> = ({
   return (
     <div
       onClick={onClose}
-      className="fixed inset-0 z-50 flex items-center justify-center bg-black/75 p-4 backdrop-blur-sm"
+      className="fixed inset-0 z-50 flex items-end justify-center bg-black/75 p-0 backdrop-blur-sm sm:items-center sm:p-4"
     >
       <div
         onClick={(e) => e.stopPropagation()}
-        className="dpf-pop-in flex h-[92vh] w-full max-w-6xl flex-col overflow-hidden rounded-2xl border border-white/[0.1] bg-[#141621] shadow-2xl sm:h-[88vh]"
+        style={{ paddingBottom: "var(--dpf-sab, 0px)" }}
+        className="dpf-sheet-up flex h-[94dvh] w-full max-w-6xl flex-col overflow-hidden rounded-t-3xl border border-b-0 border-white/[0.1] bg-[#141621] shadow-2xl sm:h-[88vh] sm:rounded-2xl sm:border-b"
       >
         {/* 精简顶栏（单行，零噪音） */}
         <div className="flex shrink-0 items-center justify-between border-b border-white/[0.07] px-4 py-3 sm:px-5">

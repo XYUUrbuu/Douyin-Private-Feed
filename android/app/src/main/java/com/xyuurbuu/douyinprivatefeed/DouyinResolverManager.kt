@@ -132,6 +132,7 @@ class DouyinResolverManager(
         resolverWebView?.let { return it }
 
         val initScript = DouyinScripts.resolverInit(context)
+        val heyboxInitScript = DouyinScripts.heyboxResolverInit(context)
         val wv = WebView(context).apply {
             visibility = View.INVISIBLE
             layoutParams = ViewGroup.LayoutParams(1, 1)
@@ -157,6 +158,11 @@ class DouyinResolverManager(
                 wv,
                 initScript,
                 setOf("https://*.douyin.com", "https://douyin.com")
+            )
+            WebViewCompat.addDocumentStartJavaScript(
+                wv,
+                heyboxInitScript,
+                setOf("https://*.xiaoheihe.cn", "https://xiaoheihe.cn")
             )
         }
 
@@ -197,11 +203,21 @@ class DouyinResolverManager(
             }
 
             override fun onPageStarted(view: WebView?, url: String?, favicon: Bitmap?) {
-                view?.evaluateJavascript(initScript, null)
+                val u = url.orEmpty().lowercase()
+                if (u.contains("xiaoheihe.cn")) {
+                    view?.evaluateJavascript(heyboxInitScript, null)
+                } else {
+                    view?.evaluateJavascript(initScript, null)
+                }
             }
 
             override fun onPageFinished(view: WebView?, url: String?) {
-                view?.evaluateJavascript(initScript, null)
+                val u = url.orEmpty().lowercase()
+                if (u.contains("xiaoheihe.cn")) {
+                    view?.evaluateJavascript(heyboxInitScript, null)
+                } else {
+                    view?.evaluateJavascript(initScript, null)
+                }
             }
         }
 
@@ -210,10 +226,11 @@ class DouyinResolverManager(
         return wv
     }
 
-    /** 后台隐藏解析页仅需 HTML/JS 与 API 响应，屏蔽大体积音视频/图片/字体子资源可显著提速并省流 */
+    /** 后台隐藏解析页仅需 HTML/JS 与 API 响应（保留 .m3u8 供小黑盒解析），屏蔽大体积音视频分片/图片/字体子资源 */
     private fun shouldBlockSubresource(url: String): Boolean {
         val low = url.lowercase()
         val path = low.substringBefore('?')
+        if (path.endsWith(".m3u8")) return false
         if (low.contains("douyinvod.com") ||
             low.contains("bytevcloudcdn.com") ||
             low.contains("zjcdn.com") ||
@@ -282,6 +299,8 @@ class DouyinResolverManager(
         val raw = getFreshCachedRaw(cleanId) ?: return false
         val mediaType = raw.optString("media_type", "video")
         if (mediaType == "images") return true
+        val firstVideoUrl = jsonArrayToStrings(raw.optJSONArray("video_urls")).firstOrNull().orEmpty()
+        if (LocalMediaProxy.isHlsManifest(firstVideoUrl, "", "")) return true
         return proxy.isBuffered(videoProxyKey(cleanId))
     }
 
@@ -293,8 +312,13 @@ class DouyinResolverManager(
         val videoUrls = jsonArrayToStrings(raw.optJSONArray("video_urls"))
         if (videoUrls.isEmpty()) return null
         val key = videoProxyKey(cleanId)
-        val cookieHeader = proxy.collectDouyinCookieHeader()
-        proxy.registerForKey(key, videoUrls, "video/mp4", cookieHeader, invalidateBuffer)
+        val hb = isHeyboxId(cleanId)
+        val isHls = LocalMediaProxy.isHlsManifest(videoUrls.first(), "", "")
+        val cookieHeader = if (hb) proxy.collectHeyboxCookieHeader() else proxy.collectDouyinCookieHeader()
+        val referer = if (hb) LocalMediaProxy.DEFAULT_HEYBOX_REFERER else LocalMediaProxy.DEFAULT_DOUYIN_REFERER
+        val domains = if (hb) LocalMediaProxy.DEFAULT_HEYBOX_COOKIE_DOMAINS else LocalMediaProxy.DEFAULT_DOUYIN_COOKIE_DOMAINS
+        val mime = if (isHls) "application/vnd.apple.mpegurl" else "video/mp4"
+        proxy.registerForKey(key, videoUrls, mime, cookieHeader, invalidateBuffer, referer, domains)
         return key
     }
 
@@ -304,7 +328,8 @@ class DouyinResolverManager(
             return
         }
         val key = registerAndGetVideoKey(cleanId, raw, invalidateBuffer) ?: return
-        if (proxy.isBuffered(key)) {
+        val firstVideoUrl = jsonArrayToStrings(raw.optJSONArray("video_urls")).firstOrNull().orEmpty()
+        if (LocalMediaProxy.isHlsManifest(firstVideoUrl, "", "") || proxy.isBuffered(key)) {
             emitProgress(force = false)
             return
         }
@@ -348,7 +373,12 @@ class DouyinResolverManager(
                             null
                         )
                     }
-                    wv.loadUrl("https://www.douyin.com/video/$cleanId")
+                    val targetUrl = if (isHeyboxId(cleanId)) {
+                        "https://www.xiaoheihe.cn/app/bbs/link/${cleanId.removePrefix("heybox_")}"
+                    } else {
+                        "https://www.douyin.com/video/$cleanId"
+                    }
+                    wv.loadUrl(targetUrl)
                 }
 
                 val deadline = System.currentTimeMillis() + timeoutMs
@@ -389,12 +419,13 @@ class DouyinResolverManager(
         }
     }
 
-    /** 静默加载个人私密页，尝试 1~2 次翻页一次性批量获取 20~60 条作品直链 */
+    /** 静默加载个人私密页，尝试 1~2 次翻页一次性批量获取 20~60 条抖音作品直链 */
     private suspend fun harvestPrivatePageBatchIfNeeded() {
+        if (!proxy.hasLikelyDouyinLogin()) return
         val now = System.currentTimeMillis()
         if (now - lastBatchHarvestMs < harvestTtlMs) return
-        val targets = synchronized(queueLock) { warmupTargetIds }
-        if (targets.isNotEmpty() && targets.all { getFreshCachedRaw(it) != null }) {
+        val targets = synchronized(queueLock) { warmupTargetIds.filterNot { isHeyboxId(it) } }
+        if (targets.isEmpty() || targets.all { getFreshCachedRaw(it) != null }) {
             lastBatchHarvestMs = now
             return
         }
@@ -479,7 +510,13 @@ class DouyinResolverManager(
         }
 
         val resolved = raw
-            ?: throw IllegalStateException("未能解析到该私密作品的视频流（请先点「登录抖音」登录账号后重试，或在「更多」中打开内置浏览器查看）")
+            ?: throw IllegalStateException(
+                if (isHeyboxId(cleanId)) {
+                    "未能解析到该小黑盒作品的视频流（请先在「账号 → 小黑盒」登录后重试，或在「更多」中用内置浏览器打开查看）"
+                } else {
+                    "未能解析到该私密作品的视频流（请先在「账号 → 抖音」登录账号后重试，或在「更多」中用内置浏览器打开查看）"
+                }
+            )
         return wrapWithProxy(cleanId, resolved, invalidateBuffer = forceRefresh)
     }
 
@@ -510,17 +547,26 @@ class DouyinResolverManager(
             return buildStatusJson(started = false, reason = "empty_library")
         }
 
-        if (!proxy.hasLikelyDouyinLogin()) {
+        val dyLoggedIn = proxy.hasLikelyDouyinLogin()
+        val hbLoggedIn = proxy.hasLikelyHeyboxLogin()
+        if (!dyLoggedIn && !hbLoggedIn) {
             warmupPhase = "skipped"
             warmupRunning.set(false)
             return buildStatusJson(started = false, reason = "not_logged_in")
         }
 
-        val safeTarget = targetCount.coerceIn(1, cleaned.size.coerceAtMost(10))
-        val safeBg = bgLimit.coerceIn(safeTarget, cleaned.size.coerceAtMost(24))
+        val eligible = cleaned.filter { id -> if (isHeyboxId(id)) hbLoggedIn else dyLoggedIn }
+        if (eligible.isEmpty()) {
+            warmupPhase = "skipped"
+            warmupRunning.set(false)
+            return buildStatusJson(started = false, reason = "not_logged_in")
+        }
+
+        val safeTarget = targetCount.coerceIn(1, eligible.size.coerceAtMost(10))
+        val safeBg = bgLimit.coerceIn(safeTarget, eligible.size.coerceAtMost(24))
         synchronized(queueLock) {
-            warmupTargetIds = cleaned.take(safeTarget)
-            warmupBgIds = cleaned.take(safeBg)
+            warmupTargetIds = eligible.take(safeTarget)
+            warmupBgIds = eligible.take(safeBg)
             warmupTargetSet = warmupTargetIds.toSet()
             warmupBgSet = warmupBgIds.toSet()
         }
@@ -543,10 +589,12 @@ class DouyinResolverManager(
 
     /** 更新滑动窗口优先预取队列（例如播放页 [+1, +2, +3, -1] 或画廊当前分类前排） */
     fun prefetchBatch(awemeIds: List<String>) {
-        if (!proxy.hasLikelyDouyinLogin()) return
+        val dyLoggedIn = proxy.hasLikelyDouyinLogin()
+        val hbLoggedIn = proxy.hasLikelyHeyboxLogin()
+        if (!dyLoggedIn && !hbLoggedIn) return
         val cleaned = awemeIds.asSequence()
             .map { it.trim() }
-            .filter { isValidAwemeId(it) }
+            .filter { isValidAwemeId(it) && (if (isHeyboxId(it)) hbLoggedIn else dyLoggedIn) }
             .distinct()
             .take(8)
             .toList()
@@ -589,7 +637,7 @@ class DouyinResolverManager(
 
     private suspend fun runBackgroundLoop() {
         while (scope.isActive) {
-            if (!proxy.hasLikelyDouyinLogin()) return
+            if (!proxy.hasLikelyDouyinLogin() && !proxy.hasLikelyHeyboxLogin()) return
             while (foregroundWaiting.get() > 0 && scope.isActive) {
                 delay(150)
             }
@@ -717,31 +765,42 @@ class DouyinResolverManager(
         raw: JSONObject,
         invalidateBuffer: Boolean
     ): JSONObject {
-        val cookieHeader = proxy.collectDouyinCookieHeader()
+        val hb = isHeyboxId(cleanId)
+        val cookieHeader = if (hb) proxy.collectHeyboxCookieHeader() else proxy.collectDouyinCookieHeader()
+        val referer = if (hb) LocalMediaProxy.DEFAULT_HEYBOX_REFERER else LocalMediaProxy.DEFAULT_DOUYIN_REFERER
+        val domains = if (hb) LocalMediaProxy.DEFAULT_HEYBOX_COOKIE_DOMAINS else LocalMediaProxy.DEFAULT_DOUYIN_COOKIE_DOMAINS
 
         val videoUrls = jsonArrayToStrings(raw.optJSONArray("video_urls"))
         val imageUrls = jsonArrayToStrings(raw.optJSONArray("image_urls"))
         val audioUrls = jsonArrayToStrings(raw.optJSONArray("audio_urls"))
 
+        val isHls = videoUrls.firstOrNull()?.let { LocalMediaProxy.isHlsManifest(it, "", "") } == true
         val streamUrl = if (videoUrls.isNotEmpty()) {
-            proxy.registerForKey(videoProxyKey(cleanId), videoUrls, "video/mp4", cookieHeader, invalidateBuffer)
+            val mime = if (isHls) "application/vnd.apple.mpegurl" else "video/mp4"
+            proxy.registerForKey(videoProxyKey(cleanId), videoUrls, mime, cookieHeader, invalidateBuffer, referer, domains)
         } else null
 
         val proxiedImages = JSONArray()
         imageUrls.forEachIndexed { idx, u ->
             proxiedImages.put(
-                proxy.registerForKey("i_${cleanId}_$idx", listOf(u), "image/jpeg", cookieHeader, invalidateBuffer)
+                proxy.registerForKey("i_${cleanId}_$idx", listOf(u), "image/jpeg", cookieHeader, invalidateBuffer, referer, domains)
             )
         }
 
         val audioUrl = if (audioUrls.isNotEmpty()) {
-            proxy.registerForKey("a_$cleanId", audioUrls, "audio/mpeg", cookieHeader, invalidateBuffer)
+            proxy.registerForKey("a_$cleanId", audioUrls, "audio/mpeg", cookieHeader, invalidateBuffer, referer, domains)
         } else null
 
         return JSONObject().apply {
             put("aweme_id", raw.optString("aweme_id", cleanId))
             put("media_type", raw.optString("media_type", "video"))
-            if (streamUrl != null) put("stream_url", streamUrl) else put("stream_url", JSONObject.NULL)
+            if (streamUrl != null) {
+                put("stream_url", streamUrl)
+                put("stream_format", if (isHls) "hls" else "mp4")
+            } else {
+                put("stream_url", JSONObject.NULL)
+                put("stream_format", JSONObject.NULL)
+            }
             put("image_urls", proxiedImages)
             if (audioUrl != null) put("audio_url", audioUrl) else put("audio_url", JSONObject.NULL)
             put("width", raw.optInt("width", 0))
@@ -753,7 +812,13 @@ class DouyinResolverManager(
         }
     }
 
+    private fun isHeyboxId(id: String): Boolean = id.startsWith("heybox_")
+
     private fun isValidAwemeId(id: String): Boolean {
+        if (id.startsWith("heybox_")) {
+            val tail = id.removePrefix("heybox_")
+            return tail.length in 4..32 && tail.all { it in '0'..'9' || it in 'a'..'z' || it in 'A'..'Z' }
+        }
         return id.length in 15..22 && id.all { it in '0'..'9' }
     }
 

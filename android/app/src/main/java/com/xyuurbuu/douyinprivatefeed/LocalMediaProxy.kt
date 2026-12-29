@@ -44,6 +44,8 @@ class LocalMediaProxy(
         val urls: List<String>,
         val defaultMime: String,
         val cookieHeader: String?,
+        val referer: String = DEFAULT_DOUYIN_REFERER,
+        val cookieDomains: List<String> = DEFAULT_DOUYIN_COOKIE_DOMAINS,
         @Volatile var preferredUrl: String? = null
     )
 
@@ -150,7 +152,13 @@ class LocalMediaProxy(
         clearMemoryCache()
     }
 
-    fun register(urls: List<String>, defaultMime: String, cookieHeader: String?): String {
+    fun register(
+        urls: List<String>,
+        defaultMime: String,
+        cookieHeader: String?,
+        referer: String = DEFAULT_DOUYIN_REFERER,
+        cookieDomains: List<String> = DEFAULT_DOUYIN_COOKIE_DOMAINS
+    ): String {
         val seq = counter.getAndIncrement()
         val key = "m$seq"
         if (entries.size > 480) {
@@ -160,7 +168,15 @@ class LocalMediaProxy(
                 n < dropBefore
             }
         }
-        return registerForKey(key, urls, defaultMime, cookieHeader, invalidateBuffer = false)
+        return registerForKey(
+            key = key,
+            urls = urls,
+            defaultMime = defaultMime,
+            cookieHeader = cookieHeader,
+            invalidateBuffer = false,
+            referer = referer,
+            cookieDomains = cookieDomains
+        )
     }
 
     /** 使用稳定 key（如 v_{awemeId}）注册媒体流，保证预热缓冲与实际播放命中同一地址与同一块内存 */
@@ -169,11 +185,20 @@ class LocalMediaProxy(
         urls: List<String>,
         defaultMime: String,
         cookieHeader: String?,
-        invalidateBuffer: Boolean = false
+        invalidateBuffer: Boolean = false,
+        referer: String = DEFAULT_DOUYIN_REFERER,
+        cookieDomains: List<String> = DEFAULT_DOUYIN_COOKIE_DOMAINS
     ): String {
         val activePort = start()
         val existingPreferred = if (invalidateBuffer) null else entries[key]?.preferredUrl?.takeIf { it in urls }
-        entries[key] = ProxyEntry(urls, defaultMime, cookieHeader, existingPreferred)
+        entries[key] = ProxyEntry(
+            urls = urls,
+            defaultMime = defaultMime,
+            cookieHeader = cookieHeader,
+            referer = referer,
+            cookieDomains = cookieDomains,
+            preferredUrl = existingPreferred
+        )
         if (invalidateBuffer) {
             evictKey(key)
         }
@@ -274,6 +299,8 @@ class LocalMediaProxy(
         if (getFreshBuffer(key) != null) return true
         val entry = entries[key] ?: return false
         if (entry.urls.isEmpty()) return false
+        // HLS (.m3u8) 走 hls.js 分片拉流，不做单文件 1.5MB 首段缓冲
+        if (isHlsManifest(entry.urls.first(), "", entry.defaultMime)) return false
 
         val myLatch = CountDownLatch(1)
         val existingLatch = inFlightWarms.putIfAbsent(key, myLatch)
@@ -432,6 +459,45 @@ class LocalMediaProxy(
             raw.contains("passport_auth_status=")
     }
 
+    fun collectHeyboxCookieHeader(): String? {
+        return try {
+            val cm = CookieManager.getInstance()
+            val merged = LinkedHashMap<String, String>()
+            for (u in listOf(
+                "https://www.xiaoheihe.cn/",
+                "https://xiaoheihe.cn/",
+                "https://api.xiaoheihe.cn/"
+            )) {
+                val raw = cm.getCookie(u) ?: continue
+                for (part in raw.split(";")) {
+                    val idx = part.indexOf('=')
+                    if (idx > 0) {
+                        val k = part.substring(0, idx).trim()
+                        val v = part.substring(idx + 1).trim()
+                        if (k.isNotEmpty()) merged[k] = v
+                    }
+                }
+            }
+            if (merged.isEmpty()) null
+            else merged.entries.joinToString("; ") { "${it.key}=${it.value}" }
+        } catch (_: Exception) {
+            null
+        }
+    }
+
+    /** 粗略检查 CookieManager 中是否存在小黑盒登录态（与抖音域完全隔离） */
+    fun hasLikelyHeyboxLogin(): Boolean {
+        val raw = collectHeyboxCookieHeader()?.lowercase() ?: return false
+        return raw.contains("x_xhh_tokenid=") ||
+            raw.contains("pkey=") ||
+            raw.contains("user_pkey=") ||
+            raw.contains("heybox_id=") ||
+            raw.contains("token=") ||
+            raw.contains("session=") ||
+            raw.contains("uid=") ||
+            raw.contains("login=")
+    }
+
     private fun handleClient(socket: Socket) {
         socket.use { sock ->
             try {
@@ -444,7 +510,9 @@ class LocalMediaProxy(
                 val parts = reqLine.split(" ")
                 if (parts.size < 2) return
                 val method = parts[0].uppercase()
-                val rawPath = parts[1].substringBefore('?')
+                val rawTarget = parts[1]
+                val rawPath = rawTarget.substringBefore('?')
+                val rawQuery = if (rawTarget.contains('?')) rawTarget.substringAfter('?') else ""
 
                 var rangeHeader: String? = null
                 for (i in 0 until 64) {
@@ -476,13 +544,34 @@ class LocalMediaProxy(
                     return
                 }
 
-                // 1. 本地封面缩略图静态路由: /covers/{digits}.jpg
+                // 1. 本地封面缩略图静态路由: /covers/{id}.jpg（兼容抖音与 heybox_*）
                 if (rawPath.startsWith("/covers/")) {
                     serveCover(rawPath.removePrefix("/covers/"), method == "HEAD", out)
                     return
                 }
 
-                // 2. 零落盘媒体流代理路由: /media/{token}/{key}
+                val headOnly = method == "HEAD"
+
+                // 2. 零落盘 HLS 子列表 / 分片 / 密钥透传路由: /hls/{token}/{key}?u=<encodedUrl>
+                val hlsPrefix = "/hls/$token/"
+                if (rawPath.startsWith(hlsPrefix)) {
+                    val key = rawPath.removePrefix(hlsPrefix)
+                    val entry = entries[key]
+                    if (key.isEmpty() || entry == null) {
+                        writeError(out, "404 Not Found", "Media key expired")
+                        return
+                    }
+                    val targetUrl = extractQueryParam(rawQuery, "u")
+                        ?.takeIf { it.startsWith("http://") || it.startsWith("https://") }
+                    if (targetUrl == null) {
+                        writeError(out, "400 Bad Request", "Invalid HLS target")
+                        return
+                    }
+                    streamHlsTarget(entry, key, targetUrl, rangeHeader, headOnly, out)
+                    return
+                }
+
+                // 3. 零落盘媒体流代理路由: /media/{token}/{key}
                 val expectedPrefix = "/media/$token/"
                 if (!rawPath.startsWith(expectedPrefix)) {
                     writeError(out, "404 Not Found", "Not found")
@@ -495,11 +584,13 @@ class LocalMediaProxy(
                     return
                 }
 
-                val headOnly = method == "HEAD"
-                if (tryServeFromMemory(entry, key, rangeHeader, headOnly, out)) {
+                val isLikelyHls = entry.urls.firstOrNull()?.let {
+                    isHlsManifest(it, "", entry.defaultMime)
+                } == true
+                if (!isLikelyHls && tryServeFromMemory(entry, key, rangeHeader, headOnly, out)) {
                     return
                 }
-                streamUpstream(entry, rangeHeader, headOnly, out)
+                streamUpstream(entry, key, rangeHeader, headOnly, out)
             } catch (_: Exception) {
                 // 客户端切集或拖拽进度条中止连接属于正常现象
             }
@@ -621,7 +712,9 @@ class LocalMediaProxy(
         rangeHeader: String?,
         preferredOverride: String?
     ): Pair<String, Response>? {
-        val liveCookie = collectDouyinCookieHeader() ?: entry.cookieHeader
+        val isHeyboxEntry = entry.cookieDomains.any { it.contains("xiaoheihe", ignoreCase = true) }
+        val liveCookie = (if (isHeyboxEntry) collectHeyboxCookieHeader() else collectDouyinCookieHeader())
+            ?: entry.cookieHeader
         val orderedUrls = if (!preferredOverride.isNullOrEmpty() && entry.urls.contains(preferredOverride)) {
             buildList(entry.urls.size) {
                 add(preferredOverride)
@@ -634,37 +727,65 @@ class LocalMediaProxy(
         }
 
         for (url in orderedUrls) {
-            val host = runCatching { URI(url).host.orEmpty() }.getOrDefault("")
-            val builder = Request.Builder()
-                .url(url)
-                .header("User-Agent", DouyinScripts.DOUYIN_DESKTOP_UA)
-                .header("Referer", "https://www.douyin.com/")
-                .header("Accept", "*/*")
-
-            if (!liveCookie.isNullOrEmpty() && (host.endsWith("douyin.com") || host.endsWith("iesdouyin.com"))) {
-                builder.header("Cookie", liveCookie)
-            }
-            if (!rangeHeader.isNullOrEmpty()) {
-                builder.header("Range", rangeHeader)
-            }
-
-            try {
-                val resp = httpClient.newCall(builder.build()).execute()
-                val rawCt = resp.header("Content-Type")?.lowercase().orEmpty()
-                val isUnexpectedNonMedia =
-                    (entry.defaultMime.startsWith("video/") || entry.defaultMime.startsWith("audio/")) &&
-                        (rawCt.contains("text/html") || rawCt.contains("application/json") || rawCt.contains("text/plain"))
-                if (resp.isSuccessful && !isUnexpectedNonMedia) {
-                    entry.preferredUrl = url
-                    return url to resp
-                } else {
-                    resp.close()
-                }
-            } catch (_: Exception) {
-                // 尝试下一个候选节点
+            val expectingHls = isHlsManifest(url, "", entry.defaultMime)
+            val effRange = if (expectingHls) null else rangeHeader
+            val resp = openSingleUpstreamUrl(
+                url = url,
+                referer = entry.referer,
+                cookieHeader = liveCookie,
+                cookieDomains = entry.cookieDomains,
+                rangeHeader = effRange,
+                defaultMime = entry.defaultMime
+            )
+            if (resp != null) {
+                entry.preferredUrl = url
+                return url to resp
             }
         }
         return null
+    }
+
+    private fun openSingleUpstreamUrl(
+        url: String,
+        referer: String,
+        cookieHeader: String?,
+        cookieDomains: List<String>,
+        rangeHeader: String?,
+        defaultMime: String
+    ): Response? {
+        val host = runCatching { URI(url).host.orEmpty() }.getOrDefault("")
+        val builder = Request.Builder()
+            .url(url)
+            .header("User-Agent", DouyinScripts.DOUYIN_DESKTOP_UA)
+            .header("Accept", "*/*")
+
+        if (referer.isNotEmpty()) {
+            builder.header("Referer", referer)
+        }
+        if (!cookieHeader.isNullOrEmpty() && hostMatchesDomains(host, cookieDomains)) {
+            builder.header("Cookie", cookieHeader)
+        }
+        if (!rangeHeader.isNullOrEmpty()) {
+            builder.header("Range", rangeHeader)
+        }
+
+        return try {
+            val resp = httpClient.newCall(builder.build()).execute()
+            val rawCt = resp.header("Content-Type")?.lowercase().orEmpty()
+            val expectingHls = isHlsManifest(url, rawCt, defaultMime)
+            val isUnexpectedNonMedia =
+                !expectingHls &&
+                    (defaultMime.startsWith("video/") || defaultMime.startsWith("audio/")) &&
+                    (rawCt.contains("text/html") || rawCt.contains("application/json") || rawCt.contains("text/plain"))
+            if (resp.isSuccessful && !isUnexpectedNonMedia) {
+                resp
+            } else {
+                resp.close()
+                null
+            }
+        } catch (_: Exception) {
+            null
+        }
     }
 
     private fun serveCover(fileName: String, headOnly: Boolean, out: OutputStream) {
@@ -673,7 +794,7 @@ class LocalMediaProxy(
             return
         }
         val idPart = fileName.removeSuffix(".jpg")
-        if (idPart.isEmpty() || !idPart.all { it in '0'..'9' }) {
+        if (!AppStorage.isValidVideoId(idPart)) {
             writeError(out, "400 Bad Request", "Invalid cover id")
             return
         }
@@ -703,8 +824,41 @@ class LocalMediaProxy(
         out.flush()
     }
 
+    private fun streamHlsTarget(
+        entry: ProxyEntry,
+        key: String,
+        targetUrl: String,
+        rangeHeader: String?,
+        headOnly: Boolean,
+        out: OutputStream
+    ) {
+        val isHeyboxEntry = entry.cookieDomains.any { it.contains("xiaoheihe", ignoreCase = true) }
+        val liveCookie = (if (isHeyboxEntry) collectHeyboxCookieHeader() else collectDouyinCookieHeader())
+            ?: entry.cookieHeader
+        val isSubPlaylist = isHlsManifest(targetUrl, "", "")
+        val effectiveMime = if (isSubPlaylist) "application/vnd.apple.mpegurl" else "application/octet-stream"
+        val effRange = if (isSubPlaylist) null else rangeHeader
+
+        val resp = openSingleUpstreamUrl(
+            url = targetUrl,
+            referer = entry.referer,
+            cookieHeader = liveCookie,
+            cookieDomains = entry.cookieDomains,
+            rangeHeader = effRange,
+            defaultMime = effectiveMime
+        )
+        if (resp == null) {
+            writeError(out, "502 Bad Gateway", "Upstream HLS segment unavailable")
+            return
+        }
+        resp.use { r ->
+            forwardUpstreamResponse(r, targetUrl, effectiveMime, key, headOnly, out)
+        }
+    }
+
     private fun streamUpstream(
         entry: ProxyEntry,
+        key: String,
         rangeHeader: String?,
         headOnly: Boolean,
         out: OutputStream
@@ -715,28 +869,69 @@ class LocalMediaProxy(
             return
         }
 
-        opened.second.use { r ->
-            val code = r.code
-            val reason = r.message.ifBlank { if (code == 206) "Partial Content" else "OK" }
-            val contentType = resolveContentType(r, entry.defaultMime)
-            val contentLength = r.header("Content-Length")
-            val contentRange = r.header("Content-Range")
+        val (chosenUrl, resp) = opened
+        resp.use { r ->
+            forwardUpstreamResponse(r, chosenUrl, entry.defaultMime, key, headOnly, out)
+        }
+    }
 
-            writeMediaHeaders(out, code, reason, contentType, contentLength, contentRange)
+    private fun forwardUpstreamResponse(
+        r: Response,
+        chosenUrl: String,
+        defaultMime: String,
+        key: String,
+        headOnly: Boolean,
+        out: OutputStream
+    ) {
+        val rawCt = r.header("Content-Type").orEmpty()
+        if (isHlsManifest(chosenUrl, rawCt, defaultMime)) {
             if (headOnly) {
+                val headers = "HTTP/1.1 200 OK\r\n" +
+                    "Content-Type: application/vnd.apple.mpegurl; charset=utf-8\r\n" +
+                    "Access-Control-Allow-Origin: *\r\n" +
+                    "Cache-Control: no-store\r\n" +
+                    "Connection: close\r\n\r\n"
+                out.write(headers.toByteArray(Charsets.ISO_8859_1))
                 out.flush()
                 return
             }
-
-            val bodyStream = r.body?.byteStream() ?: return
-            val buf = ByteArray(32 * 1024)
-            while (true) {
-                val n = bodyStream.read(buf)
-                if (n <= 0) break
-                out.write(buf, 0, n)
-            }
+            val bodyText = r.body?.string() ?: ""
+            val finalUrl = r.request.url.toString()
+            val hlsBase = "http://127.0.0.1:$port/hls/$token/$key?u="
+            val rewritten = rewriteM3u8Manifest(bodyText, finalUrl, hlsBase)
+            val bytes = rewritten.toByteArray(Charsets.UTF_8)
+            val headers = "HTTP/1.1 200 OK\r\n" +
+                "Content-Type: application/vnd.apple.mpegurl; charset=utf-8\r\n" +
+                "Content-Length: ${bytes.size}\r\n" +
+                "Access-Control-Allow-Origin: *\r\n" +
+                "Cache-Control: no-store\r\n" +
+                "Connection: close\r\n\r\n"
+            out.write(headers.toByteArray(Charsets.ISO_8859_1))
+            out.write(bytes)
             out.flush()
+            return
         }
+
+        val code = r.code
+        val reason = r.message.ifBlank { if (code == 206) "Partial Content" else "OK" }
+        val contentType = resolveContentType(r, defaultMime)
+        val contentLength = r.header("Content-Length")
+        val contentRange = r.header("Content-Range")
+
+        writeMediaHeaders(out, code, reason, contentType, contentLength, contentRange)
+        if (headOnly) {
+            out.flush()
+            return
+        }
+
+        val bodyStream = r.body?.byteStream() ?: return
+        val buf = ByteArray(32 * 1024)
+        while (true) {
+            val n = bodyStream.read(buf)
+            if (n <= 0) break
+            out.write(buf, 0, n)
+        }
+        out.flush()
     }
 
     private fun resolveContentType(r: Response, defaultMime: String): String {
@@ -868,6 +1063,10 @@ class LocalMediaProxy(
 
     companion object {
         private const val TAG = "DPF_PROXY"
+        const val DEFAULT_DOUYIN_REFERER = "https://www.douyin.com/"
+        const val DEFAULT_HEYBOX_REFERER = "https://www.xiaoheihe.cn/"
+        val DEFAULT_DOUYIN_COOKIE_DOMAINS = listOf("douyin.com", "iesdouyin.com")
+        val DEFAULT_HEYBOX_COOKIE_DOMAINS = listOf("xiaoheihe.cn")
         const val DEFAULT_HEAD_PREFETCH_BYTES = 1_536 * 1024 // 单条首段 1.5 MB（覆盖 moov + 前数秒关键帧）
         const val DEFAULT_TAIL_MOOV_BYTES = 256 * 1024       // moov 位于尾部时补充预取最后 256 KB
         private const val PREFETCH_CONCURRENCY = 3
@@ -877,6 +1076,126 @@ class LocalMediaProxy(
         fun defaultCacheBudgetBytes(): Long {
             val sixth = Runtime.getRuntime().maxMemory() / 6L
             return sixth.coerceIn(16L * 1024L * 1024L, 36L * 1024L * 1024L)
+        }
+
+        internal fun hostMatchesDomains(host: String, domains: List<String>): Boolean {
+            val lower = host.lowercase()
+            for (d in domains) {
+                val dom = d.trim().trimStart('.').lowercase()
+                if (dom.isEmpty()) continue
+                if (lower == dom || lower.endsWith(".$dom")) return true
+            }
+            return false
+        }
+
+        internal fun isHlsManifest(url: String, contentType: String, defaultMime: String): Boolean {
+            val ctLow = contentType.lowercase()
+            val dmLow = defaultMime.lowercase()
+            if (ctLow.contains("mpegurl") || dmLow.contains("mpegurl")) return true
+            val pathOnly = url.substringBefore('?').lowercase()
+            return pathOnly.endsWith(".m3u8")
+        }
+
+        internal fun percentEncode(input: String): String {
+            val bytes = input.toByteArray(Charsets.UTF_8)
+            val sb = StringBuilder(bytes.size + 16)
+            for (raw in bytes) {
+                val b = raw.toInt() and 0xFF
+                val safe = (b in 'A'.code..'Z'.code) ||
+                    (b in 'a'.code..'z'.code) ||
+                    (b in '0'.code..'9'.code) ||
+                    b == '-'.code || b == '_'.code || b == '.'.code || b == '~'.code
+                if (safe) {
+                    sb.append(b.toChar())
+                } else {
+                    sb.append('%')
+                    val hi = (b ushr 4) and 0x0F
+                    val lo = b and 0x0F
+                    sb.append(if (hi < 10) ('0'.code + hi).toChar() else ('A'.code + hi - 10).toChar())
+                    sb.append(if (lo < 10) ('0'.code + lo).toChar() else ('A'.code + lo - 10).toChar())
+                }
+            }
+            return sb.toString()
+        }
+
+        internal fun percentDecode(input: String): String? {
+            val out = ByteArrayOutputStream(input.length)
+            var i = 0
+            while (i < input.length) {
+                when (val ch = input[i]) {
+                    '%' -> {
+                        if (i + 2 >= input.length) return null
+                        val hi = Character.digit(input[i + 1], 16)
+                        val lo = Character.digit(input[i + 2], 16)
+                        if (hi < 0 || lo < 0) return null
+                        out.write((hi shl 4) or lo)
+                        i += 3
+                    }
+                    '+' -> {
+                        out.write(' '.code)
+                        i += 1
+                    }
+                    else -> {
+                        out.write(ch.toString().toByteArray(Charsets.UTF_8))
+                        i += 1
+                    }
+                }
+            }
+            return out.toString(Charsets.UTF_8.name())
+        }
+
+        internal fun extractQueryParam(rawQuery: String, name: String): String? {
+            if (rawQuery.isEmpty()) return null
+            for (pair in rawQuery.split('&')) {
+                val eq = pair.indexOf('=')
+                if (eq > 0 && pair.substring(0, eq) == name) {
+                    return percentDecode(pair.substring(eq + 1))
+                }
+            }
+            return null
+        }
+
+        internal fun rewriteM3u8Manifest(manifest: String, baseUrl: String, proxyHlsPrefix: String): String {
+            val baseUri = runCatching { URI(baseUrl) }.getOrNull() ?: return manifest
+            val out = StringBuilder(manifest.length + 256)
+            for (rawLine in manifest.split('\n')) {
+                val line = rawLine.trimEnd('\r')
+                val trimmed = line.trim()
+                if (trimmed.isEmpty()) {
+                    out.append('\n')
+                    continue
+                }
+                if (trimmed.startsWith('#')) {
+                    val rewrittenTag = rewriteTagUriAttr(line, baseUri, proxyHlsPrefix)
+                    out.append(rewrittenTag ?: line).append('\n')
+                    continue
+                }
+                val resolved = runCatching { baseUri.resolve(trimmed).toString() }.getOrNull()
+                if (resolved != null && (resolved.startsWith("http://") || resolved.startsWith("https://"))) {
+                    out.append(proxyHlsPrefix).append(percentEncode(resolved)).append('\n')
+                } else {
+                    out.append(line).append('\n')
+                }
+            }
+            return out.toString()
+        }
+
+        private fun rewriteTagUriAttr(line: String, baseUri: URI, proxyHlsPrefix: String): String? {
+            val marker = "URI=\""
+            val startIdx = line.indexOf(marker)
+            if (startIdx < 0) return null
+            val valStart = startIdx + marker.length
+            val endIdx = line.indexOf('"', valStart)
+            if (endIdx < 0) return null
+            val rawUri = line.substring(valStart, endIdx).trim()
+            val resolved = runCatching { baseUri.resolve(rawUri).toString() }.getOrNull() ?: return null
+            if (!resolved.startsWith("http://") && !resolved.startsWith("https://")) return null
+            return buildString(line.length + proxyHlsPrefix.length + 64) {
+                append(line, 0, valStart)
+                append(proxyHlsPrefix)
+                append(percentEncode(resolved))
+                append(line, endIdx, line.length)
+            }
         }
     }
 }

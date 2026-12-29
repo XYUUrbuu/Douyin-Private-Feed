@@ -45,6 +45,7 @@ class DouyinBrowserOverlay(
     val rootView: LinearLayout
     private val topBar: LinearLayout
     private val titleView: TextView
+    private val quickNavBtn: TextView
     private val uaToggleBtn: TextView
     private val progressBar: ProgressBar
     private val webContainer: FrameLayout
@@ -53,6 +54,7 @@ class DouyinBrowserOverlay(
     private val extractActionBtn: TextView
 
     private var webView: WebView? = null
+    private var activePlatform: String = "douyin"
     private var useDesktopUa: Boolean = true
     private var showSyncBar: Boolean = true
     private var topInsetPx: Int = 0
@@ -65,10 +67,19 @@ class DouyinBrowserOverlay(
         @JavascriptInterface
         fun onCapturedCount(count: Int) {
             rootView.post {
+                val isHeybox = activePlatform == "heybox"
                 captureHintView.text = if (count > 0) {
-                    "已被动记录 $count 条私密作品 · 滚完点右侧提取"
+                    if (isHeybox) {
+                        "已被动记录 $count 条小黑盒作品 · 滚完点右侧提取"
+                    } else {
+                        "已被动记录 $count 条私密作品 · 滚完点右侧提取"
+                    }
                 } else {
-                    "登录并切到「我的→作品→私密」向下滚动后提取"
+                    if (isHeybox) {
+                        "登录小黑盒并切到「创作者中心 / 个人主页」滚动后提取"
+                    } else {
+                        "登录并切到「我的→作品→私密」向下滚动后提取"
+                    }
                 }
             }
         }
@@ -110,9 +121,13 @@ class DouyinBrowserOverlay(
             layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
         }
 
-        val privateBtn = makePillButton("私密页", "#291822", "#FE2C55").apply {
+        quickNavBtn = makePillButton("私密页", "#291822", "#FE2C55").apply {
             setOnClickListener {
-                openPrivatePage()
+                if (activePlatform == "heybox") {
+                    openHeyboxPrivatePage("creator")
+                } else {
+                    openPrivatePage()
+                }
             }
         }
 
@@ -126,7 +141,7 @@ class DouyinBrowserOverlay(
 
         topBar.addView(closeBtn)
         topBar.addView(titleView)
-        topBar.addView(privateBtn, pillMargin())
+        topBar.addView(quickNavBtn, pillMargin())
         topBar.addView(uaToggleBtn, pillMargin())
         topBar.addView(reloadBtn, pillMargin())
 
@@ -196,6 +211,7 @@ class DouyinBrowserOverlay(
         webView?.let { return it }
 
         val syncScript = DouyinScripts.syncInit(context)
+        val heyboxSyncScript = DouyinScripts.heyboxSyncInit(context)
         val wv = WebView(context).apply {
             setBackgroundColor(Color.parseColor("#0B0C12"))
             layoutParams = FrameLayout.LayoutParams(
@@ -232,6 +248,11 @@ class DouyinBrowserOverlay(
                 syncScript,
                 setOf("https://*.douyin.com", "https://douyin.com")
             )
+            WebViewCompat.addDocumentStartJavaScript(
+                wv,
+                heyboxSyncScript,
+                setOf("https://*.xiaoheihe.cn", "https://xiaoheihe.cn")
+            )
         }
 
         wv.webChromeClient = object : WebChromeClient() {
@@ -259,11 +280,21 @@ class DouyinBrowserOverlay(
             }
 
             override fun onPageStarted(view: WebView?, url: String?, favicon: Bitmap?) {
-                view?.evaluateJavascript(syncScript, null)
+                val u = url.orEmpty().lowercase()
+                if (u.contains("xiaoheihe.cn")) {
+                    view?.evaluateJavascript(heyboxSyncScript, null)
+                } else if (u.contains("douyin.com")) {
+                    view?.evaluateJavascript(syncScript, null)
+                }
             }
 
             override fun onPageFinished(view: WebView?, url: String?) {
-                view?.evaluateJavascript(syncScript, null)
+                val u = url.orEmpty().lowercase()
+                if (u.contains("xiaoheihe.cn")) {
+                    view?.evaluateJavascript(heyboxSyncScript, null)
+                } else if (u.contains("douyin.com")) {
+                    view?.evaluateJavascript(syncScript, null)
+                }
                 CookieManager.getInstance().flush()
             }
         }
@@ -273,19 +304,47 @@ class DouyinBrowserOverlay(
         return wv
     }
 
+    private fun applyPlatformTheme(platform: String) {
+        activePlatform = if (platform == "heybox") "heybox" else "douyin"
+        val isHeybox = activePlatform == "heybox"
+        val accentHex = if (isHeybox) "#4A78D6" else "#FE2C55"
+        val quickBgHex = if (isHeybox) "#1B2945" else "#291822"
+        val quickTextHex = if (isHeybox) "#8CB4FF" else "#FE2C55"
+
+        quickNavBtn.text = if (isHeybox) "创作者" else "私密页"
+        quickNavBtn.setTextColor(Color.parseColor(quickTextHex))
+        quickNavBtn.background = GradientDrawable().apply {
+            setColor(Color.parseColor(quickBgHex))
+            cornerRadius = dp(99).toFloat()
+        }
+        progressBar.progressDrawable.setTint(Color.parseColor(accentHex))
+        extractActionBtn.background = GradientDrawable().apply {
+            setColor(Color.parseColor(accentHex))
+            cornerRadius = dp(99).toFloat()
+        }
+        captureHintView.text = if (isHeybox) {
+            "登录小黑盒并切到「创作者中心 / 个人主页」滚动后提取"
+        } else {
+            "登录并切到「我的→作品→私密」向下滚动后提取"
+        }
+    }
+
     fun openLogin() {
+        applyPlatformTheme("douyin")
         showSyncBar = true
         bottomBar.visibility = View.VISIBLE
         titleView.text = "登录抖音（登录态持久保存）"
         val wv = ensureWebView()
         wv.onResume()
         rootView.visibility = View.VISIBLE
-        if (wv.url.isNullOrBlank() || wv.url == "about:blank") {
+        val current = wv.url.orEmpty().lowercase()
+        if (!current.contains("douyin.com")) {
             wv.loadUrl("https://www.douyin.com/")
         }
     }
 
     fun openPrivatePage() {
+        applyPlatformTheme("douyin")
         showSyncBar = true
         bottomBar.visibility = View.VISIBLE
         titleView.text = "抖音私密作品页"
@@ -303,14 +362,56 @@ class DouyinBrowserOverlay(
         }
     }
 
-    fun openVideoPage(awemeId: String, title: String) {
-        showSyncBar = false
-        bottomBar.visibility = View.GONE
-        titleView.text = title.ifBlank { "抖音原页 $awemeId" }
+    fun openHeyboxLogin() {
+        applyPlatformTheme("heybox")
+        showSyncBar = true
+        bottomBar.visibility = View.VISIBLE
+        titleView.text = "登录小黑盒（点右上角登录）"
         val wv = ensureWebView()
         wv.onResume()
         rootView.visibility = View.VISIBLE
-        wv.loadUrl("https://www.douyin.com/video/$awemeId")
+        val current = wv.url.orEmpty().lowercase()
+        if (!current.contains("xiaoheihe.cn")) {
+            wv.loadUrl("https://www.xiaoheihe.cn/app/bbs/home")
+        }
+    }
+
+    fun openHeyboxPrivatePage(entry: String = "creator") {
+        applyPlatformTheme("heybox")
+        showSyncBar = true
+        bottomBar.visibility = View.VISIBLE
+        titleView.text = if (entry == "profile") "小黑盒个人主页" else "小黑盒创作者中心"
+        val wv = ensureWebView()
+        wv.onResume()
+        rootView.visibility = View.VISIBLE
+        val targetUrl = if (entry == "profile") {
+            "https://www.xiaoheihe.cn/app/user/profile"
+        } else {
+            "https://www.xiaoheihe.cn/creator"
+        }
+        wv.loadUrl(targetUrl)
+    }
+
+    fun openVideoPage(awemeId: String, title: String, sourceUrl: String? = null) {
+        val isHeybox = awemeId.startsWith("heybox_")
+        applyPlatformTheme(if (isHeybox) "heybox" else "douyin")
+        showSyncBar = false
+        bottomBar.visibility = View.GONE
+        val rawId = awemeId.removePrefix("heybox_")
+        titleView.text = title.ifBlank {
+            if (isHeybox) "小黑盒原页 $rawId" else "抖音原页 $rawId"
+        }
+        val wv = ensureWebView()
+        wv.onResume()
+        rootView.visibility = View.VISIBLE
+        val targetUrl = if (isHeybox) {
+            sourceUrl?.trim()?.takeIf {
+                (it.startsWith("http://") || it.startsWith("https://")) && it.contains("xiaoheihe.cn", ignoreCase = true)
+            } ?: "https://www.xiaoheihe.cn/app/bbs/link/$rawId"
+        } else {
+            "https://www.douyin.com/video/$awemeId"
+        }
+        wv.loadUrl(targetUrl)
     }
 
     fun handleBack(): Boolean {
@@ -363,18 +464,22 @@ class DouyinBrowserOverlay(
         val wv = webView ?: return
         extractActionBtn.isEnabled = false
         extractActionBtn.text = "提取中..."
-        val script = DouyinScripts.extract(context)
+        val isHeybox = activePlatform == "heybox" ||
+            wv.url.orEmpty().lowercase().contains("xiaoheihe.cn")
+        val script = if (isHeybox) DouyinScripts.heyboxExtract(context) else DouyinScripts.extract(context)
         wv.evaluateJavascript(script) { raw ->
             extractActionBtn.isEnabled = true
             extractActionBtn.text = "一键提取导入"
             val parsed = parseExtractJson(raw)
             hide()
             if (parsed != null) {
+                parsed.put("platform", if (isHeybox) "heybox" else "douyin")
                 onExtractDelivered(parsed)
             } else {
                 onExtractDelivered(
                     JSONObject().apply {
                         put("ok", true)
+                        put("platform", if (isHeybox) "heybox" else "douyin")
                         put("url", wv.url.orEmpty())
                         put("page_title", wv.title.orEmpty())
                         put("is_private_page", false)
@@ -387,15 +492,20 @@ class DouyinBrowserOverlay(
         }
     }
 
-    suspend fun extractVideosSuspend(): JSONObject = withContext(Dispatchers.Main) {
+    suspend fun extractVideosSuspend(platform: String = "douyin"): JSONObject = withContext(Dispatchers.Main) {
+        val isHeybox = platform == "heybox"
         val wv = webView
-            ?: throw IllegalStateException("请先点击「打开抖音私密页」并在内置页面登录打开私密作品列表")
+            ?: throw IllegalStateException(
+                if (isHeybox) "请先点击「打开小黑盒创作者中心」并在内置页面登录打开你的视频列表"
+                else "请先点击「打开抖音私密页」并在内置页面登录打开私密作品列表"
+            )
         val deferred = CompletableDeferred<JSONObject>()
-        val script = DouyinScripts.extract(context)
+        val script = if (isHeybox) DouyinScripts.heyboxExtract(context) else DouyinScripts.extract(context)
         wv.evaluateJavascript(script) { raw ->
             val parsed = parseExtractJson(raw)
             if (parsed != null) {
                 if (parsed.optBoolean("ok", false)) {
+                    parsed.put("platform", if (isHeybox) "heybox" else "douyin")
                     deferred.complete(parsed)
                 } else {
                     deferred.completeExceptionally(
@@ -435,9 +545,11 @@ class DouyinBrowserOverlay(
     private fun makePillButton(label: String, bgHex: String, textHex: String): TextView {
         return TextView(context).apply {
             text = label
+            gravity = Gravity.CENTER
+            minHeight = dp(36)
             setTextColor(Color.parseColor(textHex))
-            setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
-            setPadding(dp(10), dp(6), dp(10), dp(6))
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 12.5f)
+            setPadding(dp(12), dp(6), dp(12), dp(6))
             background = GradientDrawable().apply {
                 setColor(Color.parseColor(bgHex))
                 cornerRadius = dp(99).toFloat()

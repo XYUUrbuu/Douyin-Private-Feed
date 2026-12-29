@@ -272,7 +272,12 @@ export const FeedView: React.FC<FeedViewProps> = ({
     startTime: number;
     targetTime: number;
     duration: number;
+    cancelled: boolean;
   } | null>(null);
+  // 竖向滑动切集达到松手阈值时的轻提示
+  const [swipeEdgeCue, setSwipeEdgeCue] = useState<"next" | "prev" | null>(null);
+  // 底部抽屉下拉关闭实时位移
+  const [sheetDragY, setSheetDragY] = useState(0);
   const [rotation, setRotation] = useState<number>(() => {
     const raw = currentVideo?.rotation ?? 0;
     return ((raw % 360) + 360) % 360;
@@ -306,6 +311,8 @@ export const FeedView: React.FC<FeedViewProps> = ({
   const [scrubPreviewTime, setScrubPreviewTime] = useState<number | null>(null);
   const [pendingSeekTime, setPendingSeekTime] = useState<number | null>(null);
   const [scrubDragDir, setScrubDragDir] = useState<-1 | 0 | 1>(0);
+  const [scrubPrecision, setScrubPrecision] = useState<1 | 0.5 | 0.25>(1);
+  const [scrubIsTouch, setScrubIsTouch] = useState(false);
   const [hoverScrubTime, setHoverScrubTime] = useState<number | null>(null);
   const [hoverScrubPct, setHoverScrubPct] = useState(0);
 
@@ -327,11 +334,18 @@ export const FeedView: React.FC<FeedViewProps> = ({
   const scrubbingRef = useRef(false);
   const scrubStartTimeRef = useRef(0);
   const scrubLastXRef = useRef(0);
+  const scrubPrevClientXRef = useRef(0);
+  const scrubAnchorYRef = useRef(0);
+  const scrubPrecisionRef = useRef<1 | 0.5 | 0.25>(1);
+  const scrubWasFineRef = useRef(false);
+  const scrubEdgeHapticRef = useRef<"none" | "start" | "end">("none");
   const scrubLatestTargetRef = useRef<number | null>(null);
   const wasPlayingBeforeScrubRef = useRef(false);
+  const wasPlayingBeforeGestureSeekRef = useRef(false);
   const lastLiveSeekMsRef = useRef(0);
   const liveSeekTimerRef = useRef<number | null>(null);
   const pendingSeekTimerRef = useRef<number | null>(null);
+  const sheetDragStartYRef = useRef<number | null>(null);
   const wheelLockRef = useRef(0);
   const recordedIdRef = useRef<string | null>(null);
   const retryCountRef = useRef(0);
@@ -346,6 +360,8 @@ export const FeedView: React.FC<FeedViewProps> = ({
   >("idle");
   const dragStartXRef = useRef<number | null>(null);
   const dragStartYRef = useRef<number | null>(null);
+  const dragStartTimeRef = useRef<number>(0);
+  const swipeCrossedRef = useRef<"none" | "next" | "prev">("none");
   const lastPointerYRef = useRef<number>(0);
   const holdAnchorYRef = useRef<number>(0);
   const holdSpeedRateRef = useRef<number | null>(null);
@@ -807,16 +823,25 @@ export const FeedView: React.FC<FeedViewProps> = ({
     holdSpeedRateRef.current = null;
     gestureModeRef.current = "idle";
     seekTargetTimeRef.current = null;
+    wasPlayingBeforeGestureSeekRef.current = false;
+    swipeCrossedRef.current = "none";
     scrubbingRef.current = false;
     scrubLatestTargetRef.current = null;
+    scrubPrecisionRef.current = 1;
+    scrubWasFineRef.current = false;
+    scrubEdgeHapticRef.current = "none";
     setIsScrubbing(false);
     setScrubPreviewTime(null);
     setPendingSeekTime(null);
     setScrubDragDir(0);
+    setScrubPrecision(1);
+    setScrubIsTouch(false);
     setHoverScrubTime(null);
     setRightKeyHoldSpeeding(false);
     setMouseHoldSpeedRate(null);
     setGestureSeek(null);
+    setSwipeEdgeCue(null);
+    setSheetDragY(0);
 
     const viewTimer = window.setTimeout(() => {
       if (recordedIdRef.current !== targetId) {
@@ -1292,10 +1317,14 @@ export const FeedView: React.FC<FeedViewProps> = ({
     gestureModeRef.current = "idle";
     dragStartXRef.current = e.clientX;
     dragStartYRef.current = e.clientY;
+    dragStartTimeRef.current = performance.now();
+    swipeCrossedRef.current = "none";
     lastPointerYRef.current = e.clientY;
     holdAnchorYRef.current = e.clientY;
     holdSpeedRateRef.current = null;
     seekTargetTimeRef.current = null;
+    wasPlayingBeforeGestureSeekRef.current = false;
+    setSwipeEdgeCue(null);
 
     if (holdTimerRef.current) window.clearTimeout(holdTimerRef.current);
     holdTimerRef.current = window.setTimeout(() => {
@@ -1327,10 +1356,19 @@ export const FeedView: React.FC<FeedViewProps> = ({
       return;
     }
 
-    // 已进入长按变速态：按住往上拖 -> 3.0x，居中 -> 2.0x，往下拖 -> 1.5x
+    // 已进入长按变速态：带滞回防抖的 3.0x（上拖）/ 2.0x（居中）/ 1.5x（下拖）
     if (gestureModeRef.current === "hold_speed") {
       const holdDy = e.clientY - holdAnchorYRef.current;
-      const nextRate = holdDy <= -36 ? 3 : holdDy >= 36 ? 1.5 : 2;
+      const curRate = holdSpeedRateRef.current ?? 2;
+      let nextRate = curRate;
+      if (curRate === 2) {
+        if (holdDy <= -38) nextRate = 3;
+        else if (holdDy >= 38) nextRate = 1.5;
+      } else if (curRate === 3) {
+        if (holdDy >= -24) nextRate = 2;
+      } else if (curRate === 1.5) {
+        if (holdDy <= 24) nextRate = 2;
+      }
       if (nextRate !== holdSpeedRateRef.current) {
         holdSpeedRateRef.current = nextRate;
         setMouseHoldSpeedRate(nextRate);
@@ -1342,9 +1380,9 @@ export const FeedView: React.FC<FeedViewProps> = ({
     const dx = e.clientX - dragStartXRef.current;
     const dy = e.clientY - dragStartYRef.current;
 
-    // 尚未锁定手势轴时，超过 14px 死区立即取消长按计时器并判定横向快进 vs 竖向切集
+    // 尚未锁定手势轴时，超过 13px 死区立即取消长按计时器并判定横向快进 vs 竖向切集
     if (gestureModeRef.current === "idle") {
-      if (Math.hypot(dx, dy) < 14) return;
+      if (Math.hypot(dx, dy) < 13) return;
       if (holdTimerRef.current) {
         window.clearTimeout(holdTimerRef.current);
         holdTimerRef.current = null;
@@ -1362,10 +1400,16 @@ export const FeedView: React.FC<FeedViewProps> = ({
         seekStartXRef.current = e.clientX;
         seekStartTimeRef.current = v.currentTime;
         seekTargetTimeRef.current = v.currentTime;
+        wasPlayingBeforeGestureSeekRef.current = !v.paused;
+        if (!v.paused) {
+          v.pause();
+        }
+        triggerHapticTick();
         setGestureSeek({
           startTime: v.currentTime,
           targetTime: v.currentTime,
           duration: v.duration,
+          cancelled: true,
         });
       } else if (!isMobileLandscape) {
         gestureModeRef.current = "swipe_video";
@@ -1378,26 +1422,56 @@ export const FeedView: React.FC<FeedViewProps> = ({
       const v = videoRef.current;
       if (!v || !Number.isFinite(v.duration) || v.duration <= 0) return;
       const stageW = Math.max(stageSize.w || window.innerWidth || 360, 240);
+      // 按视频时长自适应横向拖拽灵敏度：短视频全屏即全长，中长视频细腻可控
       const fullSpanSec =
-        v.duration <= 60
+        v.duration <= 30
           ? v.duration
-          : Math.min(Math.max(v.duration * 0.45, 60), 180);
+          : v.duration <= 180
+          ? Math.min(v.duration, Math.max(45, v.duration * 0.55))
+          : Math.min(180, v.duration * 0.35);
       const deltaSec = ((e.clientX - seekStartXRef.current) / stageW) * fullSpanSec;
       const targetTime = Math.max(
         0,
         Math.min(v.duration, seekStartTimeRef.current + deltaSec)
       );
+      const cancelled = Math.abs(targetTime - seekStartTimeRef.current) < 0.4;
       seekTargetTimeRef.current = targetTime;
       setGestureSeek({
         startTime: seekStartTimeRef.current,
         targetTime,
         duration: v.duration,
+        cancelled,
       });
+      scheduleLivePreviewSeek(targetTime);
       return;
     }
 
     if (gestureModeRef.current === "swipe_video") {
-      setDragOffsetY(Math.max(-130, Math.min(130, dy * 0.48)));
+      // 橡皮筋阻尼跟手位移 + 速度感知阈值震动反馈
+      const absDy = Math.abs(dy);
+      const sign = dy < 0 ? -1 : 1;
+      const damped =
+        videos.length > 1
+          ? sign * Math.min(132, Math.pow(absDy, 0.86) * 1.18)
+          : sign * Math.min(48, Math.pow(absDy, 0.72) * 0.85);
+      setDragOffsetY(damped);
+
+      if (videos.length > 1) {
+        const dt = Math.max(16, performance.now() - dragStartTimeRef.current);
+        const vy = absDy / dt;
+        const ready = absDy >= 58 || (absDy >= 28 && vy >= 0.38);
+        const nextCue: "next" | "prev" | null = ready
+          ? dy < 0
+            ? "next"
+            : "prev"
+          : null;
+        const nextCrossed = nextCue ?? "none";
+        if (nextCrossed !== swipeCrossedRef.current) {
+          swipeCrossedRef.current = nextCrossed;
+          if (nextCrossed !== "none") triggerHapticTick();
+          setSwipeEdgeCue(nextCue);
+        }
+      }
     }
   };
 
@@ -1427,9 +1501,12 @@ export const FeedView: React.FC<FeedViewProps> = ({
 
     const mode = gestureModeRef.current;
     const startY = dragStartYRef.current;
+    const elapsedMs = Math.max(16, performance.now() - dragStartTimeRef.current);
     gestureModeRef.current = "idle";
     dragStartXRef.current = null;
     dragStartYRef.current = null;
+    swipeCrossedRef.current = "none";
+    setSwipeEdgeCue(null);
 
     if (mode === "hold_speed") {
       holdSpeedRateRef.current = null;
@@ -1439,23 +1516,39 @@ export const FeedView: React.FC<FeedViewProps> = ({
     }
 
     if (mode === "seek") {
+      if (liveSeekTimerRef.current) {
+        window.clearTimeout(liveSeekTimerRef.current);
+        liveSeekTimerRef.current = null;
+      }
       const target = seekTargetTimeRef.current;
+      const startTime = seekStartTimeRef.current;
+      const shouldResume = wasPlayingBeforeGestureSeekRef.current;
       seekTargetTimeRef.current = null;
+      wasPlayingBeforeGestureSeekRef.current = false;
       setGestureSeek(null);
       const v = videoRef.current;
       if (target !== null && v && Number.isFinite(v.duration) && v.duration > 0) {
-        lockPendingSeek(target);
-        v.currentTime = target;
-        setCurrentTime(target);
+        const finalTime =
+          Math.abs(target - startTime) < 0.4 ? startTime : target;
+        lockPendingSeek(finalTime);
+        v.currentTime = finalTime;
+        setCurrentTime(finalTime);
+      }
+      if (shouldResume && v && !userPausedRef.current && !isObstructed) {
+        v.play().catch(() => {});
       }
       return;
     }
 
     if (mode === "swipe_video") {
       const dy = startY !== null ? e.clientY - startY : 0;
+      const absDy = Math.abs(dy);
+      const vy = absDy / elapsedMs;
       setDragOffsetY(0);
-      if (dy < -65) goNext();
-      else if (dy > 65) goPrev();
+      if (videos.length > 1 && (absDy >= 58 || (absDy >= 24 && vy >= 0.36))) {
+        if (dy < 0) goNext();
+        else goPrev();
+      }
       return;
     }
 
@@ -1510,19 +1603,31 @@ export const FeedView: React.FC<FeedViewProps> = ({
       window.clearTimeout(holdTimerRef.current);
       holdTimerRef.current = null;
     }
+    if (liveSeekTimerRef.current) {
+      window.clearTimeout(liveSeekTimerRef.current);
+      liveSeekTimerRef.current = null;
+    }
+    const wasSeek = gestureModeRef.current === "seek";
+    const shouldResume = wasPlayingBeforeGestureSeekRef.current;
     gestureModeRef.current = "idle";
     dragStartXRef.current = null;
     dragStartYRef.current = null;
     holdSpeedRateRef.current = null;
     seekTargetTimeRef.current = null;
+    wasPlayingBeforeGestureSeekRef.current = false;
+    swipeCrossedRef.current = "none";
     lockedTapStartRef.current = null;
     setMouseHoldSpeedRate(null);
     setGestureSeek(null);
+    setSwipeEdgeCue(null);
     setDragOffsetY(0);
+    if (wasSeek && shouldResume && videoRef.current && !userPausedRef.current && !isObstructed) {
+      videoRef.current.play().catch(() => {});
+    }
   };
 
   // 根据进度轨道精确像素位置计算百分比（剥离外层点击热区 padding，左右端点 100% 对齐）
-  const computeScrubPoint = (clientX: number): { pct: number; time: number } | null => {
+  const computeScrubPoint = (clientX: number): { pct: number; time: number; width: number; totalDur: number } | null => {
     const track = scrubTrackRef.current;
     const v = videoRef.current;
     const totalDur =
@@ -1531,10 +1636,10 @@ export const FeedView: React.FC<FeedViewProps> = ({
     const rect = track.getBoundingClientRect();
     if (rect.width <= 0) return null;
     const pct = Math.max(0, Math.min(1, (clientX - rect.left) / rect.width));
-    return { pct, time: pct * totalDur };
+    return { pct, time: pct * totalDur, width: rect.width, totalDur };
   };
 
-  // 拖动期间节流预览解码帧（每 ~115ms 最多 seek 一次，避免高频 mousemove 击穿解码器与代理）
+  // 拖动期间节流预览解码帧（每 ~115ms 最多 seek 一次，避免高频移动击穿解码器与代理）
   const scheduleLivePreviewSeek = (targetTime: number) => {
     const applyPreview = (t: number) => {
       const v = videoRef.current;
@@ -1562,8 +1667,13 @@ export const FeedView: React.FC<FeedViewProps> = ({
     } else {
       liveSeekTimerRef.current = window.setTimeout(() => {
         liveSeekTimerRef.current = null;
-        if (scrubbingRef.current && scrubLatestTargetRef.current !== null) {
-          applyPreview(scrubLatestTargetRef.current);
+        const latest = scrubbingRef.current
+          ? scrubLatestTargetRef.current
+          : gestureModeRef.current === "seek"
+          ? seekTargetTimeRef.current
+          : null;
+        if (latest !== null) {
+          applyPreview(latest);
         }
       }, Math.max(40, 115 - elapsed));
     }
@@ -1579,9 +1689,15 @@ export const FeedView: React.FC<FeedViewProps> = ({
     scrubbingRef.current = false;
     scrubLatestTargetRef.current = null;
     wasPlayingBeforeScrubRef.current = false;
+    scrubPrecisionRef.current = 1;
+    scrubWasFineRef.current = false;
+    scrubEdgeHapticRef.current = "none";
     setIsScrubbing(false);
     setScrubPreviewTime(null);
     setScrubDragDir(0);
+    setScrubPrecision(1);
+    setScrubIsTouch(false);
+    setHoverScrubTime(null);
 
     const v = videoRef.current;
     if (commitExact && finalTarget !== null && v && Number.isFinite(v.duration) && v.duration > 0) {
@@ -1609,11 +1725,21 @@ export const FeedView: React.FC<FeedViewProps> = ({
     if (!point) return;
 
     const v = videoRef.current;
+    const isTouch = e.pointerType === "touch";
     scrubbingRef.current = true;
     scrubStartTimeRef.current = v ? v.currentTime : currentTime;
     scrubLastXRef.current = e.clientX;
+    scrubPrevClientXRef.current = e.clientX;
+    scrubAnchorYRef.current = e.clientY;
+    scrubPrecisionRef.current = 1;
+    scrubWasFineRef.current = false;
+    scrubEdgeHapticRef.current = "none";
     scrubLatestTargetRef.current = point.time;
     wasPlayingBeforeScrubRef.current = Boolean(v && !v.paused);
+
+    if (isTouch) {
+      triggerHapticTick();
+    }
 
     // 拖动期间静默暂停解码播放，避免声音断续爆音并与拖拽光标抢进度
     if (v && !v.paused) {
@@ -1622,6 +1748,8 @@ export const FeedView: React.FC<FeedViewProps> = ({
 
     setPendingSeekTime(null);
     setIsScrubbing(true);
+    setScrubIsTouch(isTouch);
+    setScrubPrecision(1);
     setScrubDragDir(0);
     setScrubPreviewTime(point.time);
     setHoverScrubPct(point.pct);
@@ -1634,19 +1762,73 @@ export const FeedView: React.FC<FeedViewProps> = ({
     const point = computeScrubPoint(e.clientX);
     if (!point) return;
 
-    setHoverScrubPct(point.pct);
-    setHoverScrubTime(point.time);
-
-    if (scrubbingRef.current) {
-      const dx = e.clientX - scrubLastXRef.current;
-      if (Math.abs(dx) >= 2) {
-        setScrubDragDir(dx > 0 ? 1 : -1);
-        scrubLastXRef.current = e.clientX;
-      }
-      scrubLatestTargetRef.current = point.time;
-      setScrubPreviewTime(point.time);
-      scheduleLivePreviewSeek(point.time);
+    if (!scrubbingRef.current) {
+      setHoverScrubPct(point.pct);
+      setHoverScrubTime(point.time);
+      return;
     }
+
+    // 拖动进度条时按住向上抬指即可无级切换 0.5x 精细 / 0.25x 逐帧微调（带滞回防抖）
+    const liftPx = scrubAnchorYRef.current - e.clientY;
+    const curPrec = scrubPrecisionRef.current;
+    let nextPrec: 1 | 0.5 | 0.25 = curPrec;
+    if (curPrec === 1) {
+      if (liftPx >= 104) nextPrec = 0.25;
+      else if (liftPx >= 46) nextPrec = 0.5;
+    } else if (curPrec === 0.5) {
+      if (liftPx >= 104) nextPrec = 0.25;
+      else if (liftPx <= 32) nextPrec = 1;
+    } else {
+      if (liftPx <= 32) nextPrec = 1;
+      else if (liftPx <= 88) nextPrec = 0.5;
+    }
+
+    if (nextPrec !== curPrec) {
+      scrubPrecisionRef.current = nextPrec;
+      if (nextPrec < 1) scrubWasFineRef.current = true;
+      setScrubPrecision(nextPrec);
+      triggerHapticTick();
+    }
+
+    const stepDx = e.clientX - scrubPrevClientXRef.current;
+    scrubPrevClientXRef.current = e.clientX;
+
+    let targetTime: number;
+    if (nextPrec < 1 || scrubWasFineRef.current) {
+      const baseTime = scrubLatestTargetRef.current ?? point.time;
+      const deltaTime = (stepDx / point.width) * point.totalDur * nextPrec;
+      targetTime = Math.max(0, Math.min(point.totalDur, baseTime + deltaTime));
+    } else {
+      targetTime = point.time;
+    }
+
+    // 碰触 00:00 或片尾边界时给予单次轻震动反馈
+    if (targetTime <= 0.05) {
+      if (scrubEdgeHapticRef.current !== "start") {
+        scrubEdgeHapticRef.current = "start";
+        triggerHapticTick();
+      }
+    } else if (targetTime >= point.totalDur - 0.05) {
+      if (scrubEdgeHapticRef.current !== "end") {
+        scrubEdgeHapticRef.current = "end";
+        triggerHapticTick();
+      }
+    } else {
+      scrubEdgeHapticRef.current = "none";
+    }
+
+    const dirDx = e.clientX - scrubLastXRef.current;
+    if (Math.abs(dirDx) >= 2) {
+      setScrubDragDir(dirDx > 0 ? 1 : -1);
+      scrubLastXRef.current = e.clientX;
+    }
+
+    const targetPct = point.totalDur > 0 ? targetTime / point.totalDur : 0;
+    scrubLatestTargetRef.current = targetTime;
+    setHoverScrubPct(targetPct);
+    setHoverScrubTime(targetTime);
+    setScrubPreviewTime(targetTime);
+    scheduleLivePreviewSeek(targetTime);
   };
 
   const handleScrubPointerUp = (e: React.PointerEvent<HTMLDivElement>) => {
@@ -1659,8 +1841,10 @@ export const FeedView: React.FC<FeedViewProps> = ({
       // 忽略
     }
     if (scrubbingRef.current) {
-      const point = computeScrubPoint(e.clientX);
-      if (point) scrubLatestTargetRef.current = point.time;
+      if (!scrubWasFineRef.current && scrubPrecisionRef.current === 1) {
+        const point = computeScrubPoint(e.clientX);
+        if (point) scrubLatestTargetRef.current = point.time;
+      }
       finishScrub(true);
     }
   };
@@ -1965,11 +2149,13 @@ export const FeedView: React.FC<FeedViewProps> = ({
                       setVideoReady(true);
                     }}
                     onPause={() => {
-                      if (active && !scrubbingRef.current) setIsPlaying(false);
+                      if (active && !scrubbingRef.current && gestureModeRef.current !== "seek") {
+                        setIsPlaying(false);
+                      }
                     }}
                     onSeeked={(e) => {
                       if (!active) return;
-                      if (!scrubbingRef.current) {
+                      if (!scrubbingRef.current && gestureModeRef.current !== "seek") {
                         setCurrentTime(e.currentTarget.currentTime);
                         setPendingSeekTime(null);
                         if (pendingSeekTimerRef.current) {
@@ -1984,7 +2170,7 @@ export const FeedView: React.FC<FeedViewProps> = ({
                       if (v.currentTime > 0 || v.readyState >= 2) {
                         setVideoReady((prev) => (prev ? prev : true));
                       }
-                      if (!scrubbingRef.current) {
+                      if (!scrubbingRef.current && gestureModeRef.current !== "seek") {
                         setCurrentTime(v.currentTime);
                       }
                       if (v.buffered.length > 0 && v.duration > 0) {
@@ -2164,12 +2350,26 @@ export const FeedView: React.FC<FeedViewProps> = ({
               </div>
             )}
 
-            {/* 暂停态居中半透明播放大图标（拖动进度条时不闪烁干扰画面） */}
-            {!isPlaying && !isScrubbing && videoReady && !mediaError && (
+            {/* 暂停态居中半透明播放大图标（拖动进度条或横向滑动快进时不闪烁干扰画面） */}
+            {!isPlaying && !isScrubbing && !gestureSeek && videoReady && !mediaError && (
               <div className="pointer-events-none absolute inset-0 z-10 flex items-center justify-center">
                 <div className="flex h-16 w-16 items-center justify-center rounded-full bg-black/45 text-white/90 shadow-2xl backdrop-blur-md">
                   <Play className="ml-1 h-8 w-8 fill-current" />
                 </div>
+              </div>
+            )}
+
+            {/* 竖向滑动切集达到阈值时的边缘微提示 */}
+            {swipeEdgeCue && (
+              <div
+                style={
+                  swipeEdgeCue === "prev"
+                    ? { top: "calc(62px + var(--dpf-sat, 0px))" }
+                    : { bottom: "calc(72px + var(--dpf-sab, 0px))" }
+                }
+                className="pointer-events-none absolute left-1/2 z-30 -translate-x-1/2 rounded-full border border-white/15 bg-black/65 px-3.5 py-1.5 text-[11px] font-medium text-white/95 shadow-lg backdrop-blur-md"
+              >
+                {swipeEdgeCue === "next" ? "↑ 松手看下一条" : "↓ 松手看上一条"}
               </div>
             )}
 
@@ -2198,33 +2398,65 @@ export const FeedView: React.FC<FeedViewProps> = ({
               </div>
             )}
 
-            {/* 横向拖拽画面实时快进 / 后退预览卡片 */}
+            {/* 横向拖拽画面实时快进 / 后退预览卡片（偏上布局避开拇指，支持滑回原点取消） */}
             {gestureSeek && (
-              <div className="pointer-events-none absolute inset-0 z-30 flex items-center justify-center">
-                <div className="flex min-w-[180px] flex-col items-center gap-2 rounded-2xl border border-white/15 bg-black/75 px-5 py-3.5 shadow-2xl backdrop-blur-xl">
+              <div
+                className={`pointer-events-none absolute inset-0 z-30 flex justify-center ${
+                  isCinemaLayout ? "items-center" : "items-start pt-[26%]"
+                }`}
+              >
+                <div className="flex min-w-[196px] flex-col items-center gap-2 rounded-2xl border border-white/15 bg-black/75 px-5 py-3.5 shadow-2xl backdrop-blur-xl">
                   <div className="flex items-center gap-1.5 text-xs font-semibold">
-                    {gestureSeek.targetTime >= gestureSeek.startTime ? (
-                      <FastForward className="h-4 w-4 text-dy-accent" />
+                    {gestureSeek.cancelled ? (
+                      <span className="text-[11px] font-medium text-white/75">
+                        松手取消跳转
+                      </span>
                     ) : (
-                      <Rewind className="h-4 w-4 text-dy-accent" />
+                      <>
+                        {gestureSeek.targetTime >= gestureSeek.startTime ? (
+                          <FastForward
+                            className={`h-4 w-4 ${
+                              currentPlatform === "heybox"
+                                ? "text-[#6E9BF2]"
+                                : "text-dy-accent"
+                            }`}
+                          />
+                        ) : (
+                          <Rewind
+                            className={`h-4 w-4 ${
+                              currentPlatform === "heybox"
+                                ? "text-[#6E9BF2]"
+                                : "text-dy-accent"
+                            }`}
+                          />
+                        )}
+                        <span
+                          className={`font-mono tabular-nums ${
+                            currentPlatform === "heybox"
+                              ? "text-[#8CB4FF]"
+                              : "text-dy-accent"
+                          }`}
+                        >
+                          {gestureSeek.targetTime >= gestureSeek.startTime
+                            ? "+"
+                            : "-"}
+                          {formatTime(
+                            Math.abs(
+                              gestureSeek.targetTime - gestureSeek.startTime
+                            )
+                          )}
+                        </span>
+                      </>
                     )}
-                    <span className="font-mono text-dy-accent tabular-nums">
-                      {gestureSeek.targetTime >= gestureSeek.startTime
-                        ? "+"
-                        : "-"}
-                      {formatTime(
-                        Math.abs(gestureSeek.targetTime - gestureSeek.startTime)
-                      )}
-                    </span>
                   </div>
-                  <div className="font-mono text-sm font-semibold tabular-nums text-white">
+                  <div className="font-mono text-base font-semibold tabular-nums text-white">
                     {formatTime(gestureSeek.targetTime)}
-                    <span className="mx-1 text-white/40">/</span>
-                    <span className="text-white/65">
+                    <span className="mx-1.5 text-white/35">/</span>
+                    <span className="text-sm font-normal text-white/65">
                       {formatTime(gestureSeek.duration)}
                     </span>
                   </div>
-                  <div className="h-1.5 w-36 overflow-hidden rounded-full bg-white/20">
+                  <div className="h-1.5 w-40 overflow-hidden rounded-full bg-white/20">
                     <div
                       style={{
                         width: `${Math.min(
@@ -2235,7 +2467,11 @@ export const FeedView: React.FC<FeedViewProps> = ({
                           )
                         )}%`,
                       }}
-                      className="h-full rounded-full bg-dy-accent"
+                      className={`h-full rounded-full ${
+                        currentPlatform === "heybox"
+                          ? "bg-gradient-to-r from-[#4A78D6] to-[#9BC0FF]"
+                          : "bg-gradient-to-r from-[#FE2C55] to-[#FF96AC]"
+                      }`}
                     />
                   </div>
                 </div>
@@ -2407,19 +2643,21 @@ export const FeedView: React.FC<FeedViewProps> = ({
                 <button
                   type="button"
                   onClick={onBackToGallery}
-                  className="inline-flex h-8 items-center gap-1 rounded-full bg-black/40 px-2.5 text-xs font-medium text-white backdrop-blur-md transition hover:bg-black/65 active:scale-95"
+                  className={`inline-flex items-center gap-1 rounded-full bg-black/45 px-3 text-xs font-medium text-white backdrop-blur-md transition hover:bg-black/65 active:scale-95 ${
+                    onAndroid ? "h-9" : "h-8"
+                  }`}
                   title="返回画廊 (Esc)"
                 >
                   <ArrowLeft className="h-3.5 w-3.5" />
                   <span>返回</span>
                 </button>
 
-                <span className="max-w-[120px] truncate rounded-full bg-black/35 px-2.5 py-1 font-mono text-[11px] text-white/90 backdrop-blur-md">
+                <span className="max-w-[126px] truncate rounded-full bg-black/40 px-2.5 py-1.5 font-mono text-[11px] tabular-nums text-white/90 backdrop-blur-md">
                   {activeCategoryName ? `${activeCategoryName} · ` : ""}
                   {currentIndex + 1}/{videos.length}
                 </span>
 
-                {videos.length > 1 && (
+                {!onAndroid && videos.length > 1 && (
                   <div className="flex items-center gap-0.5 rounded-full bg-black/35 p-0.5 backdrop-blur-md">
                     <button
                       type="button"
@@ -2446,7 +2684,7 @@ export const FeedView: React.FC<FeedViewProps> = ({
                   <button
                     type="button"
                     onClick={() => toggleMobileLandscape(true)}
-                    className="flex h-8 items-center justify-center gap-1 rounded-full bg-black/40 px-2.5 text-[11px] font-medium text-white backdrop-blur-md transition hover:bg-black/65 active:scale-95"
+                    className="flex h-9 items-center justify-center gap-1 rounded-full bg-black/45 px-3 text-[11px] font-medium text-white backdrop-blur-md transition hover:bg-black/65 active:scale-95"
                     title="切换横屏全屏播放"
                   >
                     <Monitor className="h-3.5 w-3.5 text-dy-accent" />
@@ -2457,10 +2695,13 @@ export const FeedView: React.FC<FeedViewProps> = ({
                 <button
                   type="button"
                   onClick={() => rotateMedia(90)}
-                  className={`flex h-8 items-center justify-center gap-1 rounded-full px-2 backdrop-blur-md transition active:scale-95 ${
+                  aria-label="旋转画面 90 度"
+                  className={`flex items-center justify-center gap-1 rounded-full px-2.5 backdrop-blur-md transition active:scale-95 ${
+                    onAndroid ? "h-9 min-w-[36px]" : "h-8"
+                  } ${
                     rotation !== 0
                       ? "bg-dy-accent/30 text-white ring-1 ring-dy-accent/60"
-                      : "bg-black/40 text-white hover:bg-black/65"
+                      : "bg-black/45 text-white hover:bg-black/65"
                   }`}
                   title={`顺时针旋转 90° (R)${rotation !== 0 ? ` · 当前 ${rotation}°` : ""}`}
                 >
@@ -2473,7 +2714,9 @@ export const FeedView: React.FC<FeedViewProps> = ({
                 <button
                   type="button"
                   onClick={cycleSpeed}
-                  className="flex h-8 items-center justify-center rounded-full bg-black/40 px-2.5 font-mono text-[11px] font-medium text-white backdrop-blur-md transition hover:bg-black/65 active:scale-95"
+                  className={`flex items-center justify-center rounded-full bg-black/45 px-2.5 font-mono text-[11px] font-medium tabular-nums text-white backdrop-blur-md transition hover:bg-black/65 active:scale-95 ${
+                    onAndroid ? "h-9" : "h-8"
+                  }`}
                   title="切换播放倍速（长按画面或 → 键临时 2x）"
                 >
                   {playbackRate === 1 ? "1.0x" : `${playbackRate}x`}
@@ -2538,7 +2781,10 @@ export const FeedView: React.FC<FeedViewProps> = ({
                 <button
                   type="button"
                   onClick={() => setCleanMode((v) => !v)}
-                  className="flex h-8 w-8 items-center justify-center rounded-full bg-black/40 text-white backdrop-blur-md transition hover:bg-black/65 active:scale-95"
+                  aria-label={cleanMode ? "退出清屏" : "纯净清屏"}
+                  className={`flex items-center justify-center rounded-full bg-black/45 text-white backdrop-blur-md transition hover:bg-black/65 active:scale-95 ${
+                    onAndroid ? "h-9 w-9" : "h-8 w-8"
+                  }`}
                   title={cleanMode ? "退出清屏 (C)" : "纯净清屏 (C)"}
                 >
                   {cleanMode ? (
@@ -2555,8 +2801,8 @@ export const FeedView: React.FC<FeedViewProps> = ({
           {!isCinemaLayout && !cleanMode && (
             <div
               onPointerDown={(e) => e.stopPropagation()}
-              style={{ bottom: "calc(72px + var(--dpf-sab, 0px))" }}
-              className="absolute right-3 z-20 flex flex-col items-center gap-3.5"
+              style={{ bottom: "calc(86px + var(--dpf-sab, 0px))" }}
+              className="absolute right-3 z-20 flex flex-col items-center gap-4"
             >
               {/* 分类分组 */}
               <button
@@ -2564,24 +2810,25 @@ export const FeedView: React.FC<FeedViewProps> = ({
                 onClick={() =>
                   setActiveSheet((s) => (s === "categories" ? null : "categories"))
                 }
+                aria-label="编辑所属分类分组"
                 className="group flex flex-col items-center gap-1 transition active:scale-90"
                 title="编辑所属分类分组"
               >
                 <div
-                  className={`relative flex h-10 w-10 items-center justify-center rounded-full backdrop-blur-md transition ${
+                  className={`relative flex h-11 w-11 items-center justify-center rounded-full backdrop-blur-md transition ${
                     currentVideoCategoryBadges.length > 0
-                      ? "bg-dy-accent/30 text-white ring-1 ring-dy-accent/60"
-                      : "bg-black/35 text-white group-hover:bg-black/55"
+                      ? "bg-dy-accent/30 text-white ring-1 ring-dy-accent/60 shadow-lg"
+                      : "bg-black/40 text-white ring-1 ring-white/10 group-hover:bg-black/60"
                   }`}
                 >
                   <Folder className="h-5 w-5 drop-shadow" />
                   {currentVideoCategoryBadges.length > 0 && (
-                    <span className="absolute -right-0.5 -top-0.5 flex h-4 min-w-4 items-center justify-center rounded-full bg-dy-accent px-1 text-[9px] font-bold text-white">
+                    <span className="absolute -right-0.5 -top-0.5 flex h-4 min-w-4 items-center justify-center rounded-full bg-dy-accent px-1 text-[9px] font-bold text-white shadow">
                       {currentVideoCategoryBadges.length}
                     </span>
                   )}
                 </div>
-                <span className="text-[10px] font-medium text-white drop-shadow">
+                <span className="text-[10.5px] font-medium text-white drop-shadow-[0_1px_3px_rgba(0,0,0,0.9)]">
                   分类
                 </span>
               </button>
@@ -2592,24 +2839,25 @@ export const FeedView: React.FC<FeedViewProps> = ({
                 onClick={() =>
                   setActiveSheet((s) => (s === "tags" ? null : "tags"))
                 }
+                aria-label="快捷打标签与写备注"
                 className="group flex flex-col items-center gap-1 transition active:scale-90"
                 title="快捷打标签与写备注"
               >
                 <div
-                  className={`relative flex h-10 w-10 items-center justify-center rounded-full backdrop-blur-md transition ${
+                  className={`relative flex h-11 w-11 items-center justify-center rounded-full backdrop-blur-md transition ${
                     currentVideo.tags.length > 0 || currentVideo.note
-                      ? "bg-white/25 text-white ring-1 ring-white/40"
-                      : "bg-black/35 text-white group-hover:bg-black/55"
+                      ? "bg-white/25 text-white ring-1 ring-white/40 shadow-lg"
+                      : "bg-black/40 text-white ring-1 ring-white/10 group-hover:bg-black/60"
                   }`}
                 >
                   <Tag className="h-5 w-5 drop-shadow" />
                   {currentVideo.tags.length > 0 && (
-                    <span className="absolute -right-0.5 -top-0.5 flex h-4 min-w-4 items-center justify-center rounded-full bg-white px-1 text-[9px] font-bold text-dy-bg">
+                    <span className="absolute -right-0.5 -top-0.5 flex h-4 min-w-4 items-center justify-center rounded-full bg-white px-1 text-[9px] font-bold text-dy-bg shadow">
                       {currentVideo.tags.length}
                     </span>
                   )}
                 </div>
-                <span className="text-[10px] font-medium text-white drop-shadow">
+                <span className="text-[10.5px] font-medium text-white drop-shadow-[0_1px_3px_rgba(0,0,0,0.9)]">
                   标签
                 </span>
               </button>
@@ -2620,25 +2868,26 @@ export const FeedView: React.FC<FeedViewProps> = ({
                 onClick={() =>
                   setActiveSheet((s) => (s === "more" ? null : "more"))
                 }
+                aria-label="更多操作"
                 className="group flex flex-col items-center gap-1 transition active:scale-90"
                 title="更多操作"
               >
-                <div className="flex h-10 w-10 items-center justify-center rounded-full bg-black/35 text-white backdrop-blur-md transition group-hover:bg-black/55">
+                <div className="flex h-11 w-11 items-center justify-center rounded-full bg-black/40 text-white ring-1 ring-white/10 backdrop-blur-md transition group-hover:bg-black/60">
                   <MoreHorizontal className="h-5 w-5 drop-shadow" />
                 </div>
-                <span className="text-[10px] font-medium text-white drop-shadow">
+                <span className="text-[10.5px] font-medium text-white drop-shadow-[0_1px_3px_rgba(0,0,0,0.9)]">
                   更多
                 </span>
               </button>
             </div>
           )}
 
-          {/* 手机端经典左下角文案、分类与标签浮层（仅竖屏上下刷模式展示） */}
+          {/* 手机端经典左下角文案、分类与标签浮层（仅竖屏上下刷模式展示，留足底部进度条操作空间） */}
           {!isCinemaLayout && !cleanMode && (
             <div
               onPointerDown={(e) => e.stopPropagation()}
-              style={{ paddingBottom: "calc(34px + var(--dpf-sab, 0px))" }}
-              className="pointer-events-none absolute inset-x-0 bottom-0 z-10 bg-gradient-to-t from-black/85 via-black/45 to-transparent px-4 pt-16 pr-16"
+              style={{ paddingBottom: "calc(54px + var(--dpf-sab, 0px))" }}
+              className="pointer-events-none absolute inset-x-0 bottom-0 z-10 bg-gradient-to-t from-black/85 via-black/45 to-transparent px-4 pt-16 pr-[72px]"
             >
               {/* 所属分类与标签胶囊 */}
               {(currentVideoCategoryBadges.length > 0 ||
@@ -2732,7 +2981,7 @@ export const FeedView: React.FC<FeedViewProps> = ({
                   hudVisible ? "opacity-100" : "pointer-events-none opacity-0"
                 }`}
               >
-                {/* 影院横屏进度条（仿 B 站常驻小电视图案 + 顺滑无滞后拖拽） */}
+                {/* 影院横屏进度条（仿 B 站常驻小电视图案 + 上滑精细微调 + 顺滑无滞后拖拽） */}
                 {media?.media_type === "video" && duration > 0 && (
                   <div
                     onPointerDown={handleScrubPointerDown}
@@ -2743,44 +2992,65 @@ export const FeedView: React.FC<FeedViewProps> = ({
                       if (!scrubbingRef.current) setHoverScrubTime(null);
                     }}
                     style={{ touchAction: "none" }}
-                    className={`group/scrub relative mb-2 flex h-7 items-center select-none ${
-                      isScrubbing ? "cursor-grabbing" : "cursor-pointer"
-                    }`}
+                    className={`group/scrub relative mb-2 flex items-center select-none ${
+                      isMobileLandscape ? "h-10" : "h-7"
+                    } ${isScrubbing ? "cursor-grabbing" : "cursor-pointer"}`}
                   >
                     {(isScrubbing || hoverScrubTime !== null) && (
                       <div
                         style={{
                           left: `${Math.max(
-                            9,
+                            12,
                             Math.min(
-                              91,
+                              88,
                               isScrubbing ? progressPct : hoverScrubPct * 100
                             )
                           )}%`,
                         }}
-                        className="pointer-events-none absolute -top-8 flex -translate-x-1/2 items-center gap-1.5 whitespace-nowrap rounded-full border border-white/15 bg-black/85 px-2.5 py-1 font-mono text-[10.5px] font-medium text-white shadow-xl backdrop-blur-md"
+                        className={`pointer-events-none absolute flex -translate-x-1/2 flex-col items-center gap-0.5 whitespace-nowrap rounded-2xl border border-white/15 bg-black/85 px-3 py-1.5 font-mono text-white shadow-xl backdrop-blur-md ${
+                          isScrubbing && scrubIsTouch ? "-top-14" : "-top-9"
+                        }`}
                       >
-                        <span>
-                          {formatTime(
-                            isScrubbing
-                              ? displayTime
-                              : hoverScrubTime ?? displayTime
+                        <div className="flex items-center gap-1.5 text-[11px] font-semibold tabular-nums">
+                          <span>
+                            {formatTime(
+                              isScrubbing
+                                ? displayTime
+                                : hoverScrubTime ?? displayTime
+                            )}
+                          </span>
+                          <span className="text-white/40">/</span>
+                          <span className="font-normal text-white/70">
+                            {formatTime(duration)}
+                          </span>
+                          {isScrubbing && Math.abs(scrubDeltaSec) >= 0.5 && (
+                            <span
+                              className={`ml-0.5 text-[10.5px] font-semibold ${
+                                scrubDeltaSec >= 0
+                                  ? "text-emerald-300"
+                                  : "text-amber-300"
+                              }`}
+                            >
+                              {scrubDeltaSec >= 0 ? "+" : "-"}
+                              {formatTime(Math.abs(scrubDeltaSec))}
+                            </span>
                           )}
-                        </span>
-                        <span className="text-white/40">/</span>
-                        <span className="text-white/70">
-                          {formatTime(duration)}
-                        </span>
-                        {isScrubbing && Math.abs(scrubDeltaSec) >= 0.5 && (
+                        </div>
+                        {isScrubbing && scrubIsTouch && (
                           <span
-                            className={`ml-0.5 text-[10px] font-semibold ${
-                              scrubDeltaSec >= 0
-                                ? "text-emerald-300"
-                                : "text-amber-300"
+                            className={`font-sans text-[9.5px] font-medium ${
+                              scrubPrecision === 0.25
+                                ? "text-sky-300"
+                                : scrubPrecision === 0.5
+                                ? "text-amber-300"
+                                : "text-white/55"
                             }`}
                           >
-                            {scrubDeltaSec >= 0 ? "+" : "-"}
-                            {formatTime(Math.abs(scrubDeltaSec))}
+                            {scrubPrecision === 0.25
+                              ? "0.25x 逐帧微调"
+                              : scrubPrecision === 0.5
+                              ? "0.5x 精细拖动"
+                              : "上滑可精细调节"}
                           </span>
                         )}
                       </div>
@@ -2831,12 +3101,14 @@ export const FeedView: React.FC<FeedViewProps> = ({
                 )}
 
                 {/* 影院横向操作条 */}
-                <div className="flex flex-wrap items-center justify-between gap-2 text-xs text-white">
-                  <div className="flex items-center gap-1.5">
+                <div className="flex items-center justify-between gap-2 text-xs text-white">
+                  <div className="flex shrink-0 items-center gap-1.5">
                     <button
                       type="button"
                       onClick={togglePlayPause}
-                      className="flex h-8 w-8 items-center justify-center rounded-full bg-white/15 text-white transition hover:bg-white/25 active:scale-95"
+                      className={`flex items-center justify-center rounded-full bg-white/15 text-white transition hover:bg-white/25 active:scale-95 ${
+                        isMobileLandscape ? "h-9 w-9" : "h-8 w-8"
+                      }`}
                       title={isPlaying ? "暂停 (Space)" : "播放 (Space)"}
                     >
                       {isPlaying ? (
@@ -2851,7 +3123,9 @@ export const FeedView: React.FC<FeedViewProps> = ({
                         <button
                           type="button"
                           onClick={goPrev}
-                          className="flex h-8 w-8 items-center justify-center rounded-full text-white/85 transition hover:bg-white/15 hover:text-white active:scale-95"
+                          className={`flex items-center justify-center rounded-full text-white/85 transition hover:bg-white/15 hover:text-white active:scale-95 ${
+                            isMobileLandscape ? "h-9 w-9" : "h-8 w-8"
+                          }`}
                           title="上一条 (↑ / W)"
                         >
                           <SkipBack className="h-4 w-4" />
@@ -2859,7 +3133,9 @@ export const FeedView: React.FC<FeedViewProps> = ({
                         <button
                           type="button"
                           onClick={goNext}
-                          className="flex h-8 w-8 items-center justify-center rounded-full text-white/85 transition hover:bg-white/15 hover:text-white active:scale-95"
+                          className={`flex items-center justify-center rounded-full text-white/85 transition hover:bg-white/15 hover:text-white active:scale-95 ${
+                            isMobileLandscape ? "h-9 w-9" : "h-8 w-8"
+                          }`}
                           title="下一条 (↓ / S)"
                         >
                           <SkipForward className="h-4 w-4" />
@@ -2868,7 +3144,7 @@ export const FeedView: React.FC<FeedViewProps> = ({
                     )}
 
                     {duration > 0 && (
-                      <span className="ml-1 font-mono text-[11px] tabular-nums text-white/85">
+                      <span className="ml-1 whitespace-nowrap font-mono text-[11px] tabular-nums text-white/85">
                         {formatTime(displayTime)} / {formatTime(duration)}
                       </span>
                     )}
@@ -2905,7 +3181,7 @@ export const FeedView: React.FC<FeedViewProps> = ({
                     )}
                   </div>
 
-                  <div className="flex items-center gap-1.5">
+                  <div className="dpf-no-scrollbar flex min-w-0 items-center gap-1.5 overflow-x-auto py-0.5">
                     <button
                       type="button"
                       onClick={() =>
@@ -2913,7 +3189,9 @@ export const FeedView: React.FC<FeedViewProps> = ({
                           s === "categories" ? null : "categories"
                         )
                       }
-                      className={`inline-flex h-7 items-center gap-1.5 rounded-full px-2.5 text-[11px] transition ${
+                      className={`inline-flex shrink-0 items-center gap-1.5 rounded-full px-2.5 text-[11px] transition active:scale-95 ${
+                        isMobileLandscape ? "h-8" : "h-7"
+                      } ${
                         currentVideoCategoryBadges.length > 0
                           ? "bg-dy-accent/25 text-white ring-1 ring-dy-accent/50"
                           : "bg-white/10 text-white/85 hover:bg-white/20"
@@ -2938,7 +3216,9 @@ export const FeedView: React.FC<FeedViewProps> = ({
                       onClick={() =>
                         setActiveSheet((s) => (s === "tags" ? null : "tags"))
                       }
-                      className="inline-flex h-7 items-center gap-1 rounded-full bg-white/10 px-2.5 text-[11px] text-white/85 transition hover:bg-white/20"
+                      className={`inline-flex shrink-0 items-center gap-1 rounded-full bg-white/10 px-2.5 text-[11px] text-white/85 transition hover:bg-white/20 active:scale-95 ${
+                        isMobileLandscape ? "h-8" : "h-7"
+                      }`}
                       title="标签与备注"
                     >
                       <Tag className="h-3 w-3" />
@@ -2948,7 +3228,9 @@ export const FeedView: React.FC<FeedViewProps> = ({
                     <button
                       type="button"
                       onClick={() => rotateMedia(90)}
-                      className={`inline-flex h-7 items-center gap-1 rounded-full px-2.5 text-[11px] transition ${
+                      className={`inline-flex shrink-0 items-center gap-1 rounded-full px-2.5 text-[11px] transition active:scale-95 ${
+                        isMobileLandscape ? "h-8" : "h-7"
+                      } ${
                         rotation !== 0
                           ? "bg-dy-accent/30 text-white ring-1 ring-dy-accent/55"
                           : "bg-white/10 text-white/85 hover:bg-white/20"
@@ -2962,7 +3244,9 @@ export const FeedView: React.FC<FeedViewProps> = ({
                     <button
                       type="button"
                       onClick={cycleSpeed}
-                      className="flex h-7 items-center rounded-full bg-white/10 px-2.5 font-mono text-[11px] text-white/90 transition hover:bg-white/20"
+                      className={`flex shrink-0 items-center rounded-full bg-white/10 px-2.5 font-mono text-[11px] text-white/90 transition hover:bg-white/20 active:scale-95 ${
+                        isMobileLandscape ? "h-8" : "h-7"
+                      }`}
                       title="播放倍速（长按画面或 → 键临时 2x）"
                     >
                       {playbackRate === 1 ? "1.0x" : `${playbackRate}x`}
@@ -2971,7 +3255,9 @@ export const FeedView: React.FC<FeedViewProps> = ({
                     <button
                       type="button"
                       onClick={() => setLoopSingle((v) => !v)}
-                      className={`inline-flex h-7 items-center gap-1 rounded-full px-2.5 text-[11px] transition ${
+                      className={`inline-flex shrink-0 items-center gap-1 rounded-full px-2.5 text-[11px] transition active:scale-95 ${
+                        isMobileLandscape ? "h-8" : "h-7"
+                      } ${
                         loopSingle
                           ? "bg-white/20 text-white"
                           : "bg-white/10 text-white/75 hover:bg-white/20"
@@ -2989,7 +3275,10 @@ export const FeedView: React.FC<FeedViewProps> = ({
                           m === "contain" ? "cover" : "contain"
                         )
                       }
-                      className="flex h-7 w-7 items-center justify-center rounded-full bg-white/10 text-white/85 transition hover:bg-white/20"
+                      aria-label={fillMode === "cover" ? "完整适应画面" : "铺满画面"}
+                      className={`flex shrink-0 items-center justify-center rounded-full bg-white/10 text-white/85 transition hover:bg-white/20 active:scale-95 ${
+                        isMobileLandscape ? "h-8 w-8" : "h-7 w-7"
+                      }`}
                       title={fillMode === "cover" ? "完整适应画面" : "铺满画面"}
                     >
                       {fillMode === "cover" ? (
@@ -3004,7 +3293,10 @@ export const FeedView: React.FC<FeedViewProps> = ({
                       onClick={() =>
                         setActiveSheet((s) => (s === "more" ? null : "more"))
                       }
-                      className="flex h-7 w-7 items-center justify-center rounded-full bg-white/10 text-white/85 transition hover:bg-white/20"
+                      aria-label="更多操作"
+                      className={`flex shrink-0 items-center justify-center rounded-full bg-white/10 text-white/85 transition hover:bg-white/20 active:scale-95 ${
+                        isMobileLandscape ? "h-8 w-8" : "h-7 w-7"
+                      }`}
                       title="更多操作"
                     >
                       <MoreHorizontal className="h-4 w-4" />
@@ -3024,43 +3316,70 @@ export const FeedView: React.FC<FeedViewProps> = ({
                 onPointerLeave={() => {
                   if (!scrubbingRef.current) setHoverScrubTime(null);
                 }}
-                style={{ bottom: "var(--dpf-sab, 0px)", touchAction: "none" }}
-                className={`group/scrub absolute inset-x-0 z-30 flex h-8 items-end px-3.5 pb-2.5 select-none ${
+                style={{
+                  bottom: "calc(6px + var(--dpf-sab, 0px))",
+                  touchAction: "none",
+                }}
+                className={`group/scrub absolute inset-x-0 z-30 flex h-11 items-end px-4 pb-3 select-none ${
                   isScrubbing ? "cursor-grabbing" : "cursor-pointer"
                 }`}
               >
-                {/* 悬停 / 拖拽时的时间与偏移气泡 */}
+                {/* 悬停 / 拖拽时的时间、偏移与抬指微调精度气泡（触屏高抬避让拇指不遮挡） */}
                 {(isScrubbing || hoverScrubTime !== null) && (
                   <div
                     style={{
                       left: `${Math.max(
-                        15,
+                        18,
                         Math.min(
-                          85,
+                          82,
                           isScrubbing ? progressPct : hoverScrubPct * 100
                         )
                       )}%`,
                     }}
-                    className="pointer-events-none absolute -top-7 flex -translate-x-1/2 items-center gap-1 whitespace-nowrap rounded-full border border-white/15 bg-black/85 px-2.5 py-0.5 font-mono text-[10px] font-medium text-white shadow-xl backdrop-blur-md"
+                    className={`pointer-events-none absolute flex -translate-x-1/2 flex-col items-center gap-0.5 whitespace-nowrap rounded-2xl border border-white/15 bg-black/85 px-3 py-1.5 font-mono text-white shadow-2xl backdrop-blur-md ${
+                      isScrubbing ? "-top-14" : "-top-8"
+                    }`}
                   >
-                    <span>
-                      {formatTime(
-                        isScrubbing
-                          ? displayTime
-                          : hoverScrubTime ?? displayTime
-                      )}{" "}
-                      / {formatTime(duration)}
-                    </span>
-                    {isScrubbing && Math.abs(scrubDeltaSec) >= 0.5 && (
+                    <div className="flex items-center gap-1.5 text-xs font-semibold tabular-nums">
+                      <span>
+                        {formatTime(
+                          isScrubbing
+                            ? displayTime
+                            : hoverScrubTime ?? displayTime
+                        )}
+                      </span>
+                      <span className="text-white/35">/</span>
+                      <span className="font-normal text-white/70">
+                        {formatTime(duration)}
+                      </span>
+                      {isScrubbing && Math.abs(scrubDeltaSec) >= 0.5 && (
+                        <span
+                          className={`text-[11px] font-semibold ${
+                            scrubDeltaSec >= 0
+                              ? "text-emerald-300"
+                              : "text-amber-300"
+                          }`}
+                        >
+                          {scrubDeltaSec >= 0 ? "+" : "-"}
+                          {formatTime(Math.abs(scrubDeltaSec))}
+                        </span>
+                      )}
+                    </div>
+                    {isScrubbing && scrubIsTouch && (
                       <span
-                        className={`font-semibold ${
-                          scrubDeltaSec >= 0
-                            ? "text-emerald-300"
-                            : "text-amber-300"
+                        className={`font-sans text-[10px] font-medium ${
+                          scrubPrecision === 0.25
+                            ? "text-sky-300"
+                            : scrubPrecision === 0.5
+                            ? "text-amber-300"
+                            : "text-white/55"
                         }`}
                       >
-                        {scrubDeltaSec >= 0 ? "+" : "-"}
-                        {formatTime(Math.abs(scrubDeltaSec))}
+                        {scrubPrecision === 0.25
+                          ? "0.25x 逐帧微调"
+                          : scrubPrecision === 0.5
+                          ? "0.5x 精细拖动"
+                          : "按住上滑可精细调节"}
                       </span>
                     )}
                   </div>
@@ -3070,7 +3389,7 @@ export const FeedView: React.FC<FeedViewProps> = ({
                   ref={scrubTrackRef}
                   className={`relative w-full overflow-visible rounded-full bg-white/25 transition-[height] duration-150 ${
                     isScrubbing
-                      ? "h-[6px]"
+                      ? "h-[6.5px]"
                       : "h-[3.5px] group-hover/scrub:h-[5.5px]"
                   }`}
                 >
@@ -3127,17 +3446,55 @@ export const FeedView: React.FC<FeedViewProps> = ({
                 onClick={(e) => e.stopPropagation()}
                 style={
                   !isCinemaLayout
-                    ? { paddingBottom: "calc(16px + var(--dpf-sab, 0px))" }
+                    ? {
+                        paddingBottom: "calc(18px + var(--dpf-sab, 0px))",
+                        transform:
+                          sheetDragY > 0
+                            ? `translate3d(0, ${sheetDragY}px, 0)`
+                            : undefined,
+                      }
                     : undefined
                 }
                 className={`overflow-y-auto border border-white/15 bg-[#161823]/95 p-4 text-dy-text shadow-2xl backdrop-blur-xl ${
+                  sheetDragY === 0 ? "transition-transform duration-150" : ""
+                } ${
                   isCinemaLayout
                     ? "dpf-pop-in max-h-[82%] w-80 max-w-[92vw] rounded-2xl"
-                    : "dpf-sheet-up max-h-[72%] rounded-t-3xl border-b-0 border-x-0"
+                    : "dpf-sheet-up max-h-[75%] rounded-t-3xl border-b-0 border-x-0"
                 }`}
               >
                 {!isCinemaLayout && (
-                  <div className="mx-auto mb-3 h-1 w-10 rounded-full bg-white/20" />
+                  <div
+                    onPointerDown={(e) => {
+                      e.stopPropagation();
+                      sheetDragStartYRef.current = e.clientY;
+                      try {
+                        e.currentTarget.setPointerCapture(e.pointerId);
+                      } catch {
+                        // 忽略
+                      }
+                    }}
+                    onPointerMove={(e) => {
+                      if (sheetDragStartYRef.current === null) return;
+                      const dy = Math.max(0, e.clientY - sheetDragStartYRef.current);
+                      setSheetDragY(dy);
+                    }}
+                    onPointerUp={(e) => {
+                      if (sheetDragStartYRef.current === null) return;
+                      const dy = e.clientY - sheetDragStartYRef.current;
+                      sheetDragStartYRef.current = null;
+                      setSheetDragY(0);
+                      if (dy >= 56) setActiveSheet(null);
+                    }}
+                    onPointerCancel={() => {
+                      sheetDragStartYRef.current = null;
+                      setSheetDragY(0);
+                    }}
+                    style={{ touchAction: "none" }}
+                    className="-mx-4 -mt-4 mb-2 flex cursor-grab justify-center pb-2 pt-3"
+                  >
+                    <div className="h-1 w-11 rounded-full bg-white/25" />
+                  </div>
                 )}
 
                 {activeSheet === "categories" && (
@@ -3416,7 +3773,7 @@ export const FeedView: React.FC<FeedViewProps> = ({
                       onClick={() => {
                         rotateMedia(90);
                       }}
-                      className="flex w-full items-center justify-between gap-2.5 rounded-xl bg-dy-card/80 px-3.5 py-2.5 text-xs text-white hover:bg-dy-card"
+                      className="flex min-h-[44px] w-full items-center justify-between gap-2.5 rounded-xl bg-dy-card/80 px-3.5 py-2.5 text-xs text-white transition active:scale-[0.98] hover:bg-dy-card"
                     >
                       <span className="flex items-center gap-2.5">
                         <RotateCw className="h-4 w-4 text-dy-accent" />
@@ -3433,7 +3790,7 @@ export const FeedView: React.FC<FeedViewProps> = ({
                           setActiveSheet(null);
                           toggleMobileLandscape();
                         }}
-                        className="flex w-full items-center gap-2.5 rounded-xl bg-dy-card/80 px-3.5 py-2.5 text-xs text-white hover:bg-dy-card"
+                        className="flex min-h-[44px] w-full items-center gap-2.5 rounded-xl bg-dy-card/80 px-3.5 py-2.5 text-xs text-white transition active:scale-[0.98] hover:bg-dy-card"
                       >
                         {isMobileLandscape ? (
                           <Smartphone className="h-4 w-4 text-dy-accent" />
@@ -3451,7 +3808,7 @@ export const FeedView: React.FC<FeedViewProps> = ({
                           setActiveSheet(null);
                           onChangePlayerMode(isTheater ? "feed" : "theater");
                         }}
-                        className="flex w-full items-center gap-2.5 rounded-xl bg-dy-card/80 px-3.5 py-2.5 text-xs text-white hover:bg-dy-card"
+                        className="flex min-h-[44px] w-full items-center gap-2.5 rounded-xl bg-dy-card/80 px-3.5 py-2.5 text-xs text-white transition active:scale-[0.98] hover:bg-dy-card"
                       >
                         {isTheater ? (
                           <Smartphone className="h-4 w-4 text-dy-accent" />
@@ -3469,7 +3826,7 @@ export const FeedView: React.FC<FeedViewProps> = ({
                         setActiveSheet(null);
                         loadMediaForCurrent(true);
                       }}
-                      className="flex w-full items-center gap-2.5 rounded-xl bg-dy-card/80 px-3.5 py-2.5 text-xs text-white hover:bg-dy-card"
+                      className="flex min-h-[44px] w-full items-center gap-2.5 rounded-xl bg-dy-card/80 px-3.5 py-2.5 text-xs text-white transition active:scale-[0.98] hover:bg-dy-card"
                     >
                       <RefreshCw className="h-4 w-4 text-dy-accent" />
                       重新解析并刷新视频流
@@ -3484,7 +3841,7 @@ export const FeedView: React.FC<FeedViewProps> = ({
                           .catch(() => {});
                         setActiveSheet(null);
                       }}
-                      className="flex w-full items-center gap-2.5 rounded-xl bg-dy-card/80 px-3.5 py-2.5 text-xs text-white hover:bg-dy-card"
+                      className="flex min-h-[44px] w-full items-center gap-2.5 rounded-xl bg-dy-card/80 px-3.5 py-2.5 text-xs text-white transition active:scale-[0.98] hover:bg-dy-card"
                     >
                       <Copy className="h-4 w-4 text-dy-muted" />
                       复制{currentPlatformLabel}作品链接
@@ -3496,7 +3853,7 @@ export const FeedView: React.FC<FeedViewProps> = ({
                         exitLandscapeIfNeeded();
                         onOpenPlayerWindow(currentVideo);
                       }}
-                      className="flex w-full items-center gap-2.5 rounded-xl bg-dy-card/80 px-3.5 py-2.5 text-xs text-white hover:bg-dy-card"
+                      className="flex min-h-[44px] w-full items-center gap-2.5 rounded-xl bg-dy-card/80 px-3.5 py-2.5 text-xs text-white transition active:scale-[0.98] hover:bg-dy-card"
                     >
                       <ExternalLink className="h-4 w-4 text-dy-muted" />
                       {onAndroid
@@ -3511,7 +3868,7 @@ export const FeedView: React.FC<FeedViewProps> = ({
                         exitLandscapeIfNeeded();
                         onRequestDeleteVideo(currentVideo.aweme_id);
                       }}
-                      className="flex w-full items-center gap-2.5 rounded-xl bg-rose-500/12 px-3.5 py-2.5 text-xs font-medium text-rose-300 transition hover:bg-rose-500/20 hover:text-rose-200"
+                      className="flex min-h-[44px] w-full items-center gap-2.5 rounded-xl bg-rose-500/12 px-3.5 py-2.5 text-xs font-medium text-rose-300 transition active:scale-[0.98] hover:bg-rose-500/20 hover:text-rose-200"
                     >
                       <Trash2 className="h-4 w-4" />
                       从本地库删除

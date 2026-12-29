@@ -165,3 +165,4 @@ Douyin-Private-Feed/
 - 2026-12-28 v1.3.0: rebuilt APK/EXE with video deletion and D1-D12 fixes.
 - 2026-12-29 Windows: added Heybox (小黑盒) private video sync/resolver/HLS proxy under unified Plan 1 gallery & Bilibili-style always-visible progress bar emblem with smooth scrubbing.
 - 2026-12-29 Windows fix: fixed WebView2 STA UI deadlock in `get_account_status` (made async with spawn_blocking + timeout), excluded login/QR/auth endpoints from Heybox sync hook, and pointed Heybox login to community page.
+- 2026-12-29 Android v1.4.0: added full Android Heybox (小黑盒) sync/resolver/zero-disk HLS proxy parity & human-centered mobile UX overhaul (44px raised scrub bar with thumb-clear tooltip and slide-up 0.5x/0.25x fine scrubbing, live-preview horizontal stage seek with cancel zone, velocity flick video switching, long-press speed hysteresis, swipe-to-dismiss drawer/sheets, mobile dual-account menu); verified 8/8 Android JUnit + 6/6 Rust tests & deployed v1.4.0 APK/EXE.

@@ -384,6 +384,7 @@ export interface ExtractedVideo {
 export interface ExtractResult {
   ok: boolean;
   error?: string | null;
+  platform?: VideoPlatform;
   url: string;
   page_title: string;
   is_private_page: boolean;
