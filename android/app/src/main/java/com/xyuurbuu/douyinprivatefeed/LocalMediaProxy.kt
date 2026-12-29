@@ -793,12 +793,13 @@ class LocalMediaProxy(
             writeError(out, "404 Not Found", "Not found")
             return
         }
-        val idPart = fileName.removeSuffix(".jpg")
+        val basePart = fileName.removeSuffix(".jpg")
+        val idPart = basePart.removeSuffix("_wide")
         if (!AppStorage.isValidVideoId(idPart)) {
             writeError(out, "400 Bad Request", "Invalid cover id")
             return
         }
-        val file = File(coversDir, "$idPart.jpg")
+        val file = File(coversDir, "$basePart.jpg")
         if (!file.exists() || !file.isFile) {
             writeError(out, "404 Not Found", "Cover not cached")
             return

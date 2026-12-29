@@ -171,23 +171,45 @@ function subscribeAndroidEvent<T>(
   };
 }
 
-/** 将作品的本地封面相对路径（covers/{id}.jpg）解析为 WebView 可直接加载的 URL */
-export function resolveCoverSrc(
-  video: VideoItem,
+function resolveLocalCoverFile(
+  relPath: string | undefined,
   dataDir?: string | null
 ): string | undefined {
-  if (video.cover_local && dataDir) {
-    const normalizedRoot = dataDir.replace(/[\\/]+$/, "");
-    const normalizedRel = video.cover_local.replace(/^[\\/]+/, "");
-    if (isAndroidApp() && /^https?:\/\//i.test(normalizedRoot)) {
-      return `${normalizedRoot}/${normalizedRel}`;
-    }
-    if (isTauriDesktop()) {
-      const fullPath = `${normalizedRoot}/${normalizedRel}`.replace(/\\/g, "/");
-      return convertFileSrc(fullPath);
-    }
+  if (!relPath || !dataDir) return undefined;
+  const normalizedRoot = dataDir.replace(/[\\/]+$/, "");
+  const normalizedRel = relPath.replace(/^[\\/]+/, "");
+  if (isAndroidApp() && /^https?:\/\//i.test(normalizedRoot)) {
+    return `${normalizedRoot}/${normalizedRel}`;
   }
-  return video.cover_url || undefined;
+  if (isTauriDesktop()) {
+    const fullPath = `${normalizedRoot}/${normalizedRel}`.replace(/\\/g, "/");
+    return convertFileSrc(fullPath);
+  }
+  return undefined;
+}
+
+/** 将作品的本地封面相对路径解析为 WebView 可直接加载的 URL（支持竖截默认封面与横屏原图封面） */
+export function resolveCoverSrc(
+  video: VideoItem,
+  dataDir?: string | null,
+  variant: "vertical" | "wide" = "vertical"
+): string | undefined {
+  if (variant === "wide") {
+    return (
+      resolveLocalCoverFile(video.cover_wide_local, dataDir) ||
+      video.cover_wide_url ||
+      resolveLocalCoverFile(video.cover_local, dataDir) ||
+      video.cover_url ||
+      undefined
+    );
+  }
+  return (
+    resolveLocalCoverFile(video.cover_local, dataDir) ||
+    video.cover_url ||
+    resolveLocalCoverFile(video.cover_wide_local, dataDir) ||
+    video.cover_wide_url ||
+    undefined
+  );
 }
 
 export async function loadVideos(): Promise<VideoItem[]> {
@@ -416,13 +438,22 @@ export async function extractHeyboxVideosFromLoginWindow(): Promise<ExtractResul
 
 export async function downloadCover(
   awemeId: string,
-  coverUrl: string
+  coverUrl: string,
+  variant: "default" | "wide" = "default"
 ): Promise<string> {
   if (isTauriDesktop()) {
-    return await invoke<string>("download_cover", { awemeId, coverUrl });
+    return await invoke<string>("download_cover", {
+      awemeId,
+      coverUrl,
+      variant: variant === "wide" ? "wide" : null,
+    });
   }
   if (isAndroidApp()) {
-    return await invokeAndroid<string>("download_cover", { awemeId, coverUrl });
+    return await invokeAndroid<string>("download_cover", {
+      awemeId,
+      coverUrl,
+      variant,
+    });
   }
   throw new Error("本地封面缓存仅在客户端中可用");
 }
@@ -589,6 +620,7 @@ export interface ResolvedMedia {
   duration_ms: number;
   title: string;
   cover_url?: string | null;
+  cover_wide_url?: string | null;
 }
 
 const RESOLVED_MEDIA_TTL_MS = 20 * 60 * 1000;

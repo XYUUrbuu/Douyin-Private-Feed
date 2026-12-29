@@ -14,7 +14,6 @@ import {
   EyeOff,
   FastForward,
   Folder,
-  Heart,
   Loader2,
   Lock,
   LogIn,
@@ -171,7 +170,6 @@ interface FeedViewProps {
   onChangeIndex: (nextIndex: number) => void;
   onChangePlayerMode: (mode: PlayerMode) => void;
   onBackToGallery: () => void;
-  onToggleFavorite: (awemeId: string) => void;
   onToggleVideoInCategory: (awemeId: string, categoryId: string) => void;
   onOpenCategoryManager: (categoryId?: string | null) => void;
   onOpenLogin: (platform?: VideoPlatform) => void;
@@ -179,17 +177,12 @@ interface FeedViewProps {
     awemeId: string,
     patch: Partial<Pick<VideoItem, "tags" | "note" | "badge" | "rotation">>
   ) => void;
+  onUpgradeWideCover?: (awemeId: string, coverWideUrl: string) => void;
   onRecordView: (awemeId: string) => void;
   onOpenPlayerWindow: (video: VideoItem) => void;
   onRequestDeleteVideo: (awemeId: string) => void;
   onNotify: (message: string, type?: "info" | "error") => void;
   backHandlerRef?: React.MutableRefObject<(() => boolean) | null>;
-}
-
-interface HeartBurst {
-  id: number;
-  x: number;
-  y: number;
 }
 
 type BottomSheetTab = null | "categories" | "tags" | "more";
@@ -215,11 +208,11 @@ export const FeedView: React.FC<FeedViewProps> = ({
   onChangeIndex,
   onChangePlayerMode,
   onBackToGallery,
-  onToggleFavorite,
   onToggleVideoInCategory,
   onOpenCategoryManager,
   onOpenLogin,
   onUpdateVideo,
+  onUpgradeWideCover,
   onRecordView,
   onOpenPlayerWindow,
   onRequestDeleteVideo,
@@ -319,8 +312,7 @@ export const FeedView: React.FC<FeedViewProps> = ({
   // 图文作品轮播索引
   const [slideImgIndex, setSlideImgIndex] = useState(0);
 
-  // 手机端交互特效与底部抽屉
-  const [hearts, setHearts] = useState<HeartBurst[]>([]);
+  // 手机端底部抽屉
   const [activeSheet, setActiveSheet] = useState<BottomSheetTab>(null);
   const [newTagInput, setNewTagInput] = useState("");
   const [noteDraft, setNoteDraft] = useState("");
@@ -660,6 +652,9 @@ export const FeedView: React.FC<FeedViewProps> = ({
       if (syncHit) {
         setMedia(syncHit);
         setIsResolving(false);
+        if (syncHit.cover_wide_url && !currentVideo.cover_wide_local) {
+          onUpgradeWideCover?.(targetId, syncHit.cover_wide_url);
+        }
         if (syncHit.width > 0 && syncHit.height > 0) {
           fitWindowToMediaDims(syncHit.width, syncHit.height);
         }
@@ -689,6 +684,9 @@ export const FeedView: React.FC<FeedViewProps> = ({
           if (resolveSeqRef.current !== seq) return;
           setMedia(res);
           setIsResolving(false);
+          if (res.cover_wide_url && !currentVideo.cover_wide_local) {
+            onUpgradeWideCover?.(targetId, res.cover_wide_url);
+          }
           if (res.width > 0 && res.height > 0) {
             fitWindowToMediaDims(res.width, res.height);
           }
@@ -1278,28 +1276,12 @@ export const FeedView: React.FC<FeedViewProps> = ({
     else goPrev();
   };
 
-  // 双击爆发红心动画
-  const spawnHeart = (clientX: number, clientY: number) => {
-    const rect = phoneRef.current?.getBoundingClientRect();
-    if (!rect || !currentVideo) return;
-    const id = Date.now() + Math.random();
-    const x = clientX - rect.left;
-    const y = clientY - rect.top;
-    setHearts((prev) => [...prev, { id, x, y }]);
-    window.setTimeout(() => {
-      setHearts((prev) => prev.filter((h) => h.id !== id));
-    }, 800);
-    if (!currentVideo.is_favorite) {
-      onToggleFavorite(currentVideo.aweme_id);
-    }
-  };
-
   // 统一指针手势状态机：
   // 1) 横屏锁屏态：屏蔽误触，轻点仅唤醒左侧锁图标
   // 2) 长按 320ms 触发 2.0x 倍速，按住往上拖切 3.0x、往下拖切 1.5x，松开恢复原倍速
   // 3) 横向拖画面：实时快进 / 后退进度预览，松手精准跳转
   // 4) 竖屏竖向拖拽：上下切换上一条 / 下一条视频
-  // 5) 点击：横屏下双击暂停/播放、单击显隐控栏；竖屏下单击暂停/播放、双击红心收藏
+  // 5) 点击：横屏下双击暂停/播放、单击显隐控栏；竖屏下单击零延迟暂停/播放
   const handleStagePointerDown = (e: React.PointerEvent<HTMLDivElement>) => {
     if (!e.isPrimary || e.button !== 0 || activeSheet) return;
 
@@ -1560,7 +1542,12 @@ export const FeedView: React.FC<FeedViewProps> = ({
     setDragOffsetY(0);
 
     // 区分单击 vs 双击：
-    // 横屏状态下双击才会暂停/播放，单击仅切换控栏显隐；竖屏下单击暂停、双击红心
+    // 横屏状态下双击才会暂停/播放，单击仅切换控栏显隐；竖屏下点赞功能已取消，单击零延迟立即暂停/播放
+    if (!isMobileLandscape) {
+      togglePlayPause();
+      return;
+    }
+
     const now = Date.now();
     if (now - lastTapRef.current < 270) {
       lastTapRef.current = 0;
@@ -1568,11 +1555,7 @@ export const FeedView: React.FC<FeedViewProps> = ({
         window.clearTimeout(singleTapTimerRef.current);
         singleTapTimerRef.current = null;
       }
-      if (isMobileLandscape) {
-        togglePlayPause();
-      } else {
-        spawnHeart(e.clientX, e.clientY);
-      }
+      togglePlayPause();
     } else {
       lastTapRef.current = now;
       if (singleTapTimerRef.current) {
@@ -1580,20 +1563,16 @@ export const FeedView: React.FC<FeedViewProps> = ({
       }
       singleTapTimerRef.current = window.setTimeout(() => {
         singleTapTimerRef.current = null;
-        if (isMobileLandscape) {
-          setHudVisible((prev) => {
-            const next = !prev;
-            if (next) {
-              wakeHud();
-            } else if (hudTimerRef.current) {
-              window.clearTimeout(hudTimerRef.current);
-              hudTimerRef.current = null;
-            }
-            return next;
-          });
-        } else {
-          togglePlayPause();
-        }
+        setHudVisible((prev) => {
+          const next = !prev;
+          if (next) {
+            wakeHud();
+          } else if (hudTimerRef.current) {
+            window.clearTimeout(hudTimerRef.current);
+            hudTimerRef.current = null;
+          }
+          return next;
+        });
       }, 240);
     }
   };
@@ -2478,16 +2457,6 @@ export const FeedView: React.FC<FeedViewProps> = ({
               </div>
             )}
 
-            {/* 双击点赞爆发红心 */}
-            {hearts.map((h) => (
-              <div
-                key={h.id}
-                style={{ left: h.x, top: h.y }}
-                className="dpf-heart-burst pointer-events-none absolute z-30"
-              >
-                <Heart className="h-20 w-20 fill-[#FE2C55] text-[#FE2C55] drop-shadow-[0_6px_20px_rgba(254,44,85,0.65)]" />
-              </div>
-            ))}
           </div>
 
           {/* 横屏左侧锁屏清屏按钮（安卓横屏专属：点击即直接清屏，锁定后无背景色，轻点画面唤醒锁图标解锁） */}

@@ -33,8 +33,13 @@ pub struct VideoItem {
     pub title: String,
     pub cover_url: Option<String>,
     pub cover_local: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cover_wide_url: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cover_wide_local: Option<String>,
     pub badge: Option<String>,
     pub tags: Vec<String>,
+    #[serde(default)]
     pub is_favorite: bool,
     pub view_count: u64,
     pub created_at: String,
@@ -77,6 +82,8 @@ pub struct ExtractedVideo {
     pub platform: Option<String>,
     pub title: String,
     pub cover_url: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cover_wide_url: Option<String>,
     pub created_at: Option<String>,
     pub source: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -109,12 +116,16 @@ pub struct ExtractResult {
 pub struct CoverTask {
     pub aweme_id: String,
     pub cover_url: String,
+    #[serde(default)]
+    pub variant: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize)]
 pub struct CoverDownloaded {
     pub aweme_id: String,
     pub cover_local: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub variant: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -170,6 +181,8 @@ struct ResolvedMediaRaw {
     duration_ms: u64,
     title: String,
     cover_url: Option<String>,
+    #[serde(default)]
+    cover_wide_url: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -186,6 +199,8 @@ pub struct ResolvedMediaResponse {
     pub duration_ms: u64,
     pub title: String,
     pub cover_url: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cover_wide_url: Option<String>,
 }
 
 struct ResolverState {
@@ -447,10 +462,16 @@ async fn download_single_cover(
     covers_dir: &Path,
     aweme_id: &str,
     cover_url: &str,
+    is_wide: bool,
 ) -> Result<(String, bool), String> {
     let clean_id = sanitize_aweme_id(aweme_id)?;
-    let rel_path = format!("covers/{clean_id}.jpg");
-    let dest = covers_dir.join(format!("{clean_id}.jpg"));
+    let filename = if is_wide {
+        format!("{clean_id}_wide.jpg")
+    } else {
+        format!("{clean_id}.jpg")
+    };
+    let rel_path = format!("covers/{filename}");
+    let dest = covers_dir.join(&filename);
 
     // 已缓存且文件有效则跳过
     if let Ok(meta) = fs::metadata(&dest) {
@@ -541,7 +562,7 @@ fn load_videos(
     let mut videos: Vec<VideoItem> =
         serde_json::from_str(&content).map_err(|e| format!("解析 videos.json 失败: {e}"))?;
 
-    // 自动校验本地封面是否存在，避免手动清理缓存后出现失效路径
+    // 自动校验本地封面（竖截默认封面 + 横屏原图封面）是否存在，避免手动清理缓存后出现失效路径
     for v in &mut videos {
         if let Some(local) = &v.cover_local {
             let p = covers_dir
@@ -555,6 +576,21 @@ fn load_videos(
             let candidate = covers_dir.join(format!("{clean_id}.jpg"));
             if candidate.exists() {
                 v.cover_local = Some(format!("covers/{clean_id}.jpg"));
+            }
+        }
+
+        if let Some(local_wide) = &v.cover_wide_local {
+            let p = covers_dir
+                .parent()
+                .map(|root| root.join(local_wide))
+                .unwrap_or_else(|| PathBuf::from(local_wide));
+            if !p.exists() {
+                v.cover_wide_local = None;
+            }
+        } else if let Ok(clean_id) = sanitize_aweme_id(&v.aweme_id) {
+            let candidate_wide = covers_dir.join(format!("{clean_id}_wide.jpg"));
+            if candidate_wide.exists() {
+                v.cover_wide_local = Some(format!("covers/{clean_id}_wide.jpg"));
             }
         }
     }
@@ -961,18 +997,21 @@ async fn get_account_status(
     })
 }
 
-/// 下载单条作品封面到本地 covers/{aweme_id}.jpg（不下载视频本体）
+/// 下载单条作品封面到本地 covers/{aweme_id}[_wide].jpg（不下载视频本体）
 #[tauri::command]
 async fn download_cover(
     app: AppHandle,
     lock_state: State<'_, DesktopLockState>,
     aweme_id: String,
     cover_url: String,
+    variant: Option<String>,
 ) -> Result<String, String> {
     ensure_desktop_unlocked(&lock_state)?;
     let (_, _, covers_dir, _) = ensure_app_dirs(&app)?;
     let client = build_cover_http_client()?;
-    let (rel_path, _) = download_single_cover(&client, &covers_dir, &aweme_id, &cover_url).await?;
+    let is_wide = variant.as_deref() == Some("wide");
+    let (rel_path, _) =
+        download_single_cover(&client, &covers_dir, &aweme_id, &cover_url, is_wide).await?;
     Ok(rel_path)
 }
 
@@ -1006,11 +1045,19 @@ async fn download_covers_batch(
         let covers_dir = Arc::clone(&covers_dir);
         let app_clone = app.clone();
         let counter = Arc::clone(&completed_counter);
+        let is_wide = task.variant.as_deref() == Some("wide");
+        let variant_tag = task.variant.clone();
 
         handles.push(tokio::spawn(async move {
             let _permit = sem.acquire().await.ok();
-            let res =
-                download_single_cover(&client, &covers_dir, &task.aweme_id, &task.cover_url).await;
+            let res = download_single_cover(
+                &client,
+                &covers_dir,
+                &task.aweme_id,
+                &task.cover_url,
+                is_wide,
+            )
+            .await;
             let done = counter.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1;
             let ok = res.is_ok();
             let _ = app_clone.emit(
@@ -1022,7 +1069,7 @@ async fn download_covers_batch(
                     ok,
                 },
             );
-            (task.aweme_id, res)
+            (task.aweme_id, variant_tag, res)
         }));
     }
 
@@ -1032,16 +1079,17 @@ async fn download_covers_batch(
 
     for handle in handles {
         match handle.await {
-            Ok((aweme_id, Ok((cover_local, was_skipped)))) => {
+            Ok((aweme_id, variant_tag, Ok((cover_local, was_skipped)))) => {
                 if was_skipped {
                     skipped += 1;
                 }
                 downloaded.push(CoverDownloaded {
                     aweme_id,
                     cover_local,
+                    variant: variant_tag,
                 });
             }
-            Ok((aweme_id, Err(_))) => {
+            Ok((aweme_id, _, Err(_))) => {
                 failed.push(aweme_id);
             }
             Err(_) => {}
@@ -1088,6 +1136,10 @@ async fn delete_video_cover(
     if dest.exists() {
         fs::remove_file(&dest).map_err(|e| format!("删除本地封面失败: {e}"))?;
     }
+    let dest_wide = covers_dir.join(format!("{clean_id}_wide.jpg"));
+    if dest_wide.exists() {
+        let _ = fs::remove_file(&dest_wide);
+    }
     let ids = vec![clean_id];
     resolver.evict_cache(&ids);
     heybox_resolver.0.evict_cache(&ids);
@@ -1115,6 +1167,10 @@ async fn delete_videos_assets(
             let dest = covers_dir.join(format!("{clean_id}.jpg"));
             if dest.exists() && fs::remove_file(&dest).is_ok() {
                 removed_covers += 1;
+            }
+            let dest_wide = covers_dir.join(format!("{clean_id}_wide.jpg"));
+            if dest_wide.exists() {
+                let _ = fs::remove_file(&dest_wide);
             }
             cleaned.push(clean_id);
         }
@@ -1816,6 +1872,7 @@ async fn wrap_with_proxy(
         duration_ms: raw.duration_ms,
         title: raw.title,
         cover_url: raw.cover_url,
+        cover_wide_url: raw.cover_wide_url,
     })
 }
 

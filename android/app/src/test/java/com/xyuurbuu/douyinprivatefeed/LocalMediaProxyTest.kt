@@ -290,12 +290,21 @@ class LocalMediaProxyTest {
     fun servesHeyboxCoverByPrefixedId() {
         val coverBytes = ByteArray(1024) { 0x5A }
         File(tempCoversDir, "heybox_987654321.jpg").writeBytes(coverBytes)
+        val wideBytes = ByteArray(1024) { 0x3C }
+        File(tempCoversDir, "7400000000000000333_wide.jpg").writeBytes(wideBytes)
 
         val url = "${proxy.baseUrl}/covers/heybox_987654321.jpg"
         client.newCall(Request.Builder().url(url).build()).execute().use { resp ->
             assertEquals(200, resp.code)
             assertEquals("image/jpeg", resp.header("Content-Type"))
             assertArrayEquals(coverBytes, resp.body!!.bytes())
+        }
+
+        val wideUrl = "${proxy.baseUrl}/covers/7400000000000000333_wide.jpg"
+        client.newCall(Request.Builder().url(wideUrl).build()).execute().use { resp ->
+            assertEquals(200, resp.code)
+            assertEquals("image/jpeg", resp.header("Content-Type"))
+            assertArrayEquals(wideBytes, resp.body!!.bytes())
         }
     }
 

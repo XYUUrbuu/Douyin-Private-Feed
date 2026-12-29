@@ -13,7 +13,6 @@ import {
   FolderMinus,
   FolderOpen,
   FolderPlus,
-  Heart,
   Inbox,
   LayoutGrid,
   Loader2,
@@ -24,6 +23,8 @@ import {
   Pencil,
   Play,
   Plus,
+  RectangleHorizontal,
+  RectangleVertical,
   RefreshCw,
   Search,
   Shuffle,
@@ -32,7 +33,12 @@ import {
   Trash2,
   X,
 } from "lucide-react";
-import { AccountStatus, isTauriRuntime, resolveCoverSrc } from "../lib/tauriBridge";
+import {
+  AccountStatus,
+  isTauriDesktop,
+  isTauriRuntime,
+  resolveCoverSrc,
+} from "../lib/tauriBridge";
 import {
   CATEGORY_COLOR_PRESETS,
   CategoryColorKey,
@@ -80,7 +86,6 @@ interface GalleryViewProps {
   onPlatformFilterChange: (filter: PlatformFilter) => void;
   onSortChange: (mode: SortMode) => void;
   onSelectVideo: (index: number) => void;
-  onToggleFavorite: (awemeId: string, e: React.MouseEvent) => void;
   onToggleVideoInCategory: (awemeId: string, categoryId: string) => void;
   onCreateCategory: (
     name: string,
@@ -117,26 +122,38 @@ const PLACEHOLDER_GRADIENTS = [
   "from-fuchsia-950/80 via-slate-900 to-slate-950/90",
 ];
 
+type GalleryDensity = "compact" | "spacious";
+const GALLERY_DENSITY_STORAGE_KEY = "dpf_gallery_density_v1";
+
 const CoverImage: React.FC<{
   video: VideoItem;
   dataDir?: string | null;
   gradient: string;
-}> = ({ video, dataDir, gradient }) => {
-  const localOrRemoteSrc = resolveCoverSrc(video, dataDir);
-  const [src, setSrc] = useState<string | undefined>(localOrRemoteSrc);
+  density: GalleryDensity;
+}> = ({ video, dataDir, gradient, density }) => {
+  const variant = density === "compact" ? "wide" : "vertical";
+  const primarySrc = resolveCoverSrc(video, dataDir, variant);
+  const fallbackSrc = resolveCoverSrc(
+    video,
+    dataDir,
+    variant === "wide" ? "vertical" : "wide"
+  );
+  const [src, setSrc] = useState<string | undefined>(primarySrc);
   const [failed, setFailed] = useState(false);
+  const [imgIsPortrait, setImgIsPortrait] = useState(false);
 
   useEffect(() => {
-    setSrc(localOrRemoteSrc);
+    setSrc(primarySrc);
     setFailed(false);
-  }, [localOrRemoteSrc]);
+    setImgIsPortrait(false);
+  }, [primarySrc]);
 
   if (!src || failed) {
     return (
       <div
-        className={`flex h-full w-full flex-col items-center justify-center bg-gradient-to-br ${gradient} p-4 text-center`}
+        className={`flex h-full w-full flex-col items-center justify-center bg-gradient-to-br ${gradient} p-3 text-center`}
       >
-        <Film className="mb-2 h-8 w-8 text-white/25 transition group-hover:scale-110 group-hover:text-white/50" />
+        <Film className="mb-1.5 h-7 w-7 text-white/25 transition group-hover:scale-110 group-hover:text-white/50" />
         <span className="font-mono text-[10px] text-white/35">
           ID: {getRawSourceId(video.aweme_id).slice(-6)}
         </span>
@@ -150,14 +167,28 @@ const CoverImage: React.FC<{
       alt={video.title}
       loading="lazy"
       referrerPolicy="no-referrer"
+      onLoad={(e) => {
+        const img = e.currentTarget;
+        if (img.naturalWidth > 0 && img.naturalHeight > 0) {
+          setImgIsPortrait(img.naturalHeight > img.naturalWidth * 1.12);
+        }
+      }}
       onError={() => {
-        if (video.cover_local && video.cover_url && src !== video.cover_url) {
+        if (fallbackSrc && src !== fallbackSrc) {
+          setSrc(fallbackSrc);
+        } else if (video.cover_wide_url && src !== video.cover_wide_url && variant === "wide") {
+          setSrc(video.cover_wide_url);
+        } else if (video.cover_url && src !== video.cover_url) {
           setSrc(video.cover_url);
         } else {
           setFailed(true);
         }
       }}
-      className="h-full w-full object-cover"
+      className={`h-full w-full object-cover ${
+        density === "compact" && imgIsPortrait
+          ? "object-[50%_26%]"
+          : "object-center"
+      }`}
     />
   );
 };
@@ -187,7 +218,6 @@ export const GalleryView: React.FC<GalleryViewProps> = ({
   onPlatformFilterChange,
   onSortChange,
   onSelectVideo,
-  onToggleFavorite,
   onToggleVideoInCategory,
   onCreateCategory,
   onRenameCategory,
@@ -207,6 +237,26 @@ export const GalleryView: React.FC<GalleryViewProps> = ({
   const [sidebarOpen, setSidebarOpen] = useState(
     () => (typeof window !== "undefined" ? window.innerWidth >= 768 : true)
   );
+
+  // 布局密度与封面比例模式：紧凑（横屏/横截 16:9 封面） vs 宽松（竖截 3:4 封面），桌面端默认紧凑横屏
+  const [layoutDensity, setLayoutDensity] = useState<GalleryDensity>(() => {
+    try {
+      const saved = localStorage.getItem(GALLERY_DENSITY_STORAGE_KEY);
+      if (saved === "compact" || saved === "spacious") return saved;
+    } catch {
+      // 忽略存储读取异常
+    }
+    return isTauriDesktop() ? "compact" : "spacious";
+  });
+
+  const changeLayoutDensity = (next: GalleryDensity) => {
+    setLayoutDensity(next);
+    try {
+      localStorage.setItem(GALLERY_DENSITY_STORAGE_KEY, next);
+    } catch {
+      // 忽略
+    }
+  };
   const [collapsedRootIds, setCollapsedRootIds] = useState<Set<string>>(
     () => new Set()
   );
@@ -645,6 +695,44 @@ export const GalleryView: React.FC<GalleryViewProps> = ({
                   : "进入上下刷"}
               </span>
             </button>
+
+            {/* 桌面端「简记」顶部「紧凑（横屏封面）/ 宽松（竖截封面）」模式切换 */}
+            <div
+              role="radiogroup"
+              aria-label="封面与布局密度"
+              className="hidden shrink-0 items-center gap-0.5 rounded-lg border border-white/[0.08] bg-white/[0.04] p-0.5 text-[11px] text-dy-muted md:inline-flex"
+            >
+              <button
+                type="button"
+                role="radio"
+                aria-checked={layoutDensity === "compact"}
+                onClick={() => changeLayoutDensity("compact")}
+                className={`inline-flex items-center gap-1 rounded-md px-2.5 py-1 transition active:scale-[0.97] ${
+                  layoutDensity === "compact"
+                    ? "bg-white/[0.15] font-medium text-white shadow-sm"
+                    : "hover:text-white"
+                }`}
+                title="紧凑布局：16:9 横屏/横截封面，同屏浏览更多作品"
+              >
+                <RectangleHorizontal className="h-3.5 w-3.5" />
+                <span>紧凑</span>
+              </button>
+              <button
+                type="button"
+                role="radio"
+                aria-checked={layoutDensity === "spacious"}
+                onClick={() => changeLayoutDensity("spacious")}
+                className={`inline-flex items-center gap-1 rounded-md px-2.5 py-1 transition active:scale-[0.97] ${
+                  layoutDensity === "spacious"
+                    ? "bg-white/[0.15] font-medium text-white shadow-sm"
+                    : "hover:text-white"
+                }`}
+                title="宽松布局：3:4 竖截封面，舒展大卡浏览"
+              >
+                <RectangleVertical className="h-3.5 w-3.5" />
+                <span>宽松</span>
+              </button>
+            </div>
 
             {coverSyncProgress ? (
               <div className="hidden items-center gap-1.5 rounded-full border border-dy-accent/30 bg-dy-accent/10 px-2.5 py-1 text-[11px] text-dy-text md:inline-flex">
@@ -1814,8 +1902,42 @@ export const GalleryView: React.FC<GalleryViewProps> = ({
               )}
             </div>
 
-            {/* 来源筛选胶囊（含小黑盒作品时自动展现） + 排序选项（手机端横向顺滑滚动零换行拥挤） */}
+            {/* 来源筛选胶囊（含小黑盒作品时自动展现） + 手机端紧凑/宽松切换 + 排序选项 */}
             <div className="dpf-no-scrollbar flex max-w-full items-center gap-2 overflow-x-auto [scroll-snap-type:x_proximity]">
+              <div
+                role="radiogroup"
+                aria-label="封面与布局密度"
+                className="flex shrink-0 items-center gap-0.5 rounded-lg bg-white/[0.04] p-0.5 text-[11px] text-dy-muted md:hidden"
+              >
+                <button
+                  type="button"
+                  role="radio"
+                  aria-checked={layoutDensity === "compact"}
+                  onClick={() => changeLayoutDensity("compact")}
+                  className={`inline-flex items-center gap-1 rounded-md px-2 py-1 transition ${
+                    layoutDensity === "compact"
+                      ? "bg-white/[0.14] font-medium text-white"
+                      : "hover:text-white"
+                  }`}
+                >
+                  <RectangleHorizontal className="h-3 w-3" />
+                  <span>紧凑</span>
+                </button>
+                <button
+                  type="button"
+                  role="radio"
+                  aria-checked={layoutDensity === "spacious"}
+                  onClick={() => changeLayoutDensity("spacious")}
+                  className={`inline-flex items-center gap-1 rounded-md px-2 py-1 transition ${
+                    layoutDensity === "spacious"
+                      ? "bg-white/[0.14] font-medium text-white"
+                      : "hover:text-white"
+                  }`}
+                >
+                  <RectangleVertical className="h-3 w-3" />
+                  <span>宽松</span>
+                </button>
+              </div>
               {(hasHeyboxVideos || platformFilter !== "all") && (
                 <div className="flex shrink-0 items-center gap-0.5 rounded-lg bg-white/[0.04] p-0.5 text-[11px] text-dy-muted">
                   {(
@@ -1947,10 +2069,14 @@ export const GalleryView: React.FC<GalleryViewProps> = ({
               </div>
             ) : (
               <div
-                className={`grid gap-x-2 gap-y-3.5 sm:gap-x-3.5 sm:gap-y-5 ${
-                  sidebarOpen
-                    ? "grid-cols-3 sm:grid-cols-3 md:grid-cols-4 xl:grid-cols-5 2xl:grid-cols-6"
-                    : "grid-cols-3 sm:grid-cols-3 md:grid-cols-4 lg:grid-cols-5 xl:grid-cols-6"
+                className={`grid ${
+                  layoutDensity === "compact"
+                    ? sidebarOpen
+                      ? "grid-cols-2 gap-x-2.5 gap-y-3 sm:grid-cols-2 sm:gap-x-3 sm:gap-y-3.5 md:grid-cols-3 lg:grid-cols-4 xl:grid-cols-5 2xl:grid-cols-6"
+                      : "grid-cols-2 gap-x-2.5 gap-y-3 sm:grid-cols-3 sm:gap-x-3 sm:gap-y-3.5 md:grid-cols-4 lg:grid-cols-5 xl:grid-cols-6"
+                    : sidebarOpen
+                    ? "grid-cols-3 gap-x-2.5 gap-y-4 sm:grid-cols-3 sm:gap-x-4 sm:gap-y-5 md:grid-cols-4 xl:grid-cols-5 2xl:grid-cols-6"
+                    : "grid-cols-3 gap-x-2.5 gap-y-4 sm:grid-cols-3 sm:gap-x-4 sm:gap-y-5 md:grid-cols-4 lg:grid-cols-5 xl:grid-cols-6"
                 }`}
               >
                 {videos.map((video, index) => {
@@ -1979,9 +2105,13 @@ export const GalleryView: React.FC<GalleryViewProps> = ({
                         isMenuOpen ? "z-30" : ""
                       }`}
                     >
-                      {/* 3:4 竖版圆角封面卡片 */}
+                      {/* 封面卡片（紧凑模式：16:9 横屏/横截封面；宽松模式：3:4 竖截封面） */}
                       <div
-                        className={`relative aspect-[3/4] w-full overflow-hidden rounded-xl bg-dy-card transition duration-200 active:scale-[0.975] ${
+                        className={`relative w-full overflow-hidden bg-dy-card transition duration-200 active:scale-[0.975] ${
+                          layoutDensity === "compact"
+                            ? "aspect-video rounded-lg"
+                            : "aspect-[3/4] rounded-xl"
+                        } ${
                           isBatchChecked
                             ? "ring-2 ring-dy-accent shadow-lg shadow-dy-accent/25"
                             : "ring-1 ring-white/[0.07] group-hover:scale-[1.02] group-hover:ring-white/25"
@@ -1991,10 +2121,15 @@ export const GalleryView: React.FC<GalleryViewProps> = ({
                           video={video}
                           dataDir={dataDir}
                           gradient={gradient}
+                          density={layoutDensity}
                         />
 
                         {/* 底部渐变遮罩 */}
-                        <div className="pointer-events-none absolute inset-x-0 bottom-0 h-20 bg-gradient-to-t from-black/80 via-black/30 to-transparent" />
+                        <div
+                          className={`pointer-events-none absolute inset-x-0 bottom-0 bg-gradient-to-t from-black/80 via-black/25 to-transparent ${
+                            layoutDensity === "compact" ? "h-12" : "h-20"
+                          }`}
+                        />
 
                         {/* 左上角分类角标 */}
                         {firstBadge && firstBadgeStyle ? (
@@ -2061,23 +2196,12 @@ export const GalleryView: React.FC<GalleryViewProps> = ({
                           </button>
                         )}
 
-                        {/* 左下角心形与观看计数 */}
+                        {/* 左下角轻量播放次数展示（已移除点赞功能） */}
                         {!batchMode && (
-                          <button
-                            type="button"
-                            onClick={(e) => onToggleFavorite(video.aweme_id, e)}
-                            className="absolute bottom-2 left-2 inline-flex items-center gap-1 rounded-md px-1 py-0.5 text-xs font-medium text-white/95 transition hover:bg-black/40"
-                            title={video.is_favorite ? "取消点赞" : "点赞标记"}
-                          >
-                            <Heart
-                              className={`h-3.5 w-3.5 ${
-                                video.is_favorite
-                                  ? "fill-dy-accent text-dy-accent"
-                                  : "text-white/90"
-                              }`}
-                            />
+                          <span className="pointer-events-none absolute bottom-1.5 left-2 inline-flex items-center gap-1 text-[11px] font-medium tabular-nums text-white/90 drop-shadow-[0_1px_3px_rgba(0,0,0,0.9)]">
+                            <Play className="h-2.5 w-2.5 fill-current opacity-85" />
                             <span>{video.view_count}</span>
-                          </button>
+                          </span>
                         )}
 
                         {/* 右下角低调来源微标（仅在混排「全部」且库内含小黑盒作品时出现） */}
@@ -2249,7 +2373,11 @@ export const GalleryView: React.FC<GalleryViewProps> = ({
 
                       {/* 卡片下方单行标题 */}
                       <p
-                        className="mt-2 line-clamp-1 text-xs text-dy-text/90 transition group-hover:text-white"
+                        className={`line-clamp-1 text-dy-text/90 transition group-hover:text-white ${
+                          layoutDensity === "compact"
+                            ? "mt-1.5 text-[11.5px] leading-snug"
+                            : "mt-2 text-xs"
+                        }`}
                         title={video.title}
                       >
                         {video.title}

@@ -65,6 +65,31 @@
       return null;
     }
 
+    function pickBestWideCoverFromObj(obj) {
+      if (!obj || typeof obj !== "object") return null;
+      const lists = [
+        obj.video && obj.video.originCover && obj.video.originCover.urlList,
+        obj.video && obj.video.origin_cover && obj.video.origin_cover.url_list,
+        obj.video && obj.video.coverOriginalScale && obj.video.coverOriginalScale.urlList,
+        obj.video && obj.video.cover_original_scale && obj.video.cover_original_scale.url_list,
+        obj.video && obj.video.cover && obj.video.cover.urlList,
+        obj.video && obj.video.cover && obj.video.cover.url_list,
+        obj.images && obj.images[0] && obj.images[0].urlList,
+        obj.images && obj.images[0] && obj.images[0].url_list,
+      ];
+      for (const list of lists) {
+        if (Array.isArray(list)) {
+          const good = list.find(
+            (u) => typeof u === "string" && u.startsWith("http") && !u.includes(".heic")
+          );
+          if (good) return good;
+          const any = list.find((u) => typeof u === "string" && u.startsWith("http"));
+          if (any) return any;
+        }
+      }
+      return null;
+    }
+
     function inspectReactFiber(el) {
       try {
         const key = Object.keys(el).find(
@@ -92,6 +117,7 @@
                 aweme_id: String(rawId),
                 title: String(c.desc || c.title || "").trim(),
                 cover_url: pickBestCoverFromObj(c),
+                cover_wide_url: pickBestWideCoverFromObj(c),
                 created_at:
                   ct > 1000000000 ? new Date(ct * 1000).toISOString() : null,
               };
@@ -176,6 +202,7 @@
         aweme_id: awemeId,
         title: title.length >= ((prev && prev.title && prev.title.length) || 0) ? title : prev.title,
         cover_url: coverUrl || (prev && prev.cover_url) || null,
+        cover_wide_url: (fiberInfo && fiberInfo.cover_wide_url) || (prev && prev.cover_wide_url) || null,
         created_at: (fiberInfo && fiberInfo.created_at) || (prev && prev.created_at) || null,
         source: "dom",
       });
@@ -201,6 +228,7 @@
               ? item.title
               : prev.title,
           cover_url: item.cover_url || prev.cover_url || null,
+          cover_wide_url: item.cover_wide_url || prev.cover_wide_url || null,
           created_at: item.created_at || prev.created_at || null,
           source: "merged",
         });
@@ -209,6 +237,7 @@
           aweme_id: item.aweme_id,
           title: item.title || "私密作品 " + item.aweme_id.slice(-6),
           cover_url: item.cover_url || null,
+          cover_wide_url: item.cover_wide_url || null,
           created_at: item.created_at || null,
           source: "captured",
         });

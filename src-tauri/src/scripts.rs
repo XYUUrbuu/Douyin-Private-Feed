@@ -68,16 +68,7 @@ pub const DOUYIN_SYNC_INIT_SCRIPT: &str = r#"
     }, 350);
   }
 
-  function pickCoverUrl(item) {
-    const candidates = [
-      item?.video?.cover?.url_list,
-      item?.video?.cover?.urlList,
-      item?.video?.origin_cover?.url_list,
-      item?.video?.originCover?.urlList,
-      item?.video?.dynamic_cover?.url_list,
-      item?.images?.[0]?.url_list,
-      item?.images?.[0]?.urlList,
-    ];
+  function pickFromUrlLists(candidates) {
     for (const list of candidates) {
       if (Array.isArray(list)) {
         const good = list.find(
@@ -91,6 +82,31 @@ pub const DOUYIN_SYNC_INIT_SCRIPT: &str = r#"
     return null;
   }
 
+  function pickCoverUrl(item) {
+    return pickFromUrlLists([
+      item?.video?.cover?.url_list,
+      item?.video?.cover?.urlList,
+      item?.video?.origin_cover?.url_list,
+      item?.video?.originCover?.urlList,
+      item?.video?.dynamic_cover?.url_list,
+      item?.images?.[0]?.url_list,
+      item?.images?.[0]?.urlList,
+    ]);
+  }
+
+  function pickWideCoverUrl(item) {
+    return pickFromUrlLists([
+      item?.video?.origin_cover?.url_list,
+      item?.video?.originCover?.urlList,
+      item?.video?.cover_original_scale?.url_list,
+      item?.video?.coverOriginalScale?.urlList,
+      item?.video?.cover?.url_list,
+      item?.video?.cover?.urlList,
+      item?.images?.[0]?.url_list,
+      item?.images?.[0]?.urlList,
+    ]);
+  }
+
   function recordAweme(item, reqUrl) {
     if (!item || typeof item !== "object") return;
     const rawId = item.aweme_id || item.awemeId;
@@ -100,6 +116,7 @@ pub const DOUYIN_SYNC_INIT_SCRIPT: &str = r#"
 
     const title = String(item.desc || item.title || "").trim();
     const coverUrl = pickCoverUrl(item);
+    const coverWideUrl = pickWideCoverUrl(item);
     const createTime = Number(item.create_time || item.createTime || 0);
     const createdAt =
       createTime > 1_000_000_000
@@ -119,6 +136,7 @@ pub const DOUYIN_SYNC_INIT_SCRIPT: &str = r#"
       aweme_id: id,
       title: title || prev?.title || "",
       cover_url: coverUrl || prev?.cover_url || null,
+      cover_wide_url: coverWideUrl || prev?.cover_wide_url || null,
       created_at: createdAt || prev?.created_at || null,
       is_private: Boolean(isPrivate || prev?.is_private),
       source: isPrivate ? "private_network" : "post_network",
@@ -298,6 +316,31 @@ pub const DOUYIN_EXTRACT_SCRIPT: &str = r#"
       return null;
     }
 
+    function pickBestWideCoverFromObj(obj) {
+      if (!obj || typeof obj !== "object") return null;
+      const lists = [
+        obj?.video?.originCover?.urlList,
+        obj?.video?.origin_cover?.url_list,
+        obj?.video?.coverOriginalScale?.urlList,
+        obj?.video?.cover_original_scale?.url_list,
+        obj?.video?.cover?.urlList,
+        obj?.video?.cover?.url_list,
+        obj?.images?.[0]?.urlList,
+        obj?.images?.[0]?.url_list,
+      ];
+      for (const list of lists) {
+        if (Array.isArray(list)) {
+          const good = list.find(
+            (u) => typeof u === "string" && u.startsWith("http") && !u.includes(".heic")
+          );
+          if (good) return good;
+          const any = list.find((u) => typeof u === "string" && u.startsWith("http"));
+          if (any) return any;
+        }
+      }
+      return null;
+    }
+
     function inspectReactFiber(el) {
       try {
         const key = Object.keys(el).find(
@@ -325,6 +368,7 @@ pub const DOUYIN_EXTRACT_SCRIPT: &str = r#"
                 aweme_id: String(rawId),
                 title: String(c.desc || c.title || "").trim(),
                 cover_url: pickBestCoverFromObj(c),
+                cover_wide_url: pickBestWideCoverFromObj(c),
                 created_at:
                   ct > 1_000_000_000 ? new Date(ct * 1000).toISOString() : null,
               };
@@ -412,6 +456,7 @@ pub const DOUYIN_EXTRACT_SCRIPT: &str = r#"
         aweme_id: awemeId,
         title: title.length >= (prev?.title?.length || 0) ? title : prev.title,
         cover_url: coverUrl || prev?.cover_url || null,
+        cover_wide_url: fiberInfo?.cover_wide_url || prev?.cover_wide_url || null,
         created_at: fiberInfo?.created_at || prev?.created_at || null,
         source: "dom",
       });
@@ -438,6 +483,7 @@ pub const DOUYIN_EXTRACT_SCRIPT: &str = r#"
               ? item.title
               : prev.title,
           cover_url: item.cover_url || prev.cover_url || null,
+          cover_wide_url: item.cover_wide_url || prev.cover_wide_url || null,
           created_at: item.created_at || prev.created_at || null,
           source: "merged",
         });
@@ -446,6 +492,7 @@ pub const DOUYIN_EXTRACT_SCRIPT: &str = r#"
           aweme_id: item.aweme_id,
           title: item.title || `私密作品 ${item.aweme_id.slice(-6)}`,
           cover_url: item.cover_url || null,
+          cover_wide_url: item.cover_wide_url || null,
           created_at: item.created_at || null,
           source: "captured",
         });
@@ -1036,6 +1083,13 @@ pub const DOUYIN_RESOLVER_INIT_SCRIPT: &str = r#"
         video?.origin_cover?.url_list ||
         []
     );
+    const wideCoverList = cleanUrls(
+      video?.origin_cover?.url_list ||
+        video?.originCover?.urlList ||
+        video?.cover_original_scale?.url_list ||
+        video?.coverOriginalScale?.urlList ||
+        []
+    );
 
     const payload = {
       aweme_id: awemeId,
@@ -1048,6 +1102,7 @@ pub const DOUYIN_RESOLVER_INIT_SCRIPT: &str = r#"
       duration_ms: durationMs,
       title,
       cover_url: coverList.find((u) => !u.includes(".heic")) || coverList[0] || null,
+      cover_wide_url: wideCoverList.find((u) => !u.includes(".heic")) || wideCoverList[0] || null,
     };
 
     cache[awemeId] = payload;

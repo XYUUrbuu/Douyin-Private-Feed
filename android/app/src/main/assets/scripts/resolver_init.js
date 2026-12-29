@@ -231,6 +231,13 @@
         (video.origin_cover && video.origin_cover.url_list) ||
         []
     );
+    const wideCoverList = cleanUrls(
+      (video.origin_cover && video.origin_cover.url_list) ||
+        (video.originCover && video.originCover.urlList) ||
+        (video.cover_original_scale && video.cover_original_scale.url_list) ||
+        (video.coverOriginalScale && video.coverOriginalScale.urlList) ||
+        []
+    );
 
     const payload = {
       aweme_id: awemeId,
@@ -243,6 +250,7 @@
       duration_ms: durationMs,
       title,
       cover_url: coverList.find((u) => !u.includes(".heic")) || coverList[0] || null,
+      cover_wide_url: wideCoverList.find((u) => !u.includes(".heic")) || wideCoverList[0] || null,
       _source: sourceTag || "detail",
     };
 

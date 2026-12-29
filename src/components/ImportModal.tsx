@@ -265,6 +265,7 @@ export const ImportModal: React.FC<ImportModalProps> = ({
             ? `小黑盒视频 ${rawId.slice(-6)}`
             : `私密作品 ${rawId.slice(-6)}`),
         cover_url: item.cover_url || undefined,
+        ...(item.cover_wide_url ? { cover_wide_url: item.cover_wide_url } : {}),
         tags,
         is_favorite: false,
         view_count: 0,

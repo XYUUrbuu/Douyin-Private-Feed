@@ -63,16 +63,7 @@
     }, 350);
   }
 
-  function pickCoverUrl(item) {
-    const candidates = [
-      item && item.video && item.video.cover && item.video.cover.url_list,
-      item && item.video && item.video.cover && item.video.cover.urlList,
-      item && item.video && item.video.origin_cover && item.video.origin_cover.url_list,
-      item && item.video && item.video.originCover && item.video.originCover.urlList,
-      item && item.video && item.video.dynamic_cover && item.video.dynamic_cover.url_list,
-      item && item.images && item.images[0] && item.images[0].url_list,
-      item && item.images && item.images[0] && item.images[0].urlList,
-    ];
+  function pickFromUrlLists(candidates) {
     for (const list of candidates) {
       if (Array.isArray(list)) {
         const good = list.find(
@@ -84,6 +75,31 @@
       }
     }
     return null;
+  }
+
+  function pickCoverUrl(item) {
+    return pickFromUrlLists([
+      item && item.video && item.video.cover && item.video.cover.url_list,
+      item && item.video && item.video.cover && item.video.cover.urlList,
+      item && item.video && item.video.origin_cover && item.video.origin_cover.url_list,
+      item && item.video && item.video.originCover && item.video.originCover.urlList,
+      item && item.video && item.video.dynamic_cover && item.video.dynamic_cover.url_list,
+      item && item.images && item.images[0] && item.images[0].url_list,
+      item && item.images && item.images[0] && item.images[0].urlList,
+    ]);
+  }
+
+  function pickWideCoverUrl(item) {
+    return pickFromUrlLists([
+      item && item.video && item.video.origin_cover && item.video.origin_cover.url_list,
+      item && item.video && item.video.originCover && item.video.originCover.urlList,
+      item && item.video && item.video.cover_original_scale && item.video.cover_original_scale.url_list,
+      item && item.video && item.video.coverOriginalScale && item.video.coverOriginalScale.urlList,
+      item && item.video && item.video.cover && item.video.cover.url_list,
+      item && item.video && item.video.cover && item.video.cover.urlList,
+      item && item.images && item.images[0] && item.images[0].url_list,
+      item && item.images && item.images[0] && item.images[0].urlList,
+    ]);
   }
 
   function notifyCapturedCount() {
@@ -107,6 +123,7 @@
 
     const title = String(item.desc || item.title || "").trim();
     const coverUrl = pickCoverUrl(item);
+    const coverWideUrl = pickWideCoverUrl(item);
     const createTime = Number(item.create_time || item.createTime || 0);
     const createdAt =
       createTime > 1000000000
@@ -127,6 +144,7 @@
       aweme_id: id,
       title: title || (prev && prev.title) || "",
       cover_url: coverUrl || (prev && prev.cover_url) || null,
+      cover_wide_url: coverWideUrl || (prev && prev.cover_wide_url) || null,
       created_at: createdAt || (prev && prev.created_at) || null,
       is_private: Boolean(isPrivate || (prev && prev.is_private)),
       source: isPrivate ? "private_network" : "post_network",

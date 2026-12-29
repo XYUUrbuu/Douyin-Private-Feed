@@ -11,16 +11,20 @@ export interface VideoItem {
   source_url?: string;
   /** 视频标题/文案 */
   title: string;
-  /** 远程封面图 URL（可能随时间过期，仅作首次抓取来源） */
+  /** 远程封面图 URL（竖截/默认封面） */
   cover_url?: string;
-  /** 本地缓存的封面相对路径，例如 covers/{aweme_id}.jpg */
+  /** 本地缓存的竖截/默认封面相对路径，例如 covers/{aweme_id}.jpg */
   cover_local?: string;
+  /** 远程横屏/原图封面 URL（抖音 origin_cover 等未裁切原比例封面，供紧凑模式展示） */
+  cover_wide_url?: string;
+  /** 本地缓存的横屏/原图封面相对路径，例如 covers/{aweme_id}_wide.jpg */
+  cover_wide_local?: string;
   /** 左上角自定义角标（例如：穿搭 / 剪辑 / 合集） */
   badge?: string;
   /** 自定义标签列表 */
   tags: string[];
-  /** 是否星标收藏 */
-  is_favorite: boolean;
+  /** 历史兼容字段（点赞功能已取消，保留仅用于兼容旧备份文件） */
+  is_favorite?: boolean;
   /** 本地记录的观看次数 */
   view_count: number;
   /** 创建或导入时间戳（ISO 字符串） */
@@ -374,6 +378,7 @@ export interface ExtractedVideo {
   platform?: VideoPlatform;
   title: string;
   cover_url?: string | null;
+  cover_wide_url?: string | null;
   created_at?: string | null;
   source?: string | null;
   is_private?: boolean | null;
@@ -396,11 +401,13 @@ export interface ExtractResult {
 export interface CoverTask {
   aweme_id: string;
   cover_url: string;
+  variant?: "default" | "wide";
 }
 
 export interface CoverDownloaded {
   aweme_id: string;
   cover_local: string;
+  variant?: "default" | "wide";
 }
 
 export interface CoverBatchResult {

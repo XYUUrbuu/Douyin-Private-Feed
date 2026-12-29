@@ -82,6 +82,18 @@ class AppStorage(private val context: Context) {
                     obj.put("cover_local", "covers/$awemeId.jpg")
                 }
             }
+            val localWideRel = obj.optString("cover_wide_local", "").trim()
+            if (localWideRel.isNotEmpty()) {
+                val targetWide = File(dataDir, localWideRel.removePrefix("/"))
+                if (!targetWide.exists() || targetWide.length() < 256) {
+                    obj.remove("cover_wide_local")
+                }
+            } else if (isValidVideoId(awemeId)) {
+                val candidateWide = File(coversDir, "${awemeId}_wide.jpg")
+                if (candidateWide.exists() && candidateWide.length() >= 256) {
+                    obj.put("cover_wide_local", "covers/${awemeId}_wide.jpg")
+                }
+            }
         }
         arr.toString()
     }
@@ -184,7 +196,10 @@ class AppStorage(private val context: Context) {
     fun deleteVideoCover(awemeId: String): Boolean = synchronized(fileLock) {
         val cleanId = sanitizeAwemeId(awemeId)
         val dest = File(coversDir, "$cleanId.jpg")
-        if (dest.exists()) dest.delete() else false
+        val destWide = File(coversDir, "${cleanId}_wide.jpg")
+        val r1 = if (dest.exists()) dest.delete() else false
+        if (destWide.exists()) destWide.delete()
+        r1
     }
 
     fun deleteVideoCovers(awemeIds: List<String>): Int = synchronized(fileLock) {
@@ -195,15 +210,24 @@ class AppStorage(private val context: Context) {
             if (dest.exists() && dest.delete()) {
                 removed += 1
             }
+            val destWide = File(coversDir, "${cleanId}_wide.jpg")
+            if (destWide.exists()) {
+                destWide.delete()
+            }
         }
         removed
     }
 
-    suspend fun downloadSingleCover(awemeId: String, coverUrl: String): Pair<String, Boolean> =
+    suspend fun downloadSingleCover(
+        awemeId: String,
+        coverUrl: String,
+        isWide: Boolean = false
+    ): Pair<String, Boolean> =
         withContext(Dispatchers.IO) {
             val cleanId = sanitizeAwemeId(awemeId)
-            val relPath = "covers/$cleanId.jpg"
-            val dest = File(coversDir, "$cleanId.jpg")
+            val fileName = if (isWide) "${cleanId}_wide.jpg" else "$cleanId.jpg"
+            val relPath = "covers/$fileName"
+            val dest = File(coversDir, fileName)
             if (dest.exists() && dest.length() > 512) {
                 return@withContext relPath to true
             }
@@ -240,7 +264,7 @@ class AppStorage(private val context: Context) {
         }
 
     suspend fun downloadCoversBatch(
-        tasks: List<Pair<String, String>>,
+        tasks: List<Triple<String, String, Boolean>>,
         onProgress: (completed: Int, total: Int, awemeId: String, ok: Boolean) -> Unit
     ): JSONObject = coroutineScope {
         val total = tasks.size
@@ -257,24 +281,25 @@ class AppStorage(private val context: Context) {
 
         val sem = Semaphore(4)
         val doneCounter = AtomicInteger(0)
-        val results = tasks.map { (id, url) ->
+        val results = tasks.map { (id, url, isWide) ->
             async(Dispatchers.IO) {
                 sem.withPermit {
-                    val outcome = runCatching { downloadSingleCover(id, url) }
+                    val outcome = runCatching { downloadSingleCover(id, url, isWide) }
                     val done = doneCounter.incrementAndGet()
                     onProgress(done, total, id, outcome.isSuccess)
-                    id to outcome
+                    Triple(id, isWide, outcome)
                 }
             }
         }.awaitAll()
 
-        for ((id, outcome) in results) {
+        for ((id, isWide, outcome) in results) {
             outcome.onSuccess { (relPath, wasSkipped) ->
                 if (wasSkipped) skipped.incrementAndGet()
                 downloaded.put(
                     JSONObject().apply {
                         put("aweme_id", id)
                         put("cover_local", relPath)
+                        if (isWide) put("variant", "wide")
                     }
                 )
             }.onFailure {

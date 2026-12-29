@@ -809,6 +809,8 @@ class DouyinResolverManager(
             put("title", raw.optString("title", ""))
             val cover = raw.optString("cover_url", "")
             if (cover.isNotEmpty()) put("cover_url", cover) else put("cover_url", JSONObject.NULL)
+            val coverWide = raw.optString("cover_wide_url", "")
+            if (coverWide.isNotEmpty()) put("cover_wide_url", coverWide) else put("cover_wide_url", JSONObject.NULL)
         }
     }
 

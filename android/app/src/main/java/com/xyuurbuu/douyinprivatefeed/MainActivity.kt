@@ -504,19 +504,21 @@ class MainActivity : AppCompatActivity() {
             "download_cover" -> {
                 val awemeId = args.optString("awemeId", "")
                 val coverUrl = args.optString("coverUrl", "")
-                val (relPath, _) = storage.downloadSingleCover(awemeId, coverUrl)
+                val isWide = args.optString("variant", "") == "wide"
+                val (relPath, _) = storage.downloadSingleCover(awemeId, coverUrl, isWide)
                 JSONObject.quote(relPath)
             }
 
             "download_covers_batch" -> {
                 val itemsArr = args.optJSONArray("items") ?: JSONArray()
-                val tasks = ArrayList<Pair<String, String>>(itemsArr.length())
+                val tasks = ArrayList<Triple<String, String, Boolean>>(itemsArr.length())
                 for (i in 0 until itemsArr.length()) {
                     val item = itemsArr.optJSONObject(i) ?: continue
                     val id = item.optString("aweme_id", "")
                     val url = item.optString("cover_url", "")
+                    val isWide = item.optString("variant", "") == "wide"
                     if (id.isNotEmpty() && url.isNotEmpty()) {
-                        tasks.add(id to url)
+                        tasks.add(Triple(id, url, isWide))
                     }
                 }
                 val batchRes = storage.downloadCoversBatch(tasks) { done, total, awemeId, ok ->

@@ -11,6 +11,7 @@ import {
   AccountStatus,
   AppStateData,
   deleteVideosAssets,
+  downloadCover,
   downloadCoversBatch,
   exportBackupJson,
   getAccountStatus,
@@ -366,7 +367,13 @@ export default function App() {
 
   const missingCoverCount = useMemo(() => {
     if (isDemoMode) return 0;
-    return videos.filter((v) => v.cover_url && !v.cover_local).length;
+    return videos.filter(
+      (v) =>
+        (v.cover_url && !v.cover_local) ||
+        (v.cover_wide_url &&
+          v.cover_wide_url !== v.cover_url &&
+          !v.cover_wide_local)
+    ).length;
   }, [videos, isDemoMode]);
 
   const categorizedIdSet = useMemo(() => {
@@ -861,9 +868,27 @@ export default function App() {
   };
 
   const runCoverCache = async (sourceVideos: VideoItem[]) => {
-    const tasks: CoverTask[] = sourceVideos
-      .filter((v) => v.cover_url && !v.cover_local)
-      .map((v) => ({ aweme_id: v.aweme_id, cover_url: v.cover_url! }));
+    const tasks: CoverTask[] = [];
+    for (const v of sourceVideos) {
+      if (v.cover_url && !v.cover_local) {
+        tasks.push({
+          aweme_id: v.aweme_id,
+          cover_url: v.cover_url,
+          variant: "default",
+        });
+      }
+      if (
+        v.cover_wide_url &&
+        v.cover_wide_url !== v.cover_url &&
+        !v.cover_wide_local
+      ) {
+        tasks.push({
+          aweme_id: v.aweme_id,
+          cover_url: v.cover_wide_url,
+          variant: "wide",
+        });
+      }
+    }
 
     if (tasks.length === 0) return;
 
@@ -871,12 +896,24 @@ export default function App() {
     try {
       const result = await downloadCoversBatch(tasks);
       if (result.downloaded.length > 0) {
-        const map = new Map(
-          result.downloaded.map((d) => [d.aweme_id, d.cover_local])
-        );
+        const defaultMap = new Map<string, string>();
+        const wideMap = new Map<string, string>();
+        for (const d of result.downloaded) {
+          if (d.variant === "wide" || d.cover_local.endsWith("_wide.jpg")) {
+            wideMap.set(d.aweme_id, d.cover_local);
+          } else {
+            defaultMap.set(d.aweme_id, d.cover_local);
+          }
+        }
         const updated = videosRef.current.map((v) => {
-          const local = map.get(v.aweme_id);
-          return local ? { ...v, cover_local: local } : v;
+          const nextLocal = defaultMap.get(v.aweme_id);
+          const nextWide = wideMap.get(v.aweme_id);
+          if (!nextLocal && !nextWide) return v;
+          return {
+            ...v,
+            ...(nextLocal ? { cover_local: nextLocal } : {}),
+            ...(nextWide ? { cover_wide_local: nextWide } : {}),
+          };
         });
         persistVideos(updated, false);
       }
@@ -895,19 +932,35 @@ export default function App() {
     }
   };
 
+  // 播放时顺带把解析到的高清原比例横屏封面（origin_cover）静默缓存为 covers/{id}_wide.jpg
+  const upgradingWideSetRef = useRef<Set<string>>(new Set());
+  const handleUpgradeWideCover = (awemeId: string, coverWideUrl: string) => {
+    if (isDemoModeRef.current || !coverWideUrl) return;
+    const target = videosRef.current.find((v) => v.aweme_id === awemeId);
+    if (!target || target.cover_wide_local) return;
+    if (upgradingWideSetRef.current.has(awemeId)) return;
+    upgradingWideSetRef.current.add(awemeId);
+
+    downloadCover(awemeId, coverWideUrl, "wide")
+      .then((relPath) => {
+        const next = videosRef.current.map((v) =>
+          v.aweme_id === awemeId
+            ? { ...v, cover_wide_url: coverWideUrl, cover_wide_local: relPath }
+            : v
+        );
+        persistVideos(next, false);
+      })
+      .catch(() => {})
+      .finally(() => {
+        upgradingWideSetRef.current.delete(awemeId);
+      });
+  };
+
   const handleSortChange = (mode: SortMode) => {
     setSortMode(mode);
     if (mode === "shuffle") {
       setShuffleSeed((s) => s + 1);
     }
-  };
-
-  const handleToggleFavorite = (awemeId: string, e?: React.MouseEvent) => {
-    e?.stopPropagation();
-    const next = videosRef.current.map((v) =>
-      v.aweme_id === awemeId ? { ...v, is_favorite: !v.is_favorite } : v
-    );
-    persistVideos(next, isDemoModeRef.current);
   };
 
   const handleUpdateVideo = (
@@ -1035,6 +1088,8 @@ export default function App() {
       const existing = byId.get(incoming.aweme_id);
       if (existing) {
         const nextCoverUrl = incoming.cover_url || existing.cover_url;
+        const nextCoverWideUrl =
+          incoming.cover_wide_url || existing.cover_wide_url;
         const nextSourceUrl = incoming.source_url || existing.source_url;
         const nextPlatform = incoming.platform || existing.platform;
         const isGenericTitle =
@@ -1044,6 +1099,7 @@ export default function App() {
           isGenericTitle && incoming.title ? incoming.title : existing.title;
         if (
           nextCoverUrl !== existing.cover_url ||
+          nextCoverWideUrl !== existing.cover_wide_url ||
           nextTitle !== existing.title ||
           nextSourceUrl !== existing.source_url ||
           nextPlatform !== existing.platform
@@ -1052,6 +1108,7 @@ export default function App() {
             ...existing,
             title: nextTitle,
             cover_url: nextCoverUrl,
+            ...(nextCoverWideUrl ? { cover_wide_url: nextCoverWideUrl } : {}),
             ...(nextPlatform ? { platform: nextPlatform } : {}),
             ...(nextSourceUrl ? { source_url: nextSourceUrl } : {}),
           });
@@ -1083,7 +1140,7 @@ export default function App() {
   // 导出跨设备（电脑 ↔ 安卓）完整 JSON 备份（视频索引 + 两级分类 + 标签 + 备注 + 旋转角度）
   const handleExportBackup = async () => {
     const cleanVideos = (isDemoModeRef.current ? [] : videosRef.current).map((v) => {
-      const { cover_local: _ignored, ...rest } = v;
+      const { cover_local: _ignored, cover_wide_local: _ignoredWide, ...rest } = v;
       return rest;
     });
     const payload = {
@@ -1151,6 +1208,12 @@ export default function App() {
           ),
           cover_url: raw.cover_url || existing?.cover_url,
           cover_local: existing?.cover_local,
+          ...(raw.cover_wide_url || existing?.cover_wide_url
+            ? { cover_wide_url: raw.cover_wide_url || existing?.cover_wide_url }
+            : {}),
+          ...(existing?.cover_wide_local
+            ? { cover_wide_local: existing.cover_wide_local }
+            : {}),
           badge: raw.badge ?? existing?.badge,
           tags: Array.isArray(raw.tags)
             ? Array.from(new Set([...(existing?.tags || []), ...raw.tags]))
@@ -1342,7 +1405,6 @@ export default function App() {
           onPlatformFilterChange={setPlatformFilter}
           onSortChange={handleSortChange}
           onSelectVideo={handleSelectVideo}
-          onToggleFavorite={handleToggleFavorite}
           onToggleVideoInCategory={handleToggleVideoInCategory}
           onCreateCategory={handleCreateCategory}
           onRenameCategory={handleRenameCategory}
@@ -1380,11 +1442,11 @@ export default function App() {
           onChangeIndex={setCurrentIndex}
           onChangePlayerMode={setPlayerMode}
           onBackToGallery={handleBackToGallery}
-          onToggleFavorite={(id) => handleToggleFavorite(id)}
           onToggleVideoInCategory={handleToggleVideoInCategory}
           onOpenCategoryManager={handleOpenCategoryManager}
           onOpenLogin={handleOpenLoginWindow}
           onUpdateVideo={handleUpdateVideo}
+          onUpgradeWideCover={handleUpgradeWideCover}
           onRecordView={handleRecordView}
           onOpenPlayerWindow={handleOpenPlayerWindow}
           onRequestDeleteVideo={(id) => requestDeleteVideos([id])}
